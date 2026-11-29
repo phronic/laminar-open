@@ -2147,6 +2147,11 @@ extern "C" int full4g_run_express_burst_ex(int n_steps, int use_spatial, double*
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
             times.push_back({ms, static_cast<int>(i)});
         }
+        if (std::getenv("LAMINAR_PROFILE_AQL_ALL") != nullptr) {
+            for (size_t i = 0; i < n_ops; ++i) {
+                std::fprintf(stderr, "  op[%3zu]=%.3fms (gx=%u wg=%u)\n", i, times[i].first, ops0[i].gx, ops0[i].wg_x);
+            }
+        }
         std::sort(times.begin(), times.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         double sum = 0.0;
         for (const auto& [m, _] : times) sum += m;
@@ -2155,7 +2160,6 @@ extern "C" int full4g_run_express_burst_ex(int n_steps, int use_spatial, double*
             std::fprintf(stderr, " op[%d]=%.3fms", times[k].second, times[k].first);
         }
         std::fprintf(stderr, "\n");
-        if (out_elapsed_ms) *out_elapsed_ms = sum;
         return 0;
     }
     auto t0 = std::chrono::steady_clock::now();

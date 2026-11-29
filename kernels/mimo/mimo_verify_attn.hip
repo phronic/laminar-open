@@ -165,8 +165,9 @@ struct Params {
   float v_scale_val;          // scalar fallback V scale (default 1.0f)
   int k_scale_per_head;       // 1 if k_scale has [nkv] elements, 0 if scalar [1]
   int v_scale_per_head;       // 1 if v_scale has [nkv] elements, 0 if scalar [1]
-  uint32_t* done_cnt;         // [MAX_BS * 64 * 16] zero-init self-resetting per-group atomic done counters (64B padded)
+  uint32_t* done_cnt;         // zero-initialized epoch and split flags, DONE_GRP_STRIDE words per group
 };
+static_assert(sizeof(Params) == 200, "AQL verify-attention kernarg ABI changed");
 
 template <int KV_FP8>
 __device__ __forceinline__ float get_k_scale(const Params& p, int kvh) {
@@ -462,6 +463,60 @@ __device__ __forceinline__ void reduce_slice_inplace_1launch(
     int n_red,
     int wave,
     int lane) {
+  // Match the reduction to the number of producers. For 2..3 splits a
+  // quarter-wave owns a row. For 4..9 splits all four quarter-waves
+  // cooperate on one row, loading independent 128-channel partials.
+  if (active_splits <= 9) {
+    const int chunk = lane & 15;
+    const bool cooperative = active_splits >= 4;
+    const int group = lane >> 4;
+    const int rows = cooperative ? 1 : 4;
+    const int first = (red_id * NWAVES + wave) * rows + (cooperative ? 0 : group);
+    for (int row = first; row < H_PER_TILE * q_len; row += n_red * NWAVES * rows) {
+      const int h = row / q_len, m = row - h * q_len, qh = head_base + h;
+      const size_t base = ((size_t)m * p.nq + qh) * p.num_splits + sp_base;
+      const auto* stats = reinterpret_cast<const float2*>(p.part_ml) + base;
+      const auto* vecs = reinterpret_cast<const v4i*>(reinterpret_cast<const __half*>(p.part_o)
+                          + base * D_V) + chunk;
+      const float2 ml = chunk < active_splits ? stats[chunk] : make_float2(-1e30f, 0.f);
+      const float sink = p.sinks ? load_sink(p.sinks, qh, p.sink_bf16) * LOG2E : -1e30f;
+      const float mx = fmaxf(max16(ml.x), sink);
+      const float w = ml.y * fast_exp2f(ml.x - mx);
+      const float den = sum16(w) + (p.sinks ? fast_exp2f(sink - mx) : 0.f);
+      const float inv = den > 0.f ? fast_rcpf(den) : 0.f;
+      const float norm_w = w * inv;
+      float v[8] = {};
+#pragma unroll
+      for (int t = 0; t < 3; ++t) {
+        const int i = cooperative ? t * 4 + group : t;
+        const float wi = __shfl(norm_w, i, 16);
+        if (i < active_splits) {
+          const v4i vals = vecs[i * (D_V / 8)];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 pair = __half22float2(reinterpret_cast<const __half2*>(&vals)[j]);
+            v[2*j] = fmaf(pair.x, wi, v[2*j]);
+            v[2*j+1] = fmaf(pair.y, wi, v[2*j+1]);
+          }
+        }
+      }
+      if (cooperative) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v[i] += __shfl_xor(v[i], 16);
+          v[i] += __shfl_xor(v[i], 32);
+        }
+      }
+      if (!cooperative || group == 0) {
+        uint16_t out[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = f2bf(v[i]);
+        *reinterpret_cast<v4i*>(p.out + ((size_t)(qo_start+m) * p.nq+qh)*D_V+chunk*8) =
+            __builtin_bit_cast(v4i, out);
+      }
+    }
+    return;
+  }
   const int n_tasks = H_PER_TILE * q_len * 4;  // 4 dv_blks of 32 dims per (h_loc, m) row
   const int stride_tasks = n_red * NWAVES;
   for (int task = red_id * NWAVES + wave; task < n_tasks; task += stride_tasks) {
@@ -839,8 +894,8 @@ __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params
 // - Split-D_V=32 (bs<=4: 64..256 WGs, 25 KB LDS, 69 VGPRs, 5 waves/SIMD) -> ~8.9 us!
 // - Split-D_V=64 (bs>4:  2x fewer WGs, 43 KB LDS, 74 VGPRs, 3 waves/SIMD) -> ~10.0 us at bs=8!
 // =========================================================================
-template <int H_PER_WG, int Q_STRIDE, int DV_CHUNK, int NW = 9, int KV_FP8 = 0>
-__global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_attn_swa_1pass_dv(Params p) {
+template <int H_PER_WG, int Q_STRIDE, int DV_CHUNK, int NW, int KV_FP8>
+__device__ __forceinline__ void swa_1pass_dv_body(const Params& p) {
   constexpr int J_V = DV_CHUNK / 32;  // 1 (for 32) or 2 (for 64)
   constexpr int T_V = DV_CHUNK / 16;  // 2 (for 32) or 4 (for 64)
   const int seq = blockIdx.x;
@@ -1017,6 +1072,18 @@ __global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_a
     }
   }
 }
+
+template <int H_PER_WG, int Q_STRIDE, int DV_CHUNK, int NW, int KV_FP8>
+__global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_attn_swa_1pass_dv(Params p) {
+  swa_1pass_dv_body<H_PER_WG, Q_STRIDE, DV_CHUNK, NW, KV_FP8>(p);
+}
+
+// K_VERIFY_ATTN_SWA_HI uses the original BF16-only four-argument symbol.
+template <int H_PER_WG, int Q_STRIDE, int DV_CHUNK, int NW>
+__global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_attn_swa_1pass_dv(Params p) {
+  swa_1pass_dv_body<H_PER_WG, Q_STRIDE, DV_CHUNK, NW, 0>(p);
+}
+template __global__ void mimo_verify_attn_swa_1pass_dv<2, 8, 64, 9>(Params);
 
 // General fallback 9-wave SWA kernel (for sliding_window > 128 or sliding_window <= 0 with num_splits == 1)
 template <int H_PER_WG, int Q_STRIDE, int NW = 9>
@@ -2309,21 +2376,33 @@ __global__ void __launch_bounds__(256, 2) mimo_verify_attn_gqa_q8_32x32_stage1(P
     wg_id = lin - qg * active_splits;
     local_sp = wg_id;
   } else {
-    compute_wg_schedule(p, p.num_splits, T_PAR_SHIFT, s_cum_w);
-    __syncthreads();
-    const int total_used = s_cum_w[p.bs];
-    if (total_used <= 0 || lin >= total_used * n_qg) return;
-    qg = lin / total_used;
-    wg_id = lin - qg * total_used;
-    int lo = 0, hi = p.bs;
-    while (lo + 1 < hi) {
-      int mid = (lo + hi) >> 1;
-      if (s_cum_w[mid] <= wg_id) lo = mid;
-      else hi = mid;
+    int local_num_splits;
+    // If even the entire batch's KV fits in one sequence's share, no
+    // sequence can run out of blocks. Skip the workgroup prefix scan.
+    const int share = p.num_splits / p.bs;
+    const int ki64 = FAST_I32 ? 0 : (p.kv_idx_i64 >> 2) & 1;
+    const bool compact = FUSED_S2 &&
+        load_idx(p.kv_indptr, p.bs, ki64) - load_idx(p.kv_indptr, 0, ki64) + p.max_q_len <= share * T_PAR;
+    if (compact) {
+      seq = lin % p.bs;
+      local_num_splits = share;
+    } else {
+      compute_wg_schedule(p, p.num_splits, T_PAR_SHIFT, s_cum_w);
+      __syncthreads();
+      const int total_used = s_cum_w[p.bs];
+      if (total_used <= 0 || lin >= total_used * n_qg) return;
+      qg = lin / total_used;
+      wg_id = lin - qg * total_used;
+      int lo = 0, hi = p.bs;
+      while (lo + 1 < hi) {
+        int mid = (lo + hi) >> 1;
+        if (s_cum_w[mid] <= wg_id) lo = mid;
+        else hi = mid;
+      }
+      seq = lo;
+      local_sp = wg_id - s_cum_w[seq];
+      local_num_splits = s_cum_w[seq + 1] - s_cum_w[seq];
     }
-    seq = lo;
-    local_sp = wg_id - s_cum_w[seq];
-    const int local_num_splits = s_cum_w[seq + 1] - s_cum_w[seq];
     if constexpr (FAST_I32) {
       const int2 qo2 = *reinterpret_cast<const int2*>(reinterpret_cast<const int32_t*>(p.qo_indptr) + seq);
       qo_start = qo2.x;
@@ -2346,11 +2425,19 @@ __global__ void __launch_bounds__(256, 2) mimo_verify_attn_gqa_q8_32x32_stage1(P
     kv_lo = (p.sliding_window > 0) ? max(0, eff_prefix - p.sliding_window) : 0;
     n_pars_total = (max(0, total_kv - kv_lo) + T_PAR - 1) >> T_PAR_SHIFT;
     active_splits = min(local_num_splits, n_pars_total);
+    if (compact) {
+      const int seq_block = lin / p.bs;
+      if (seq_block >= n_qg * active_splits) return;
+      qg = seq_block / active_splits;
+      local_sp = seq_block - qg * active_splits;
+      wg_id = seq * share + local_sp;
+    }
     if (local_sp >= active_splits) return;
   }
   uint32_t my_ep = 0u;
   if constexpr (FUSED_S2) {
-    if (tid == 0) my_ep = ld_epoch_sc1(p.done_cnt + (seq * n_qg + qg) * DONE_GRP_STRIDE) + 1u;
+    if (tid == 0 && active_splits > 1)
+      my_ep = ld_epoch_sc1(p.done_cnt + (seq * n_qg + qg) * DONE_GRP_STRIDE) + 1u;
   }
 
   const int sw = p.sliding_window;
@@ -2577,6 +2664,27 @@ __global__ void __launch_bounds__(256, 2) mimo_verify_attn_gqa_q8_32x32_stage1(P
 
   if constexpr (FUSED_S2) {
     const float inv_l = (l_run > 0.f) ? (get_v_scale<KV_FP8>(p, kvh) * fast_rcpf(l_run)) : 0.f;
+    if (active_splits == 1) {
+      if (col_active) {
+        float scale = 1.f;
+        if (p.sinks) {
+          const float sink = load_sink(p.sinks, head_base + h_loc_c, p.sink_bf16) * LOG2E;
+          const float mx = fmaxf(m_run, sink);
+          const float w = fast_exp2f(m_run - mx) * l_run;
+          scale = w * fast_rcpf(w + fast_exp2f(sink-mx));
+        }
+        uint16_t* op = p.out + ((size_t)(qo_start+q_m_c)*p.nq + head_base+h_loc_c)*D_V + wave*32 + kg*4;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          uint16_t vals[4];
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            vals[j] = f2bf(__half2float(__float2half(acc[b*4+j] * inv_l)) * scale);
+          *reinterpret_cast<uint64_t*>(op+b*8) = __builtin_bit_cast(uint64_t, vals);
+        }
+      }
+      return;
+    }
     const auto r_po = make_rsrc(p.part_o);
     const auto r_ml = make_rsrc(p.part_ml);
     if (wave == 0 && kg == 0 && col_active) {
@@ -2615,7 +2723,7 @@ __global__ void __launch_bounds__(256, 2) mimo_verify_attn_gqa_q8_32x32_stage1(P
     const int max_red = min(16, H_PER_TILE * q_len);
     const int rid = za_publish_and_wait(grp_ptr, ep, local_sp, active_splits, max_red, tid, wave, lane, n_red);
     if (rid >= 0) {
-      const int sp_base = (p.bs == 1) ? 0 : s_cum_w[seq];
+      const int sp_base = wg_id - local_sp;
       reduce_slice_inplace_1launch<NWAVES, H_PER_TILE>(
           p, qo_start, q_len, head_base, sp_base, active_splits, rid, n_red, wave, lane);
     }
@@ -4288,7 +4396,9 @@ __global__ void __launch_bounds__(128, 4) mimo_verify_attn_dflash_2w_tpar32_stag
   const int sw = p.sliding_window;
   const int kv_lo = (sw > 0) ? max(0, eff_prefix - sw) : 0;
   const int n_pars_total = (max(0, total_kv - kv_lo) + T_PAR - 1) >> T_PAR_SHIFT;
-  const int active_splits = min(S, n_pars_total);
+  // Two 32-token tiles are cheaper to finish in this block than to
+  // publish, rendezvous and re-read partials. No epoch is consumed.
+  const int active_splits = FUSED_S2 && n_pars_total == 2 ? 1 : min(S, n_pars_total);
   if (active_splits <= 0 || local_sp >= active_splits) return;
   uint32_t my_ep = 0u;
   if constexpr (FUSED_S2) {
@@ -4349,6 +4459,10 @@ __global__ void __launch_bounds__(128, 4) mimo_verify_attn_dflash_2w_tpar32_stag
 
   float m_run = -1e30f, l_run = 0.f;
   v4f acc[4];
+  // Keep the same independently normalized FP16 tile boundaries as
+  // stage 1, without a global round trip for a two-tile sequence.
+  __half first_o[4][4];
+  float first_m = -1e30f, first_l = 0.f;
 #pragma unroll
   for (int i = 0; i < 4; i++) acc[i] = {0.f, 0.f, 0.f, 0.f};
 
@@ -4442,12 +4556,47 @@ __global__ void __launch_bounds__(128, 4) mimo_verify_attn_dflash_2w_tpar32_stag
         acc[d] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(vv, p_vec, acc[d], 0, 0, 0);
       }
     }
+    if (FUSED_S2 && n_pars_total == 2 && par == 0) {
+      first_m = m_run;
+      first_l = l_run;
+      const float inv = l_run > 0.f ? fast_rcpf(l_run) : 0.f;
+#pragma unroll
+      for (int d = 0; d < 4; ++d) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) first_o[d][r] = __float2half(acc[d][r] * inv);
+        acc[d] = {};
+      }
+      m_run = -1e30f;
+      l_run = 0.f;
+    }
   }
 
   if constexpr (FUSED_S2) {
     if (active_splits == 1) {
       if (col_active) {
         const float inv_l = (l_run > 0.f) ? fast_rcpf(l_run) : 0.f;
+        if (n_pars_total == 2) {
+          const int head = head_base + h_loc_c;
+          const float sink = p.sinks ? load_sink(p.sinks, head, p.sink_bf16) * LOG2E : -1e30f;
+          const float mx = fmaxf(fmaxf(first_m, m_run), sink);
+          float w0 = fast_exp2f(first_m - mx) * first_l, w1 = fast_exp2f(m_run - mx) * l_run;
+          const float den = w0 + w1 + (p.sinks ? fast_exp2f(sink - mx) : 0.f);
+          const float inv = den > 0.f ? fast_rcpf(den) : 0.f;
+          w0 *= inv;
+          w1 *= inv;
+          auto* op = p.out + ((size_t)(qo_start + q_m_c) * p.nq + head) * D_V + wave * 64;
+#pragma unroll
+          for (int d = 0; d < 4; ++d) {
+            uint16_t out[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+              const float second = __half2float(__float2half(acc[d][r] * inv_l));
+              out[r] = f2bf(w0 * __half2float(first_o[d][r]) + w1 * second);
+            }
+            *reinterpret_cast<uint64_t*>(op + d*16 + kg*4) = __builtin_bit_cast(uint64_t, out);
+          }
+          return;
+        }
         float scale = inv_l;
         if (p.sinks) {
           const float sink_log2 = load_sink(p.sinks, head_base + h_loc_c, p.sink_bf16) * LOG2E;
@@ -5511,18 +5660,22 @@ static void launch_large_dflash(Params p, hipStream_t s) {
 // One block owns eight heads, including all query positions and all 128
 // output channels. Five waves split the KV band in 32-position tiles.
 // K, V and the weighted FP32 partials time-share the same 10 KiB of LDS.
-template <int KV_FP8>
+template <int KV_FP8, bool CACHE = false>
 __device__ __forceinline__ v4i load_swa8(const uint16_t* cache, int64_t off) {
-  if constexpr (KV_FP8 == 0)
+  if constexpr (KV_FP8 == 0 && CACHE)
+    return *reinterpret_cast<const v4i*>(cache + off);
+  else if constexpr (KV_FP8 == 0)
     return __builtin_nontemporal_load(reinterpret_cast<const v4i*>(cache + off));
   else
     return fp8x8_to_v4i<KV_FP8>(*reinterpret_cast<const uint64_t*>(
         reinterpret_cast<const uint8_t*>(cache) + off));
 }
 
-template <int Q, int KV_FP8>
-__global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
-  const int b = blockIdx.x, h0 = blockIdx.y * 8, kvh = h0 * p.nkv / p.nq;
+template <int Q, int KV_FP8, int CHANNELS>
+__device__ __forceinline__ void swa_gqa_tile(const Params& p) {
+  constexpr bool NARROW = CHANNELS < D_V;
+  constexpr int HEADS = NARROW ? 32 / Q : 8;
+  const int b = blockIdx.x, h0 = blockIdx.y * HEADS, kvh = h0 * p.nkv / p.nq;
   const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
   const int kg = lane >> 5, col = lane & 31;
   const int qi64 = (p.kv_idx_i64 >> 1) & 1, ki64 = (p.kv_idx_i64 >> 2) & 1;
@@ -5548,22 +5701,36 @@ __global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
     const int64_t vs = __shfl(slot, src_lane, 64);
     const int64_t koff = (vs < 0 ? 0 : vs) * p.k_stride0 + kvh * D_QK + c8 * 8;
 #pragma unroll
-    for (int chunk = 0; chunk < D_QK / 64; ++chunk)
+    for (int chunk = 0; !NARROW && chunk < D_QK / 64; ++chunk)
       packed_k[chunk][panel] = base + src_lane < total ?
           load_swa8<KV_FP8>(p.k_cache, koff + chunk * 64) : (v4i){};
-    const int64_t voff = vs * p.v_stride0 + kvh * D_V + c8 * 8;
+    const int64_t voff = vs * p.v_stride0 + kvh * D_V + (NARROW ? blockIdx.z * CHANNELS : 0) + c8 * 8;
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
-      v[panel][j] = vs >= 0 ? load_swa8<KV_FP8>(p.v_cache, voff + j * 64) : (v4i){};
+    for (int j = 0; j < (CHANNELS + 63) / 64; ++j)
+      v[panel][j] = vs >= 0 && c8*8 < CHANNELS ? load_swa8<KV_FP8, NARROW>(p.v_cache, voff + j * 64) : (v4i){};
   }
   __shared__ union {
     v4i kt[5][16][8];
-    uint64_t vt[5][2][D_V];
-    v4f partial[5][2][64];
+    uint64_t vt[5][2][CHANNELS];
+    uint64_t panels[5][NARROW ? 4 : 1][2][CHANNELS];
+    v4f partial[5][NARROW ? CHANNELS / 8 : 2][64];
   } sm;
   v4i k[D_QK / 16];
+  if constexpr (NARROW) {
+    // Enough independent blocks to read K directly in MFMA lane order.
+    const int64_t off = (slot >= 0 ? slot : 0) * p.k_stride0 + kvh * D_QK + kg * 8;
 #pragma unroll
-  for (int chunk = 0; chunk < D_QK / 64; ++chunk) {
+    for (int j = 0; j < D_QK / 16; ++j)
+      k[j] = tok < total ? load_swa8<KV_FP8, true>(p.k_cache, off + j * 16) : (v4i){};
+    if (c8 * 8 < CHANNELS) {
+#pragma unroll
+      for (int panel = 0; panel < 4; ++panel)
+        store_v_transposed_dpp4(v[panel][0], t4, c8 * 8, sm.panels[wave][panel][kg]);
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+  }
+#pragma unroll
+  for (int chunk = 0; !NARROW && chunk < D_QK / 64; ++chunk) {
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
 #pragma unroll
@@ -5583,7 +5750,7 @@ __global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
   const float scale = p.sm_scale * get_k_scale<KV_FP8>(p, kvh) * LOG2E;
   const float vscale = get_v_scale<KV_FP8>(p, kvh);
 #pragma unroll
-  for (int group = 0; group < Q / 4; ++group) {
+  for (int group = 0; group < HEADS * Q / 32; ++group) {
     const int head = h0 + (group * 32 + col) / Q;
     const int qm = col & (Q-1);
     v16f logits = {};
@@ -5621,19 +5788,20 @@ __global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
     }
     den += __shfl_xor(den, 32);
     if (kg == 0) stats[wave][col] = make_float2(mx, den);
-    v16f acc[4] = {};
+    v16f acc[CHANNELS / 32] = {};
 #pragma unroll
     for (int panel = 0; panel < 4; ++panel) {
 #pragma unroll
-      for (int j = 0; j < 2; ++j)
+      for (int j = 0; !NARROW && j < 2; ++j)
         store_v_transposed_dpp4(v[panel][j], t4, c8 * 8 + j * 64, sm.vt[wave][kg]);
-      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      if constexpr (!NARROW) asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #pragma unroll
-      for (int d = 0; d < 4; ++d) {
-        const v4s vt = __builtin_bit_cast(v4s, sm.vt[wave][kg][d * 32 + col]);
+      for (int d = 0; d < CHANNELS / 32; ++d) {
+        const v4s vt = __builtin_bit_cast(v4s, NARROW ? sm.panels[wave][panel][kg][d*32+col]
+                                                       : sm.vt[wave][kg][d*32+col]);
         acc[d] = __builtin_amdgcn_mfma_f32_32x32x8bf16_1k(vt, prob[panel], acc[d], 0, 0, 0);
       }
-      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      if constexpr (!NARROW) asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     }
     __syncthreads();
     const float sink = p.sinks ? load_sink(p.sinks, head, p.sink_bf16) * LOG2E : -INFINITY;
@@ -5646,6 +5814,34 @@ __global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
     for (int w = 0; w < 5; ++w)
       gden += stats[w][col].y * fast_exp2f(stats[w][col].x - gmax);
     const float weight = gden > 0.f ? fast_exp2f(mx - gmax) * vscale * fast_rcpf(gden) : 0.f;
+    if constexpr (NARROW) {
+      // The narrow accumulators fit in LDS for all five waves.
+      // Preserve the 32-token probability rounding and wave summation
+      // order of the wide kernel, but collect all channels in one barrier.
+#pragma unroll
+      for (int j = 0; j < CHANNELS / 8; ++j) {
+        v4f vals;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) vals[r] = acc[j / 4][4*(j & 3)+r] * weight;
+        sm.partial[wave][j][lane] = vals;
+      }
+      __syncthreads();
+      for (int t = tid; t < 32 * (CHANNELS/4); t += 320) {
+        const int row = t / (CHANNELS/4);
+        if ((row & (Q-1)) >= qlen) continue;
+        const int src = ((t & 1) << 5) + row;
+        v4f sum = {};
+#pragma unroll
+        for (int w = 0; w < 5; ++w) sum += sm.partial[w][(t >> 1) & (CHANNELS/8-1)][src];
+        uint16_t out[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) out[r] = f2bf(sum[r]);
+        auto* dst = p.out + ((q0 + (row & (Q-1))) * p.nq + h0 + row / Q) * D_V;
+        *reinterpret_cast<uint64_t*>(dst + blockIdx.z * CHANNELS + (t & (CHANNELS/4-1)) * 4) =
+            __builtin_bit_cast(uint64_t, out);
+      }
+      return;
+    }
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
 #pragma unroll
@@ -5679,8 +5875,38 @@ __global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
   }
 }
 
+template <int Q, int KV_FP8>
+__global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
+  swa_gqa_tile<Q, KV_FP8, D_V>(p);
+}
+
+template <int Q, int KV_FP8, int CHANNELS>
+__global__ void __launch_bounds__(320) swa_gqa_split_dv(Params p) {
+  swa_gqa_tile<Q, KV_FP8, CHANNELS>(p);
+}
+
+template <int Q, int CHANNELS>
+static void launch_swa_split_dv(const Params& p, hipStream_t s) {
+  const dim3 grid(p.bs, p.nq / (32 / Q), D_V / CHANNELS);
+  if (p.kv_fp8)
+    hipLaunchKernelGGL((swa_gqa_split_dv<Q, 1, CHANNELS>), grid, dim3(320), 0, s, p);
+  else
+    hipLaunchKernelGGL((swa_gqa_split_dv<Q, 0, CHANNELS>), grid, dim3(320), 0, s, p);
+}
+
 template <int Q>
 static void launch_swa_gqa8(const Params& p, hipStream_t s) {
+  if (p.bs <= 32 && p.nq == 16) {
+    if constexpr (Q == 8) {
+      // Beyond 304 blocks the 32-channel grid needs another CU wave.
+      if (p.bs * (p.nq / 4) * 4 > 304) {
+        launch_swa_split_dv<Q, 64>(p, s);
+        return;
+      }
+    }
+    launch_swa_split_dv<Q, 32>(p, s);
+    return;
+  }
   const dim3 grid(p.bs, p.nq / 8);
   if (p.kv_fp8)
     hipLaunchKernelGGL((swa_gqa8_1xhbm<Q, 1>), grid, dim3(320), 0, s, p);
@@ -6567,7 +6793,7 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
               (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 32, 9, 1>),
               dim3(p_in.bs, p_in.nq, 4), dim3(576), 0, s, p_in);
         }
-      } else if (p_in.bs <= 12) {
+      } else if (p_in.bs <= 9 || (p_in.bs <= 12 && (p_in.nq != 16 || p_in.max_q_len > 8))) {
         if (kv_fp8 == 0) {
           hipLaunchKernelGGL(
               (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9, 0>),

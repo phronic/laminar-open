@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1-Launch Persistent MiMo-V2.6 MoE Layer Kernel (gfx942, 304 CUs, 608 WGs x 512T = 2 WGs/CU, 0 spills!):
 //   Fuses the 3-launch MoE layer tail into a SINGLE kernel launch (eliminating 2 host launch barriers/layer):
-//     Phase 1 (WGs 0..255 + 256..256+M-1):
+//     Phase 1 (WGs 0..255 + 256..256+M-1; inactive rows publish completion only):
 //       - W8A16 o_proj (compact 21.8 KB LDS: bank-conflict-free a_m8[8][8][17] + red_sep[8][8][17])
-//       - 64-lane IPC push + zero-barrier per-tile per-peer RowPar AR+RMSNorm (no ss_buf/ss_tag sync!)
+//       - One wave per IPC peer; concurrent per-tile source polling for RowPar AR+RMSNorm
 //       - Zero-barrier per-wave norm_rdy -> 2-wave parallel router fadd -> LDS-cached sigmoid presort top-8
 //       - Deferred res_out + blk128 FP8-eo quant (hidden behind router GEMM) + 4-wave bucket group-build
 //     Phase 2 (ALL 608 WGs, 1x CU L1 invalidate at gate):
@@ -433,6 +433,89 @@ union PersistentShared {
   } dn;                       // 12,864 B (<= 21,760 B -> 0 extra LDS!)
 };
 
+// One wave owns the complete payload and flag for a peer. Its VMEM wait
+// orders its own payload before the release flag; no WG rendezvous needed.
+template<int ROWS, class Shared>
+__device__ __forceinline__ void push_o(const Params& p, Shared& sm, unsigned epoch,
+                                      int rows, int b, int wave, int lane) {
+  if (wave >= TP) return;
+  const int peer = (p.rank + 1 + wave) & (TP - 1);
+  if (peer >= p.tp) return;
+  const auto dest = rsrc(p.ipc[peer]);
+  const int base = (epoch & 1u) * SLOT_BYTES + p.rank * PEER_STRIDE;
+#pragma unroll
+  for (int rb = 0; rb < ROWS; rb += 8) {
+    const int row = rb + (lane >> 3), col = (lane & 7) * 2;
+    if (row < rows) {
+      uint32_t pair = 0;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int c = col + j;
+        const float sum = (sm.prod.red_sep[0][row][c] + sm.prod.red_sep[1][row][c] + sm.prod.red_sep[2][row][c] + sm.prod.red_sep[3][row][c])
+                        + (sm.prod.red_sep[4][row][c] + sm.prod.red_sep[5][row][c] + sm.prod.red_sep[6][row][c] + sm.prod.red_sep[7][row][c]);
+        pair |= f2bf(sum) << (16 * j);
+      }
+      const int p0 = (int)pair, p1 = __shfl_xor(p0, 1);
+      const v4i pk = {p0, p1, __shfl_xor(p0, 2), __shfl_xor(p1, 2)};
+      if ((lane & 3) == 0) {
+        const int off = base + (row * H + b * 16 + col) * 2;
+        if (peer == p.rank) __builtin_amdgcn_raw_buffer_store_b128(pk, dest, off, 0, A_SC1);
+        else __builtin_amdgcn_raw_buffer_store_b128(pk, dest, off, 0, A_SYS);
+      }
+    }
+  }
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  if (lane == 0) {
+    const int flag = base + FAST16_FLAG_OFF + b * 64;
+    if (peer == p.rank) BST1(epoch, dest, flag, A_SC1);
+    else BST1(epoch, dest, flag, A_SYS);
+  }
+}
+
+// A wave consumes 32 tiles. Distribute (tile, source) checks across lanes,
+// so a slow peer does not delay issuing the other peers' flag reads. Once
+// they all arrive, issue payload reads together but preserve summation order.
+__device__ __forceinline__ void reduce_o(const Params& p, __amdgpu_buffer_rsrc_t ipc,
+                                        int par, unsigned epoch, int row, int tid,
+                                        float (&lo)[4], float (&hi)[4]) {
+  const int source = tid % TP;
+  if (source < p.tp) {
+    const int flag = par * SLOT_BYTES + source * PEER_STRIDE + FAST16_FLAG_OFF
+                   + (tid / TP) * (TP / 2) * 64;
+    for (int spin = 0;; ++spin) {
+      bool ready = true;
+#pragma unroll
+      for (int j = 0; j < TP / 2; ++j)
+        ready &= (unsigned)BLD1(ipc, flag + 64 * j, A_SYS) == epoch;
+      if (ready) break;
+      if (spin > (1 << 22)) { trip(p, __LINE__); break; }
+      if (spin >= 512) __builtin_amdgcn_s_sleep(1);
+    }
+  }
+  __builtin_amdgcn_wave_barrier();
+  const int base = par * SLOT_BYTES + (row * H + tid * 8) * 2;
+  v4i data[TP];
+#pragma unroll
+  for (int d = 0; d < TP; ++d) {
+    if (d < p.tp) {
+      int src = p.rank + d;
+      if (src >= p.tp) src -= p.tp;
+      const int off = base + src * PEER_STRIDE;
+      data[d] = d == 0 ? BLD(ipc, off, A_SC1) : BLD(ipc, off, A_SYS);
+    }
+  }
+#pragma unroll
+  for (int d = 0; d < TP; ++d) {
+    if (d < p.tp) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        lo[i] += bf2f((uint32_t)data[d][i] & 0xffffu);
+        hi[i] += bf2f((uint32_t)data[d][i] >> 16);
+      }
+    }
+  }
+}
+
 template <bool ROUTER_PACKED>
 __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
 __attribute__((amdgpu_waves_per_eu(4, 8)))
@@ -443,6 +526,8 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
 
   const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, b = blockIdx.x;
   const int lane16 = lane & 15, kg = lane >> 4;
+  // Row zero owns group publication, even when the logical row count is zero.
+  const int rows = b < NTILE + p.M && p.valid_rows ? max(1, min(p.M, p.valid_rows[0])) : p.M;
 
   unsigned epoch;
   int par;
@@ -459,7 +544,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
     constexpr int KB_TOT = KO / 128;            // 16 (TP4) or 8 (TP8)
     constexpr int KB_W = KB_TOT / 8;            // 2 (TP4) or 1 (TP8)
     const int kb0 = wave * KB_W;
-    const int row_c = (lane16 < p.M) ? lane16 : 0;
+    const int row_c = lane16 < rows ? lane16 : 0;
     const auto rx = rsrc(p.attn_out);
     const auto rw = rsrc(reinterpret_cast<const int8_t*>(p.wo_pack) + (size_t)b * KB_TOT * 2048);
     const auto rs = rsrc(p.wo_scale + (size_t)b * KB_TOT * 16);
@@ -474,7 +559,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
       const int r_in4 = lane >> 4, col8 = lane & 15;
 #pragma unroll
       for (int rb = 0; rb < 8; rb += 4) {
-        const int rr = (rb + r_in4 < p.M) ? (rb + r_in4) : 0;
+        const int rr = rb + r_in4 < rows ? rb + r_in4 : 0;
         sm.prod.a_m8[wave][rb + r_in4][col8] = BLD(rx, (rr * KO + kb0 * 128 + col8 * 8) * 2, 0);
       }
       asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -485,7 +570,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
       asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #pragma unroll
       for (int rb = 0; rb < 8; rb += 4) {
-        const int rr = (rb + r_in4 < p.M) ? (rb + r_in4) : 0;
+        const int rr = rb + r_in4 < rows ? rb + r_in4 : 0;
         sm.prod.a_m8[wave][rb + r_in4][col8] = BLD(rx, (rr * KO + (kb0 + 1) * 128 + col8 * 8) * 2, 0);
       }
       v4f pd0 = {0.f, 0.f, 0.f, 0.f};
@@ -545,44 +630,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
     epoch = s_epoch;
     par = (int)(epoch & 1u);
 
-    // M-wave parallel IPC push (each wave reduces 1 row in parallel, shfl_xor to b128)
-    if (wave < p.M && lane < 8) {
-      const int r_loc = wave, cp = lane * 2;
-      const float s0 = (sm.prod.red_sep[0][r_loc][cp] + sm.prod.red_sep[1][r_loc][cp] + sm.prod.red_sep[2][r_loc][cp] + sm.prod.red_sep[3][r_loc][cp])
-                     + (sm.prod.red_sep[4][r_loc][cp] + sm.prod.red_sep[5][r_loc][cp] + sm.prod.red_sep[6][r_loc][cp] + sm.prod.red_sep[7][r_loc][cp]);
-      const float s1 = (sm.prod.red_sep[0][r_loc][cp + 1] + sm.prod.red_sep[1][r_loc][cp + 1] + sm.prod.red_sep[2][r_loc][cp + 1] + sm.prod.red_sep[3][r_loc][cp + 1])
-                     + (sm.prod.red_sep[4][r_loc][cp + 1] + sm.prod.red_sep[5][r_loc][cp + 1] + sm.prod.red_sep[6][r_loc][cp + 1] + sm.prod.red_sep[7][r_loc][cp + 1]);
-      const int p0 = (int)(f2bf(s0) | (f2bf(s1) << 16));
-      const int p1 = __shfl_xor(p0, 1);
-      const int p2 = __shfl_xor(p0, 2);
-      const int p3 = __shfl_xor(p1, 2);
-      if ((lane & 3) == 0) {
-        const v4i pk = {p0, p1, p2, p3};
-        const int h8 = (lane >> 2) & 1;
-        const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + (r_loc * H + b * 16 + h8 * 8) * 2;
-#pragma unroll
-        for (int d = 1; d <= TP; d++) {
-          const int peer = (p.rank + d) % TP;
-          if (peer < p.tp) {
-            if (peer == p.rank) __builtin_amdgcn_raw_buffer_store_b128(pk, rsrc(p.ipc[peer]), off, 0, A_SC1);
-            else __builtin_amdgcn_raw_buffer_store_b128(pk, rsrc(p.ipc[peer]), off, 0, A_SYS);
-          }
-        }
-      }
-    }
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    bar();
-    if (tid == 0) {
-      const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + FAST16_FLAG_OFF + b * 64;
-#pragma unroll
-      for (int d = 1; d <= TP; d++) {
-        const int peer = (p.rank + d) % TP;
-        if (peer < p.tp) {
-          if (peer == p.rank) __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rsrc(p.ipc[peer]), foff, 0, A_SC1);
-          else __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rsrc(p.ipc[peer]), foff, 0, A_SYS);
-        }
-      }
-    }
+    push_o<8>(p, sm, epoch, rows, b, wave, lane);
     // 128-WG 8-split Router producer (2 b128 preloaded behind xGMI, 2-bank 4-way atomic!)
     if (b < 128) {
       const int split = b & 7, nt = b >> 3;
@@ -597,7 +645,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
         rw0 = BLD(r_rw_base, ((size_t)(nt * 16 + lane16) * H + k0_32 * 32 + kg * 8) * 2, A_W);
         rw1 = BLD(r_rw_base, ((size_t)(nt * 16 + lane16) * H + k1_32 * 32 + kg * 8) * 2, A_W);
       }
-      if (wave == 0 && lane < p.M) {
+      if (wave == 0 && lane < rows) {
         const auto r_rflg = rsrc(p.router_flags + (96 + par * 64 + split * 8) * 16);
         unsigned nr = (unsigned)BLD1(r_rflg, lane * 64, A_SC1);
         for (int spin = 0; nr != epoch; spin++) {
@@ -622,7 +670,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
       if (wave < 2) {
         float* rp_par = p.router_part + par * 16 * E;
         const int col = lane & 15, outrow = wave * 4 + (lane >> 4);
-        if (outrow < p.M) {
+        if (outrow < rows) {
           const float val = (sm.prod.red_sep[0][outrow][col] + sm.prod.red_sep[1][outrow][col] + sm.prod.red_sep[2][outrow][col] + sm.prod.red_sep[3][outrow][col])
                           + (sm.prod.red_sep[4][outrow][col] + sm.prod.red_sep[5][outrow][col] + sm.prod.red_sep[6][outrow][col] + sm.prod.red_sep[7][outrow][col]);
           fadd_llc(rp_par + (size_t)(outrow + ((split >> 2) << 3)) * E + nt * 16 + col, val);
@@ -631,7 +679,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
         if (lane == 0) inc_llc(p.router_flags + 224 * 16 + (wave * 16 + nt) * 16);
       }
     }
-  } else if (b < NTILE + p.M) {
+  } else if (b < NTILE + rows) {
     // ========================================================================
     // PHASE 1b: M RowPar Reducers (WGs 256..256+M-1) + Consumer (WG 256)
     // ========================================================================
@@ -663,65 +711,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
       s1[i] = bf2f((uint32_t)res_pk[i] >> 16);
     }
     // Local rank first (overlapped with remote xGMI), then parallel remote A_SYS payload loads!
-    const int my_tl = tid >> 1;
-    {
-      if ((tid & 1) == 0) {
-        const int foff0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + FAST16_FLAG_OFF + my_tl * 64;
-        unsigned f0 = (unsigned)BLD1(r_loc, foff0, A_SC1);
-        for (int spin = 0; f0 != epoch; spin++) {
-          if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-          asm volatile("" ::: "memory");
-          if (spin >= 512) __builtin_amdgcn_s_sleep(1);
-          f0 = (unsigned)BLD1(r_loc, foff0, A_SC1);
-        }
-      }
-      __builtin_amdgcn_wave_barrier();
-      const int off0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + (row * H + gcol) * 2;
-      const v4i pk0 = BLD(r_loc, off0, A_SC1);
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        s0[i] += bf2f((uint32_t)pk0[i] & 0xffffu);
-        s1[i] += bf2f((uint32_t)pk0[i] >> 16);
-      }
-    }
-    if (p.tp > 1) {
-      if ((tid & 1) == 0) {
-#pragma unroll
-        for (int d = 1; d < TP; d++) {
-          if (d < p.tp) {
-            const int src = (p.rank + d) % p.tp;
-            const int foff = par * SLOT_BYTES + src * PEER_STRIDE + FAST16_FLAG_OFF + my_tl * 64;
-            unsigned f = (unsigned)BLD1(r_loc, foff, A_SYS);
-            for (int spin = 0; f != epoch; spin++) {
-              if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-              asm volatile("" ::: "memory");
-              if (spin >= 512) __builtin_amdgcn_s_sleep(1);
-              f = (unsigned)BLD1(r_loc, foff, A_SYS);
-            }
-          }
-        }
-      }
-      __builtin_amdgcn_wave_barrier();
-      v4i pkr[TP - 1];
-#pragma unroll
-      for (int d = 1; d < TP; d++) {
-        if (d < p.tp) {
-          const int src = (p.rank + d) % p.tp;
-          const int off = par * SLOT_BYTES + src * PEER_STRIDE + (row * H + gcol) * 2;
-          pkr[d - 1] = BLD(r_loc, off, A_SYS);
-        }
-      }
-#pragma unroll
-      for (int d = 1; d < TP; d++) {
-        if (d < p.tp) {
-#pragma unroll
-          for (int i = 0; i < 4; i++) {
-            s0[i] += bf2f((uint32_t)pkr[d - 1][i] & 0xffffu);
-            s1[i] += bf2f((uint32_t)pkr[d - 1][i] >> 16);
-          }
-        }
-      }
-    }
+    reduce_o(p, r_loc, par, epoch, row, tid, s0, s1);
     v4i out_res;
     float ss = 0.f;
 #pragma unroll
@@ -918,6 +908,9 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
     bar();
     epoch = s_epoch;
     par = (int)(epoch & 1u);
+    if (b < NTILE + p.M && tid == 0) {
+      store_llc(p.pflags + par * PF_BANK_STRIDE + PF_OFF_XQ_RDY + (b - NTILE) * 16, epoch);
+    }
   }
 
   // ==========================================================================
@@ -931,7 +924,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
       for (int spin = 0; (f >> 8) != (epoch & 0x00ffffffu); spin++) {
         if (spin > (1 << 22)) { trip(p, __LINE__); f = 0u; break; }
         asm volatile("" ::: "memory");
-        __builtin_amdgcn_s_sleep(1);
+        if (spin >= 16) __builtin_amdgcn_s_sleep(1);
         f = load_llc(p1ptr);
       }
       s_ng = (int)(f & 0xffu);
@@ -1242,7 +1235,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
         for (int spin = 0; (rf >> 8) != (epoch & 0x00ffffffu); spin++) {
           if (spin > (1 << 22)) { trip(p, __LINE__); rf = 0xffu; break; }
           asm volatile("" ::: "memory");
-          __builtin_amdgcn_s_sleep(1);
+          if (spin >= 16) __builtin_amdgcn_s_sleep(1);
           rf = load_llc(rptr);
         }
         s_dn_g = (rf == 0xffu) ? -1 : (int)(rf & 0xffu);
@@ -1543,11 +1536,12 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
 
 // ============================================================================
 // 1-Launch Persistent MiMo-V2.6 MoE Layer Kernel for M = 9..16 (bs=2 W=8, decode bs=9..16)
-// Compact <= 21.8 KB LDS -> 608 WGs x 512T (2 WGs/CU), 0 spills, 0 extra VRAM!
+// The M16 projection stages K64 per wave in LDS; two 512T WGs still fit per CU.
 // ============================================================================
 union PersistentSharedM16 {
   struct {
     float red_sep[8][16][17];  //  8,704 B (bank-conflict-free)
+    v4i a[8][16][9];
   } prod;
   struct {
     float sm_ss[8];
@@ -1581,11 +1575,13 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
 
   const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, b = blockIdx.x;
   const int lane16 = lane & 15, kg = lane >> 4;
+  // Row zero owns group publication, even when the logical row count is zero.
+  const int rows = b < NTILE + p.M && p.valid_rows ? max(1, min(p.M, p.valid_rows[0])) : p.M;
 
   unsigned epoch;
   int par;
 
-  // PHASE 1a: WGs 0..255 (Zero-LDS direct-L1 W8A16 o_proj + 8-wave IPC + 4-wave Router fadd)
+  // PHASE 1a: WGs 0..255 (wave-staged W8A16 o_proj + per-peer IPC + 4-wave Router fadd)
   if (b < NTILE) {
     unsigned my_epoch = 0u;
     if (tid == 0) {
@@ -1595,7 +1591,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     constexpr int KB_TOT = KO / 128;
     constexpr int KB_W = KB_TOT / 8;
     const int kb0 = wave * KB_W;
-    const int row_c = (lane16 < p.M) ? lane16 : 0;
+    const int row_c = lane16 < rows ? lane16 : 0;
     const auto rx = rsrc(p.attn_out);
     const auto rw = rsrc(reinterpret_cast<const int8_t*>(p.wo_pack) + (size_t)b * KB_TOT * 2048);
     const auto rs = rsrc(p.wo_scale + (size_t)b * KB_TOT * 16);
@@ -1607,9 +1603,17 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
       const v4i w01 = BLD(rw, (kb0 + 1) * 2048 + lane * 16, A_W);
       const v4i w11 = BLD(rw, (kb0 + 1) * 2048 + 1024 + lane * 16, A_W);
       const uint32_t sc_pk = (uint32_t)BLD1(rs, (wave * 16 + lane16) * 4, A_W);
-      const int xk0 = (row_c * KO + kb0 * 128 + kg * 8) * 2;
-      const v4i a0 = BLD(rx, xk0 + 0, 0), a1 = BLD(rx, xk0 + 64, 0);
-      const v4i a2 = BLD(rx, xk0 + 128, 0), a3 = BLD(rx, xk0 + 192, 0);
+      auto load64 = [&](int offset, v4i& lo, v4i& hi) {
+        const int r0 = lane >> 3, cc = lane & 7;
+        const int r1 = r0 + 8 < rows ? r0 + 8 : 0;
+        sm.prod.a[wave][r0][cc] = BLD(rx, ((r0 < rows ? r0 : 0) * KO + kb0 * 128 + offset + cc * 8) * 2, 0);
+        sm.prod.a[wave][r0 + 8][cc] = BLD(rx, (r1 * KO + kb0 * 128 + offset + cc * 8) * 2, 0);
+        __builtin_amdgcn_wave_barrier();
+        lo = sm.prod.a[wave][row_c][kg]; hi = sm.prod.a[wave][row_c][kg + 4];
+        __builtin_amdgcn_wave_barrier();
+      };
+      v4i a0,a1,a2,a3;
+      load64(0,a0,a1); load64(64,a2,a3);
       v4f pd0 = {0.f, 0.f, 0.f, 0.f};
       pd0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(a0), unpack_i8x4_bf16(w00.x), pd0, 0, 0, 0);
       pd0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(a0), unpack_i8x4_bf16(w00.y), pd0, 0, 0, 0);
@@ -1623,8 +1627,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
       const float ws1 = bf2f(sc_pk >> 16);
 #pragma unroll
       for (int r = 0; r < 4; r++) acc[r] = pd0[r] * ws0;
-      const v4i b0 = BLD(rx, xk0 + 256, 0), b1 = BLD(rx, xk0 + 320, 0);
-      const v4i b2 = BLD(rx, xk0 + 384, 0), b3 = BLD(rx, xk0 + 448, 0);
+      v4i b0,b1,b2,b3; load64(128,b0,b1); load64(192,b2,b3);
       v4f pd1 = {0.f, 0.f, 0.f, 0.f};
       pd1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(b0), unpack_i8x4_bf16(w01.x), pd1, 0, 0, 0);
       pd1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(b0), unpack_i8x4_bf16(w01.y), pd1, 0, 0, 0);
@@ -1662,46 +1665,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     epoch = s_epoch;
     par = (int)(epoch & 1u);
 
-    // 8-wave parallel IPC push (2 rows/wave for M=9..16!)
-    if (lane < 16) {
-      const int r_loc = wave * 2 + (lane >> 3), cp = (lane & 7) * 2;
-      if (r_loc < p.M) {
-        const float s0 = (sm.prod.red_sep[0][r_loc][cp] + sm.prod.red_sep[1][r_loc][cp] + sm.prod.red_sep[2][r_loc][cp] + sm.prod.red_sep[3][r_loc][cp])
-                       + (sm.prod.red_sep[4][r_loc][cp] + sm.prod.red_sep[5][r_loc][cp] + sm.prod.red_sep[6][r_loc][cp] + sm.prod.red_sep[7][r_loc][cp]);
-        const float s1 = (sm.prod.red_sep[0][r_loc][cp + 1] + sm.prod.red_sep[1][r_loc][cp + 1] + sm.prod.red_sep[2][r_loc][cp + 1] + sm.prod.red_sep[3][r_loc][cp + 1])
-                       + (sm.prod.red_sep[4][r_loc][cp + 1] + sm.prod.red_sep[5][r_loc][cp + 1] + sm.prod.red_sep[6][r_loc][cp + 1] + sm.prod.red_sep[7][r_loc][cp + 1]);
-        const int p0 = (int)(f2bf(s0) | (f2bf(s1) << 16));
-        const int p1 = __shfl_xor(p0, 1);
-        const int p2 = __shfl_xor(p0, 2);
-        const int p3 = __shfl_xor(p1, 2);
-        if ((lane & 3) == 0) {
-          const v4i pk = {p0, p1, p2, p3};
-          const int h8 = (lane >> 2) & 1;
-          const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + (r_loc * H + b * 16 + h8 * 8) * 2;
-#pragma unroll
-          for (int d = 1; d <= TP; d++) {
-            const int peer = (p.rank + d) % TP;
-            if (peer < p.tp) {
-              if (peer == p.rank) __builtin_amdgcn_raw_buffer_store_b128(pk, rsrc(p.ipc[peer]), off, 0, A_SC1);
-              else __builtin_amdgcn_raw_buffer_store_b128(pk, rsrc(p.ipc[peer]), off, 0, A_SYS);
-            }
-          }
-        }
-      }
-    }
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    bar();
-    if (tid == 0) {
-      const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + FAST16_FLAG_OFF + b * 64;
-#pragma unroll
-      for (int d = 1; d <= TP; d++) {
-        const int peer = (p.rank + d) % TP;
-        if (peer < p.tp) {
-          if (peer == p.rank) __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rsrc(p.ipc[peer]), foff, 0, A_SC1);
-          else __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rsrc(p.ipc[peer]), foff, 0, A_SYS);
-        }
-      }
-    }
+    push_o<16>(p, sm, epoch, rows, b, wave, lane);
 
     const int split = b & 15, nt = b >> 4;
     const int k0_32 = split * 8 + wave;
@@ -1719,7 +1683,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     // Slots 0..63*16 are free for M16 norm_rdy when using 16 rows? Wait: 2 par * 8 waves * 16 rows = 256 slots (exceeds 128 slots at 96..223)!
     // Instead: RowPar M16 reducers write 1 flag per row (16 flags/parity -> 32 slots total in bank + PF_OFF_XQ_RDY + 128? No: use router_flags[96 + par*16 + row]!)
     // Wait: router_flags[96..223]*16 has 128 slots -> 2 parity * 16 rows = 32 slots (ONLY 1 flag/row after bar(), zero conflict with M8 since M8 uses epoch-checked slots!).
-    if (wave == 0 && lane < p.M) {
+    if (wave == 0 && lane < rows) {
       const auto r_rflg = rsrc(p.router_flags + (96 + par * 16) * 16);
       unsigned nr = (unsigned)BLD1(r_rflg, lane * 64, A_SC1);
       for (int spin = 0; nr != epoch; spin++) {
@@ -1742,7 +1706,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     if (wave < 4) {
       float* rp_par = p.router_part + par * 16 * E;
       const int col = lane & 15, outrow = wave * 4 + (lane >> 4);
-      if (outrow < p.M) {
+      if (outrow < rows) {
         const float val = (sm.prod.red_sep[0][outrow][col] + sm.prod.red_sep[1][outrow][col] + sm.prod.red_sep[2][outrow][col] + sm.prod.red_sep[3][outrow][col])
                         + (sm.prod.red_sep[4][outrow][col] + sm.prod.red_sep[5][outrow][col] + sm.prod.red_sep[6][outrow][col] + sm.prod.red_sep[7][outrow][col]);
         fadd_llc(rp_par + (size_t)outrow * E + nt * 16 + col, val);
@@ -1751,7 +1715,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();
     if (wave == 0 && lane < 2) inc_llc(p.router_flags + 224 * 16 + (lane * 16 + nt) * 16);
-  } else if (b < NTILE + p.M) {
+  } else if (b < NTILE + rows) {
     // PHASE 1b: M RowPar Reducers (WGs 256..256+M-1) + Consumer (WG 256)
     const int row = b - NTILE;
     if (tid == 0) {
@@ -1780,59 +1744,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
       s0[i] = bf2f((uint32_t)res_pk[i] & 0xffffu);
       s1[i] = bf2f((uint32_t)res_pk[i] >> 16);
     }
-    const int my_tl = tid >> 1;
-    {
-      const int foff0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + FAST16_FLAG_OFF + my_tl * 64;
-      unsigned f0 = (unsigned)BLD1(r_loc, foff0, A_SC1);
-      for (int spin = 0; f0 != epoch; spin++) {
-        if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-        asm volatile("" ::: "memory");
-        if (spin >= 512) __builtin_amdgcn_s_sleep(1);
-        f0 = (unsigned)BLD1(r_loc, foff0, A_SC1);
-      }
-      const int off0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + (row * H + gcol) * 2;
-      const v4i pk0 = BLD(r_loc, off0, A_SC1);
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        s0[i] += bf2f((uint32_t)pk0[i] & 0xffffu);
-        s1[i] += bf2f((uint32_t)pk0[i] >> 16);
-      }
-    }
-    if (p.tp > 1) {
-#pragma unroll
-      for (int d = 1; d < TP; d++) {
-        if (d < p.tp) {
-          const int src = (p.rank + d) % p.tp;
-          const int foff = par * SLOT_BYTES + src * PEER_STRIDE + FAST16_FLAG_OFF + my_tl * 64;
-          unsigned f = (unsigned)BLD1(r_loc, foff, A_SYS);
-          for (int spin = 0; f != epoch; spin++) {
-            if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-            asm volatile("" ::: "memory");
-            if (spin >= 512) __builtin_amdgcn_s_sleep(1);
-            f = (unsigned)BLD1(r_loc, foff, A_SYS);
-          }
-        }
-      }
-      v4i pkr[TP - 1];
-#pragma unroll
-      for (int d = 1; d < TP; d++) {
-        if (d < p.tp) {
-          const int src = (p.rank + d) % p.tp;
-          const int off = par * SLOT_BYTES + src * PEER_STRIDE + (row * H + gcol) * 2;
-          pkr[d - 1] = BLD(r_loc, off, A_SYS);
-        }
-      }
-#pragma unroll
-      for (int d = 1; d < TP; d++) {
-        if (d < p.tp) {
-#pragma unroll
-          for (int i = 0; i < 4; i++) {
-            s0[i] += bf2f((uint32_t)pkr[d - 1][i] & 0xffffu);
-            s1[i] += bf2f((uint32_t)pkr[d - 1][i] >> 16);
-          }
-        }
-      }
-    }
+    reduce_o(p, r_loc, par, epoch, row, tid, s0, s1);
     v4i out_res;
     float ss = 0.f;
 #pragma unroll
@@ -2023,6 +1935,9 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     bar();
     epoch = s_epoch;
     par = (int)(epoch & 1u);
+    if (b < NTILE + p.M && tid == 0) {
+      store_llc(p.pflags + par * PF_BANK_STRIDE + PF_OFF_XQ_RDY + (b - NTILE) * 16, epoch);
+    }
   }
 
   // PHASE 1 -> PHASE 2 GATE
@@ -2034,7 +1949,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
       for (int spin = 0; (f >> 8) != (epoch & 0x00ffffffu); spin++) {
         if (spin > (1 << 22)) { trip(p, __LINE__); break; }
         asm volatile("" ::: "memory");
-        __builtin_amdgcn_s_sleep(1);
+        if (spin >= 16) __builtin_amdgcn_s_sleep(1);
         f = load_llc(p1ptr);
       }
       s_ng = (int)(f & 0xffu);
@@ -2195,7 +2110,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
       for (int spin = 0; (rf >> 8) != (epoch & 0x00ffffffu); spin++) {
         if (spin > (1 << 22)) { trip(p, __LINE__); rf = 0xffu; break; }
         asm volatile("" ::: "memory");
-        __builtin_amdgcn_s_sleep(1);
+        if (spin >= 16) __builtin_amdgcn_s_sleep(1);
         rf = load_llc(rptr);
       }
       s_dn_g = (rf == 0xffu) ? -1 : (int)(rf & 0xffu);

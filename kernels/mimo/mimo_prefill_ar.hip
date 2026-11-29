@@ -1164,6 +1164,191 @@ __global__ void __launch_bounds__(THREADS, 3) mimo_prefill_ar_rs_ag_staged_kerne
   rs_ag<MODE, FUSED, true, true>(p);
 }
 
+// Short TP4 collectives keep the whole row resident through the epilogue.
+// DIRECT broadcasts the original 16-bit words. STRIPED scatters four
+// words per lane to each owner, then gathers one four-element FP32 sum
+// from each owner, compressed only after reduction. The two parity banks,
+// per-sender flags and last-WG epoch advance match large prefill.
+template <int rank, bool DIRECT, int FUSED>
+__global__ void __launch_bounds__(THREADS) row_ar_kernel(Params p) {
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int elem = row * 4096 + tid * 16;
+  const unsigned ep = __builtin_amdgcn_readfirstlane(BLD1(rsrc(p.ctl), 0, A_SC1));
+  const size_t bank = (ep & 1u) * BANK_BYTES;
+  constexpr int slot = rank * (int)PEER_STRIDE;
+  const int flag = (int)FLG_OFF + row * 64;
+  const v4i raw0 = *reinterpret_cast<const v4i*>(p.x + elem);
+  const v4i raw1 = *reinterpret_cast<const v4i*>(p.x + elem + 8);
+  if (p.in_is_f16_x4) {
+    *reinterpret_cast<v4i*>(const_cast<uint16_t*>(p.x) + elem) = {};
+    *reinterpret_cast<v4i*>(const_cast<uint16_t*>(p.x) + elem + 8) = {};
+  }
+  auto decode = [&](uint32_t w) -> f32x2 {
+    if (!p.in_is_f16_x4) return {bf2f(w & 0xffff), bf2f(w >> 16)};
+    float lo, hi;
+    asm("v_cvt_f32_f16 %0, %2\n\tv_cvt_f32_f16_sdwa %1, %2 src0_sel:WORD_1"
+        : "=&v"(lo), "=v"(hi) : "v"(w));
+    return {lo * 4.f, hi * 4.f};
+  };
+  float acc[16];
+  const int lane = tid & 63;
+  // The three independent links issue in flight together; there is no
+  // bulk-mode AID work queue. Statically resolving the four ranks keeps
+  // the peer descriptors scalar and avoids kernarg loads in the handshake.
+#pragma unroll
+  for (int d = 1; d < 4; ++d) {
+    const int peer = rank ^ d;
+    const auto dst = rsrc(p.ipc[peer] + bank);
+    if constexpr (DIRECT) {
+      BST4(raw0, dst, slot + row * 8192 + tid * 16, A_SYS);
+      BST4(raw1, dst, slot + row * 8192 + tid * 16 + 4096, A_SYS);
+    } else {
+      const v2i vals = peer == 0 ? raw0.xy : peer == 1 ? raw0.zw : peer == 2 ? raw1.xy : raw1.zw;
+      __builtin_amdgcn_raw_buffer_store_b64(vals, dst, slot + row * 2048 + tid * 8, 0, A_SYS);
+    }
+  }
+  auto exchange = [&](int stage) {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();
+    if (tid < 3) {
+      const int peer = rank ^ (tid + 1);
+      auto* addr = p.ipc[peer] + bank + stage + slot + flag;
+      asm volatile("global_store_dword %0, %1, off sc0 sc1" :: "v"(addr), "v"(ep) : "memory");
+      const auto local = rsrc(p.ipc[rank] + bank + stage);
+      const int peer_flag = peer * (int)PEER_STRIDE + flag;
+      for (unsigned spin = 0;; ++spin) {
+        asm volatile("" ::: "memory");
+        if ((unsigned)BLD1(local, peer_flag, A_SYS) == ep) break;
+        if (spin == (1u << 23)) {
+          trip(p, __LINE__);
+          break;
+        }
+      }
+    }
+    bar();
+  };
+  exchange(0);
+  const auto local = rsrc(p.ipc[rank] + bank);
+  if constexpr (!DIRECT) {
+    const v2i self = rank == 0 ? raw0.xy : rank == 1 ? raw0.zw : rank == 2 ? raw1.xy : raw1.zw;
+    f32x2 sum[2];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const v2i v = r == rank ? self : __builtin_amdgcn_raw_buffer_load_b64(local,
+          r * (int)PEER_STRIDE + row * 2048 + tid * 8, 0, A_SYS);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const f32x2 y = decode(v[j]);
+        sum[j] = r ? sum[j] + y : y;
+      }
+    }
+    // Pack four signed values on a common binary grid; this avoids a
+    // second FP8/int8 quantizer and its outlier-dependent rounding error.
+    v2i value;
+    int exponent = 0;
+    if constexpr (FUSED == 0) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j)
+        value[j] = f2bf(sum[j].x) | (f2bf(sum[j].y) << 16);
+    } else {
+      float peak = fmaxf(fmaxf(fabsf(sum[0].x), fabsf(sum[0].y)),
+                         fmaxf(fabsf(sum[1].x), fabsf(sum[1].y)));
+      // FP8 bin boundaries need extra guard bits. Keep the same 9-byte
+      // packet: one lane per eight sends the common exponent; its seven
+      // neighbors use that byte for the low two bits of each mantissa.
+      if constexpr (FUSED >= 3) peak = dpp_max8_f(peak);
+      const bool extra = FUSED >= 3 && (lane & 7) != 0;
+      const int precision = extra ? 16 : 14;
+      exponent = max((int)(__float_as_uint(peak) >> 23) - precision, 1);
+      const float inv = __uint_as_float((254 - exponent) << 23);
+      int tails = 0;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int limit = extra ? 131071 : 32767;
+        const int a = min(__float2int_rn(sum[j].x * inv), limit);
+        const int b = min(__float2int_rn(sum[j].y * inv), limit);
+        const int shift = extra ? 2 : 0;
+        value[j] = ((a >> shift) & 0xffff) | ((unsigned)(b >> shift) << 16);
+        tails |= ((a & 3) | ((b & 3) << 2)) << (4*j);
+      }
+      if (extra) exponent = tails;
+    }
+    const int wave = tid >> 6;
+    constexpr int stripe = 512 + (FUSED ? 64 : 0);
+    const int wave_off = (row * 4 + wave) * stripe;
+#pragma unroll
+    for (int d = 1; d < 4; ++d) {
+      const auto dst = rsrc(p.ipc[rank ^ d] + bank + STAGE_BYTES);
+      __builtin_amdgcn_raw_buffer_store_b64(value, dst, slot + wave_off + lane * 8, 0, A_SYS);
+      if constexpr (FUSED) __builtin_amdgcn_raw_buffer_store_b8((uint8_t)exponent, dst,
+          slot + wave_off + 512 + lane, 0, A_SYS);
+    }
+    exchange(STAGE_BYTES);
+    const auto ag = rsrc(p.ipc[rank] + bank + STAGE_BYTES);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const v2i v = r == rank ? value : __builtin_amdgcn_raw_buffer_load_b64(ag,
+          r * (int)PEER_STRIDE + wave_off + lane * 8, 0, A_SYS);
+      const bool extra = FUSED >= 3 && (lane & 7) != 0;
+      unsigned tag = 0;
+      float scale = 1.f;
+      if constexpr (FUSED != 0) {
+        tag = r == rank ? exponent : (uint8_t)__builtin_amdgcn_raw_buffer_load_b8(ag,
+            r * (int)PEER_STRIDE + wave_off + 512 + lane, 0, A_SYS);
+        const unsigned ex = FUSED >= 3 ? __shfl(tag, lane & ~7) : tag;
+        scale = __uint_as_float((extra ? max((int)ex - 2, 1) : ex) << 23);
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        if constexpr (FUSED == 0) {
+          acc[4*r+2*j] = bf2f((uint32_t)v[j] & 0xffff);
+          acc[4*r+2*j+1] = bf2f((uint32_t)v[j] >> 16);
+        } else {
+          int a = (int16_t)v[j], b = v[j] >> 16;
+          if (extra) {
+            a = a * 4 + ((tag >> (4*j)) & 3);
+            b = b * 4 + ((tag >> (4*j+2)) & 3);
+          }
+          acc[4*r+2*j] = a * scale;
+          acc[4*r+2*j+1] = b * scale;
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const int off = r * (int)PEER_STRIDE + row * 8192 + tid * 16;
+      const v4i a = r == rank ? raw0 : BLD4(local, off, A_SYS);
+      const v4i b = r == rank ? raw1 : BLD4(local, off + 4096, A_SYS);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const f32x2 v = decode((uint32_t)(j < 4 ? a[j] : b[j-4]));
+        acc[2*j] = r ? acc[2*j] + v.x : v.x;
+        acc[2*j+1] = r ? acc[2*j+1] + v.y : v.y;
+      }
+    }
+  }
+  auto* res = p.out_resid ? p.out_resid : const_cast<uint16_t*>(p.resid);
+  if constexpr (FUSED >= 2) {
+    __shared__ float sums[4], maxima[4];
+    const v4i* g = reinterpret_cast<const v4i*>(p.gamma + tid * 16);
+    fused_rmsnorm_row_4096<FUSED>(acc, p.resid, res, g[0], g[1], p.out,
+        p.out_fp8, p.out_fp8_s, row, tid, p.eps, sums, maxima);
+  } else if constexpr (FUSED == 1) {
+    store_add_resid_16(acc, p.resid, res, p.out, elem);
+  } else {
+    store_bf16_16(p.out, elem, acc);
+  }
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  bar();
+  if (!tid && atomic_inc_llc(p.ctl + 1) + 1u == (unsigned)(p.numel / 4096)) {
+    const auto ctl = rsrc(p.ctl);
+    BST1(0, ctl, 4, A_SC1);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    BST1(ep + 1u, ctl, 0, A_SC1);
+  }
+}
+
 // ============================================================================
 // Split-Phase Kernels (for single-GPU simulated TP4/TP8 round-trip testing
 // without cross-rank live deadlock, using the EXACT same math & IPC layout!)
@@ -1572,11 +1757,42 @@ static inline int validate_params(const mimo_prefill_ar::Params& p) {
       DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, 4, WGS, STREAM, P);                         \
   } while (0)
 
+template <int R, bool DIRECT>
+static inline void launch_rows(const mimo_prefill_ar::Params& p, void* stream) {
+#define ROW_CASE(F) case F: hipLaunchKernelGGL((mimo_prefill_ar::row_ar_kernel<R,DIRECT,F>), \
+    dim3(p.numel / 4096), dim3(mimo_prefill_ar::THREADS), 0, (hipStream_t)stream, p); break
+  switch (p.fused_op) {
+    ROW_CASE(0); ROW_CASE(1); ROW_CASE(2); ROW_CASE(3); ROW_CASE(4);
+  }
+#undef ROW_CASE
+}
+
+template <bool DIRECT>
+static inline void launch_rows_tp4(const mimo_prefill_ar::Params& p, void* stream) {
+  switch (p.rank) {
+    case 0: launch_rows<0, DIRECT>(p, stream); break;
+    case 1: launch_rows<1, DIRECT>(p, stream); break;
+    case 2: launch_rows<2, DIRECT>(p, stream); break;
+    case 3: launch_rows<3, DIRECT>(p, stream); break;
+  }
+}
+
 extern "C" int mimo_prefill_ar_launch(const void* params_ptr, void* stream) {
   const auto& p = *reinterpret_cast<const mimo_prefill_ar::Params*>(params_ptr);
   const int vrc = validate_params(p);
   if (vrc != 0) return vrc;
   (void)hipGetLastError();
+  if constexpr (mimo_prefill_ar::TP == 4) {
+    if (p.hidden == 4096 && p.numel <= 128 * 4096 && !(p.numel & 4095) &&
+        p.mode != 1 && (p.routing_mode == 0 || p.routing_mode == 1)) {
+      // Direct saves a rendezvous for short rows; beyond the crossover
+      // the three copies of each raw input cost more than a striped AG.
+      const int direct_rows = p.fused_op >= 3 ? 24 : 16;
+      if (p.numel <= direct_rows * 4096) launch_rows_tp4<true>(p, stream);
+      else launch_rows_tp4<false>(p, stream);
+      return (int)hipGetLastError();
+    }
+  }
   const int wgs = compute_grid_wgs(p);
   const bool can_route = mimo_prefill_ar::TP == 4 && wgs >= 4 && (wgs & 3) == 0;
   if (can_route && p.routing_mode == 2) {

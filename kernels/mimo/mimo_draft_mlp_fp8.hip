@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// High-Occupancy 2-Launch W8A16 (INT8 Weights + BF16 Activations) Draft SwiGLU MLP +
-// xGMI TP All-Reduce + Row-Sharded Zero-CrossWG-Sync Residual + RMSNorm
-// for MiMo-V2.6 5-layer DFlash draft model on gfx942 (H = 4096, I_local = 4096, TP4/TP8, M <= 16).
-//
-// Key architectural upgrades over the 1-launch W8A8 Quant/Bridge kernel:
-//   1. W8A16 (per-row block-128 INT8 weights -> register SDWA sext+cvt+perm -> v_mfma_f32_16x16x16bf16_1k):
-//      - Identical 50.3 MB/layer INT8 weight HBM footprint (2x smaller than BF16).
-//      - Eliminates QuantX WGs, Bridge WGs, rdy_x/rdy_inter/rdy_a MALL polling, and activation quant error
-//        (boosts SQNR from ~39.7 dB -> ~43.6 dB vs BF16 reference!).
-//   2. 2-launch split (`mimo_draft_gu_silu_w8a16_kernel` -> `mimo_draft_down_xgpu_w8a16_kernel`):
-//      - Keeps VGPRs at 63 (GU, 8 waves/SIMD) and 68 (Down+Reducer, 7 waves/SIMD), 0 spills!
-//      - Allows L1+L2 cached reads of both `x` and padded-stride `inter` (INTER_STRIDE = 4160 BF16 = 8320 B,
-//        breaking the 8192 B 4-way L1 set-aliasing stride at M = 8..16!).
-//   3. Row-sharded Reducer (`M` WGs, 512 threads = 1 WG per row covering all 4096 cols in 1 pass):
-//      - Eliminates `ss_buf`/`ss_tag` cross-WG reduction traffic and 3 cross-WG barriers; reduces RMSNorm
-//        sum-of-squares across all 4096 cols in 1 intra-WG LDS barrier (~0.8 us total reducer tail).
-//   4. 64B cache-line-isolated IPC flags (`FAST16_FLAG_OFF = 262144`) inside the shared `XgpuOWorkspace`
-//      IPC buffer (`IPC_BYTES` and `ctl[0]` epoch protocol 100% unchanged).
+// MiMo-V2.6 DFlash SwiGLU, down projection, xGMI TP reduction and optional RMSNorm.
+// M<=16: a single persistent launch, with block-128 INT8 weights expanded exactly
+// to BF16 for MFMA. M=17..128: separate GU and down launches sharing a padded
+// BF16 intermediate. TP8 also has a separate high-batch INT8-activation path.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <math.h>
@@ -42,7 +28,7 @@ constexpr int MMAX = 144;                       // matches mimo_xgpu_o::MMAX_LEG
 constexpr int MMAX_HI = 512;                    // matches mimo_xgpu_o::MMAX for high-batch bs=32..64 (M=129..512)!
 static_assert(H == 4096 && (I_LOC == 4096 || I_LOC == 2048), "mimo_draft_mlp_fp8 targets H=4096, I_local in {2048, 4096}");
 
-enum { A_SC0 = 1, A_NT = 2, A_SC1 = 16, A_SYS = 17, A_W = 18 };
+enum { A_SC0 = 1, A_NT = 2, A_SC1 = 16, A_SYS = 17, A_W = A_NT };
 
 // Exact mimo_xgpu_o IPC layout so we reuse XgpuOWorkspace.ipc_ptrs / ss_buf / ss_tag / ctl directly!
 constexpr int PAYLOAD_BYTES = MMAX * H * 2;
@@ -77,6 +63,7 @@ static_assert(RS_QSC_OFF + RS_M_MAX * NTILE * 2 <= AG_BUF_OFF && AG_FLAG_OFF + 4
 typedef int v4i __attribute__((ext_vector_type(4)));
 typedef int v2i __attribute__((ext_vector_type(2)));
 typedef float v4f __attribute__((ext_vector_type(4)));
+typedef float v2f __attribute__((ext_vector_type(2)));
 typedef short v4s __attribute__((ext_vector_type(4)));
 
 struct Params {
@@ -108,6 +95,7 @@ struct Params {
   int M;
   float eps;
 };
+static_assert(TP != 4 || sizeof(Params) == 208, "TP4 draft MLP kernarg ABI");
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
   const unsigned long long a = (unsigned long long)p;
@@ -136,6 +124,11 @@ __device__ __forceinline__ uint32_t load_llc(const unsigned* ptr) {
   asm volatile("global_load_dword %0, %1, off sc1\n\ts_waitcnt vmcnt(0)" : "=v"(val) : "v"(ptr) : "memory");
   return val;
 }
+// d is in [0,tp]. The final slot is local; the others follow ring order.
+__device__ __forceinline__ int ring_peer(int rank, int d, int tp) {
+  const int peer = rank + d;
+  return peer < tp ? peer : peer - tp;
+}
 __device__ __forceinline__ void inv_l1() {
   asm volatile("buffer_inv sc0" ::: "memory");
 }
@@ -148,6 +141,35 @@ __device__ __forceinline__ uint32_t f2bf(float f) {
 __device__ __forceinline__ v4s s01(v4i v) { return __builtin_bit_cast(v4s, (v2i){v.x, v.y}); }
 __device__ __forceinline__ v4s s23(v4i v) { return __builtin_bit_cast(v4s, (v2i){v.z, v.w}); }
 __device__ __forceinline__ void bar() { asm volatile("s_waitcnt lgkmcnt(0)\n s_barrier" ::: "memory"); }
+
+// Fetch full cache lines row-wise, then transpose into MFMA lane order in
+// wave-private LDS. The second wave barrier protects reuse by the next tile.
+template <int STRIDE, int AUX, int MT>
+__device__ __forceinline__ void fetch_rows(v4i (&a)[MT][4], __amdgpu_buffer_rsrc_t src,
+                                           int m, int mt0, int kb, int kg, int c) {
+#pragma unroll
+  for (int t = 0; t < MT; ++t) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int rm = (mt0 + t) * 16 + q * 4 + kg;
+      const int off = ((rm < m ? rm : 0) * STRIDE + kb * 128 + c * 8) * 2;
+      a[t][q] = BLD(src, off, AUX);
+    }
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+template <int MT>
+__device__ __forceinline__ void transpose_rows(v4i (&a)[MT][4], v4i (&sm)[16][17], int kg, int c) {
+#pragma unroll
+  for (int t = 0; t < MT; ++t) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) sm[q * 4 + kg][c] = a[t][q];
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int q = 0; q < 4; ++q) a[t][q] = sm[c][q * 4 + kg];
+    __builtin_amdgcn_wave_barrier();
+  }
+}
 __device__ __forceinline__ float wave_sum64(float v) {
   v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xF, 0xF, false));
   v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xF, 0xF, false));
@@ -160,6 +182,75 @@ __device__ __forceinline__ float wave_sum64(float v) {
 __device__ __attribute__((noinline, cold)) void trip(const Params& p, unsigned line) {
   atomicAdd(p.ctl + 63, 1u);
   tile_guard::trip(tile_guard::XGPU, line);
+}
+
+// A reducer wave consumes 32 consecutive N tiles. Wait cheaply on the first
+// local tile while the producers compute, then check FOUR peers concurrently:
+// each 16-lane group checks 16 tiles from its peer with each of two loads.
+// Reconverge the entire wave before any lane reads its eight BF16 outputs.
+template <int FLAG_BASE, int STRIDE>
+__device__ __forceinline__ void wait_row_tiles(const Params& p,
+    __amdgpu_buffer_rsrc_t ipc, int slot, unsigned ep, int wave, int lane) {
+  const int base = slot + FLAG_BASE + wave * 32 * STRIDE;
+  if (threadIdx.x == 0) {
+    const int first = slot + FLAG_BASE + (blockIdx.x & 7) * 32 * STRIDE + p.rank * PEER_STRIDE;
+    for (int spin = 0; ; ++spin) {
+      unsigned f;
+      asm volatile("buffer_load_dword %0, %1, %2, 0 offen sc1\n\ts_waitcnt vmcnt(0)"
+                   : "=v"(f) : "v"(first), "s"(ipc) : "memory");
+      if (f == ep) break;
+      if (spin > (1 << 22)) { trip(p, __LINE__); break; }
+      __builtin_amdgcn_s_sleep(4);
+    }
+  }
+  bar();
+#pragma unroll
+  for (int g = 0; g < TP; g += 4) {
+    const int src = g + (lane >> 4);
+    if (src < p.tp) {
+      const int off = base + src * PEER_STRIDE + (lane & 15) * STRIDE;
+      for (int spin = 0; ; ++spin) {
+        unsigned f, h;
+        asm volatile("buffer_load_dword %0, %2, %4, 0 offen sc0 sc1\n\t"
+                     "buffer_load_dword %1, %3, %4, 0 offen sc0 sc1\n\t"
+                     "s_waitcnt vmcnt(0)"
+                     : "=&v"(f), "=v"(h) : "v"(off), "v"(off + 16 * STRIDE), "s"(ipc) : "memory");
+        if (f == ep && h == ep) break;
+        if (spin > (1 << 22)) { trip(p, __LINE__); break; }
+        __builtin_amdgcn_s_sleep(1);
+      }
+    }
+  }
+  __builtin_amdgcn_wave_barrier();
+}
+
+// Issue independent payload reads together, then accumulate in precisely the
+// original order (local-first ring for M<=16; absolute rank for M>16).
+template <bool RING>
+__device__ __forceinline__ void add_row_tiles(const Params& p,
+    __amdgpu_buffer_rsrc_t ipc, int row_off, float (&lo)[4], float (&hi)[4]) {
+#pragma clang loop unroll(disable)
+  for (int g = 0; g < TP; g += 4) {
+    v4i pk[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int d = g + k;
+      if (d < p.tp) {
+        const int src = RING ? ring_peer(p.rank, d, p.tp) : d;
+        pk[k] = BLD(ipc, row_off + src * PEER_STRIDE, A_SYS);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      if (g + k < p.tp) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          lo[i] += bf2f((uint32_t)pk[k][i] & 0xffffu);
+          hi[i] += bf2f((uint32_t)pk[k][i] >> 16);
+        }
+      }
+    }
+  }
 }
 
 // Signed INT8x4 -> BF16x4 exact register unpack via hardware SDWA sext + v_cvt_f32_i32 + v_perm_b32.
@@ -326,14 +417,15 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_gu_silu_w8a16_kernel(Params
     return;
   }
 
-  // Multi-tile path (MT in {2, 4, 8} for M <= 32, 64, 128; loops over 16-row tiles while reusing weights!)
-  // On TP8 (NTILE_GU = 128), split MT>=4 across dim3(128, 2) = 256 WGs -> fills 256/304 CUs (2x parallelism)!
-  // With PF1 on TP8 MT>=4, MT_BLK=4 processes 64 rows/pass with 0 spills and 2x fewer weight HBM reloads.
-  if constexpr (TP == 8 && MT >= 2) {
-    constexpr int MT_BLK = MT / 2;  // 1 pass per WG: MT=2 -> 1 tile/WG, MT=4 -> 2 tiles/WG, MT=8 -> 4 tiles/WG!
-    const int mt0 = (blockIdx.y > 0) ? (MT / 2) : 0;
+  // PF1 keeps up to four row tiles in flight. At TP4 this covers M32/M64
+  // without fetching and expanding the same GU weights again for rows 32..63.
+  // At TP8 the second grid dimension owns the other half of the rows.
+  if constexpr (MT >= 2 && (TP == 8 || MT <= 4)) {
+    constexpr int MT_BLK = TP == 8 ? MT / 2 : MT;
+    const int mt0 = TP == 8 ? blockIdx.y * MT_BLK : 0;
     if (mt0 * 16 >= p.M) return;
-    __shared__ float red[2][8][16][16];
+    __shared__ v2f red[8][16][16];
+    __shared__ v4i sx[8][16][17];
     v4i wg0, wg1, wu0, wu1;
     {
       const int off = kb0 * 4096 + lane * 16;
@@ -352,6 +444,8 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_gu_silu_w8a16_kernel(Params
     for (int i = 0; i < 4; i++) {
       const int kb = kb0 + i;
       const uint32_t sgu = (uint32_t)BLD1(r_s13, (kb * 16 + c) * 4, 0);
+      v4i a[MT_BLK][4];
+      fetch_rows<H, 0>(a, r_x, p.M, mt0, kb, kg, c);
       const float wsg = bf2f(sgu & 0xffffu);
       const float wsu = bf2f(sgu >> 16);
       const v4i cwg0 = wg0, cwg1 = wg1, cwu0 = wu0, cwu1 = wu1;
@@ -362,44 +456,27 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_gu_silu_w8a16_kernel(Params
         wu0 = BLD(r_w13, noff + 2048, A_W);
         wu1 = BLD(r_w13, noff + 3072, A_W);
       }
-      const v4s g0 = unpack_i8x4_bf16(cwg0.x), g1 = unpack_i8x4_bf16(cwg0.y);
-      const v4s g2 = unpack_i8x4_bf16(cwg0.z), g3 = unpack_i8x4_bf16(cwg0.w);
-      const v4s g4 = unpack_i8x4_bf16(cwg1.x), g5 = unpack_i8x4_bf16(cwg1.y);
-      const v4s g6 = unpack_i8x4_bf16(cwg1.z), g7 = unpack_i8x4_bf16(cwg1.w);
-      const v4s u0 = unpack_i8x4_bf16(cwu0.x), u1 = unpack_i8x4_bf16(cwu0.y);
-      const v4s u2 = unpack_i8x4_bf16(cwu0.z), u3 = unpack_i8x4_bf16(cwu0.w);
-      const v4s u4 = unpack_i8x4_bf16(cwu1.x), u5 = unpack_i8x4_bf16(cwu1.y);
-      const v4s u6 = unpack_i8x4_bf16(cwu1.z), u7 = unpack_i8x4_bf16(cwu1.w);
+      transpose_rows(a, sx[wave], kg, c);
+      // Walk the K fragments in order, but issue independent row tiles and
+      // gate/up chains back-to-back. Each expanded fragment dies immediately.
+      v4f pg[MT_BLK] = {}, pu[MT_BLK] = {};
 #pragma unroll
-      for (int t = 0; t < MT_BLK; t++) {
-        const int rm = (mt0 + t) * 16 + c;
-        const int rc = (rm < p.M) ? rm : 0;
-        const int xk = (rc * H + kg * 8) * 2 + kb * 256;
-        const v4i x0 = BLD(r_x, xk + 0, A_SC0);
-        const v4i x1 = BLD(r_x, xk + 64, A_SC0);
-        const v4i x2 = BLD(r_x, xk + 128, A_SC0);
-        const v4i x3 = BLD(r_x, xk + 192, A_SC0);
-        v4f pg = {0.f, 0.f, 0.f, 0.f}, pu = {0.f, 0.f, 0.f, 0.f};
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x0), g0, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x0), g1, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x1), g2, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x1), g3, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x2), g4, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x2), g5, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x3), g6, pg, 0, 0, 0);
-        pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x3), g7, pg, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x0), u0, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x0), u1, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x1), u2, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x1), u3, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x2), u4, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x2), u5, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(x3), u6, pu, 0, 0, 0);
-        pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(x3), u7, pu, 0, 0, 0);
+      for (int k = 0; k < 8; ++k) {
+        const v4s g = unpack_i8x4_bf16((k < 4 ? cwg0 : cwg1)[k & 3]);
+        const v4s u = unpack_i8x4_bf16((k < 4 ? cwu0 : cwu1)[k & 3]);
+#pragma unroll
+        for (int t = 0; t < MT_BLK; ++t) {
+          const v4s x = (k & 1) ? s23(a[t][k / 2]) : s01(a[t][k / 2]);
+          pg[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(x, g, pg[t], 0, 0, 0);
+          pu[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(x, u, pu[t], 0, 0, 0);
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < MT_BLK; ++t) {
 #pragma unroll
         for (int r = 0; r < 4; r++) {
-          acc_g[t][r] += pg[r] * wsg;
-          acc_u[t][r] += pu[r] * wsu;
+          acc_g[t][r] += pg[t][r] * wsg;
+          acc_u[t][r] += pu[t][r] * wsu;
         }
       }
     }
@@ -409,20 +486,17 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_gu_silu_w8a16_kernel(Params
       if (m_base >= p.M) break;
 #pragma unroll
       for (int r = 0; r < 4; r++) {
-        red[0][wave][kg * 4 + r][c] = acc_g[t][r];
-        red[1][wave][kg * 4 + r][c] = acc_u[t][r];
+        red[wave][kg * 4 + r][c] = (v2f){acc_g[t][r], acc_u[t][r]};
       }
       bar();
       if (tid < 256) {
         const int ml = tid >> 4, col = tid & 15;
         const int mg = m_base + ml;
         if (mg < p.M) {
-          float gv = 0.f, uv = 0.f;
+          v2f sum = {};
 #pragma unroll
-          for (int w = 0; w < 8; w++) {
-            gv += red[0][w][ml][col];
-            uv += red[1][w][ml][col];
-          }
+          for (int w = 0; w < 8; w++) sum += red[w][ml][col];
+          const float gv = sum.x, uv = sum.y;
           const float y = (gv * __builtin_amdgcn_rcpf(1.f + __builtin_amdgcn_exp2f(-(gv * 1.44269504088896340736f)))) * uv;
           p.inter[(size_t)mg * OUT_STRIDE + n16 * 16 + col] = (uint16_t)f2bf(y);
         }
@@ -668,10 +742,11 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
     const v2i s2_4 = BLD2(r_s2, (wave * 16 + c) * 8, 0);
     ep = __builtin_amdgcn_readfirstlane(ep);
     const int par = (int)(ep & 1u);
-    // On TP8 (DN_KB_PER_WAVE == 2), every wave only loads 2 K-chunks of w2:
-    // MT_BLK=MT (MT=2 -> 2, MT=4 -> 4, MT=8 -> 8) reads w2 ONLY ONCE per WG with 0 spills!
-    constexpr int MT_BLK = (TP == 8) ? MT : 2;
+    // Reuse each decoded weight over the full M32/M64 block. Cap TP4 at
+    // four row tiles so the wider M128 specialization stays register-bounded.
+    constexpr int MT_BLK = (TP == 8 || MT <= 4) ? MT : 2;
     __shared__ float red[8][16][16];
+    __shared__ v4i sy[8][16][17];
 #pragma clang loop unroll(disable)
     for (int mt0 = 0; mt0 < MT; mt0 += MT_BLK) {
       if (mt0 * 16 >= p.M) break;
@@ -687,39 +762,31 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
       for (int i = 0; i < DN_KB_PER_WAVE; i++) {
         const int kb = kb0 + i, s = i & 1;
         const uint32_t s2w = (uint32_t)((i < 2) ? s2_4.x : s2_4.y);
+        v4i a[MT_BLK][4];
+        fetch_rows<IN_STRIDE, INT_AUX>(a, r_int, p.M, mt0, kb, kg, c);
         const float ws = bf2f((i & 1) ? (s2w >> 16) : (s2w & 0xffffu));
         const v4i cw0 = w2_0[s], cw1 = w2_1[s];
         if (i + 2 < DN_KB_PER_WAVE) {
           w2_0[s] = BLD(r_w2, (kb + 2) * 2048 + lane * 16, A_W);
           w2_1[s] = BLD(r_w2, (kb + 2) * 2048 + 1024 + lane * 16, A_W);
         }
-        const v4s b0 = unpack_i8x4_bf16(cw0.x), b1 = unpack_i8x4_bf16(cw0.y);
-        const v4s b2 = unpack_i8x4_bf16(cw0.z), b3 = unpack_i8x4_bf16(cw0.w);
-        const v4s b4 = unpack_i8x4_bf16(cw1.x), b5 = unpack_i8x4_bf16(cw1.y);
-        const v4s b6 = unpack_i8x4_bf16(cw1.z), b7 = unpack_i8x4_bf16(cw1.w);
+        transpose_rows(a, sy[wave], kg, c);
+        v4f pd[MT_BLK] = {};
 #pragma unroll
-        for (int t = 0; t < MT_BLK; t++) {
-          const int rm = (mt0 + t) * 16 + c;
-          const int rc = (rm < p.M) ? rm : 0;
-          const int ik = (rc * IN_STRIDE + kg * 8) * 2 + kb * 256;
-          const v4i y0 = BLD(r_int, ik + 0, INT_AUX);
-          const v4i y1 = BLD(r_int, ik + 64, INT_AUX);
-          const v4i y2 = BLD(r_int, ik + 128, INT_AUX);
-          const v4i y3 = BLD(r_int, ik + 192, INT_AUX);
-          v4f pd = {0.f, 0.f, 0.f, 0.f};
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(y0), b0, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(y0), b1, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(y1), b2, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(y1), b3, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(y2), b4, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(y2), b5, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(y3), b6, pd, 0, 0, 0);
-          pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(y3), b7, pd, 0, 0, 0);
+        for (int k = 0; k < 8; ++k) {
+          const v4s w = unpack_i8x4_bf16((k < 4 ? cw0 : cw1)[k & 3]);
 #pragma unroll
-          for (int r = 0; r < 4; r++) acc_d[t][r] += pd[r] * ws;
+          for (int t = 0; t < MT_BLK; ++t) {
+            const v4s y = (k & 1) ? s23(a[t][k / 2]) : s01(a[t][k / 2]);
+            pd[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(y, w, pd[t], 0, 0, 0);
+          }
+        }
+#pragma unroll
+        for (int t = 0; t < MT_BLK; ++t) {
+#pragma unroll
+          for (int r = 0; r < 4; r++) acc_d[t][r] += pd[t][r] * ws;
         }
       }
-      const auto r_loc_ipc = rsrc(p.ipc[p.rank]);
       const int c0_dpp = (lane & 7) * 2;
 #pragma unroll
       for (int t = 0; t < MT_BLK; t++) {
@@ -728,17 +795,17 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
 #pragma unroll
         for (int r = 0; r < 4; r++) red[wave][kg * 4 + r][c] = acc_d[t][r];
         bar();
-        if (wave < 2) {
-          // 2 waves (128 lanes) in parallel: wave 0 handles rows 0..7, wave 1 handles rows 8..15!
-          // 64-lane DPP-packed 128-bit ring-order xGMI peer IPC push (4x higher throughput than 1-wave 32-lane!)
-          const int r_loc = wave * 8 + (lane >> 3);
+        // Two waves per destination: each owns an 8-row half and can push to
+        // its peer without serializing the other three peers behind it.
+        if ((wave >> 1) < p.tp) {
+          const int r_loc = (wave & 1) * 8 + (lane >> 3);
           const int r_glob = m_base + r_loc;
           uint32_t pair = 0;
           if (r_glob < p.M) {
-            float s0 = 0.f, s1 = 0.f;
+            v2f sum = {};
 #pragma unroll
-            for (int w = 0; w < 8; w++) { s0 += red[w][r_loc][c0_dpp]; s1 += red[w][r_loc][c0_dpp + 1]; }
-            pair = f2bf(s0) | (f2bf(s1) << 16);
+            for (int w = 0; w < 8; w++) sum += *reinterpret_cast<const v2f*>(&red[w][r_loc][c0_dpp]);
+            pair = f2bf(sum.x) | (f2bf(sum.y) << 16);
           }
           const uint32_t p1 = __builtin_amdgcn_mov_dpp(pair, 0x0b1, 0xf, 0xf, true);
           const uint32_t p2 = __builtin_amdgcn_mov_dpp(pair, 0x04e, 0xf, 0xf, true);
@@ -746,30 +813,27 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
           if (r_glob < p.M && (lane & 3) == 0) {
             const v4i pk = {(int)pair, (int)p1, (int)p2, (int)p3};
             const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + (r_glob * H + n16 * 16 + c0_dpp) * 2;
-#pragma clang loop unroll(disable)
-            for (int d = 1; d < p.tp; d++) {
-              const int peer = (p.rank + d) % p.tp;
-              BST4(pk, rsrc(p.ipc[peer]), off, A_SYS);
+            for (int d = 1 + (wave >> 1); d <= p.tp; d += 4) {
+              const int peer = ring_peer(p.rank, d, p.tp);
+              const auto dst = rsrc(p.ipc[peer]);
+              if (d == p.tp) BST4(pk, dst, off, A_SC1);
+              else BST4(pk, dst, off, A_SYS);
             }
-            BST4(pk, r_loc_ipc, off, A_SC1);
           }
         }
         if (t + 1 < MT_BLK || mt0 + MT_BLK < MT) bar();
       }
     }
-    if (wave < 2) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();
-    if (tid == 0) {
+    if (wave < p.tp && lane == 0) {
       // For M > 16, payload occupies [0..M*8192), which can overlap FAST16_FLAG_OFF (262144 for M>32).
       // Use PAYLOAD_BYTES + n16 * 4 (standard mimo_xgpu_o flag region)!
       const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + PAYLOAD_BYTES + n16 * 4;
-      const auto r_loc_ipc = rsrc(p.ipc[p.rank]);
-#pragma clang loop unroll(disable)
-      for (int d = 1; d < p.tp; d++) {
-        const int peer = (p.rank + d) % p.tp;
-        __builtin_amdgcn_raw_buffer_store_b32((int)ep, rsrc(p.ipc[peer]), foff, 0, A_SYS);
-      }
-      __builtin_amdgcn_raw_buffer_store_b32((int)ep, r_loc_ipc, foff, 0, A_SC1);
+      const int d = wave + 1;
+      const auto dst = rsrc(p.ipc[ring_peer(p.rank, d, p.tp)]);
+      if (d == p.tp) BST1((int)ep, dst, foff, A_SC1);
+      else BST1((int)ep, dst, foff, A_SYS);
     }
     return;
   }
@@ -793,11 +857,9 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
   const unsigned ep = s_ep;
   const int par = (int)(ep & 1u);
   const auto r_loc = rsrc(p.ipc[p.rank]);
-  const int my_tl = tid >> 1;
-  const int flag_off_tile = (MT == 1) ? (FAST16_FLAG_OFF + my_tl * 64) : (PAYLOAD_BYTES + my_tl * 4);
-
-  // Zero-barrier per-tile per-peer IPC poll (each thread polls ONLY its own tile `my_tl`!).
-  // Gentle s_sleep(1) prevents MALL/L2 poll storms from stealing HBM bandwidth from producers!
+  constexpr int FLAG_BASE = MT == 1 ? FAST16_FLAG_OFF : PAYLOAD_BYTES;
+  constexpr int FLAG_STRIDE = MT == 1 ? 64 : 4;
+  wait_row_tiles<FLAG_BASE, FLAG_STRIDE>(p, r_loc, par * SLOT_BYTES, ep, wave, lane);
   if constexpr (MT == 1) {
     float s0[4], s1[4];
 #pragma unroll
@@ -805,62 +867,7 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
       s0[i] = bf2f((uint32_t)res_pk0[i] & 0xffffu);
       s1[i] = bf2f((uint32_t)res_pk0[i] >> 16);
     }
-    // 1) Wait & accumulate local rank FIRST (hides local load+add behind xGMI RTT!)
-    {
-      const int foff0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + flag_off_tile;
-      if ((tid & 1) == 0) {
-        unsigned f0 = (unsigned)BLD1(r_loc, foff0, A_SC1);
-        for (int spin = 0; f0 != ep; spin++) {
-          if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-          __builtin_amdgcn_s_sleep(1);
-          asm volatile("" ::: "memory");
-          f0 = (unsigned)BLD1(r_loc, foff0, A_SC1);
-        }
-      }
-      __builtin_amdgcn_wave_barrier();
-      const int off0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + (rid * H + gcol) * 2;
-      const v4i pk0 = BLD(r_loc, off0, A_SC1);
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        s0[i] += bf2f((uint32_t)pk0[i] & 0xffffu);
-        s1[i] += bf2f((uint32_t)pk0[i] >> 16);
-      }
-    }
-    // 2) Poll all remote peers' flags first (even lanes only -> 2x less MALL poll traffic), then pipeline remote payload loads!
-    if ((tid & 1) == 0) {
-#pragma clang loop unroll(disable)
-      for (int d = 1; d < p.tp; d++) {
-        const int src = (p.rank + d) % p.tp;
-        const int foff = par * SLOT_BYTES + src * PEER_STRIDE + flag_off_tile;
-        unsigned f = (unsigned)BLD1(r_loc, foff, A_SYS);
-        for (int spin = 0; f != ep; spin++) {
-          if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-          __builtin_amdgcn_s_sleep(1);
-          asm volatile("" ::: "memory");
-          f = (unsigned)BLD1(r_loc, foff, A_SYS);
-        }
-      }
-    }
-    __builtin_amdgcn_wave_barrier();
-    v4i pk_rem[TP - 1];
-#pragma unroll
-    for (int d = 1; d < TP; d++) {
-      if (d < p.tp) {
-        const int src = (p.rank + d) % p.tp;
-        const int off = par * SLOT_BYTES + src * PEER_STRIDE + (rid * H + gcol) * 2;
-        pk_rem[d - 1] = BLD(r_loc, off, A_SYS);
-      }
-    }
-#pragma unroll
-    for (int d = 1; d < TP; d++) {
-      if (d < p.tp) {
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-          s0[i] += bf2f((uint32_t)pk_rem[d - 1][i] & 0xffffu);
-          s1[i] += bf2f((uint32_t)pk_rem[d - 1][i] >> 16);
-        }
-      }
-    }
+    add_row_tiles<true>(p, r_loc, par * SLOT_BYTES + (rid * H + gcol) * 2, s0, s1);
     v4i out_res;
     if (do_norm) {
       float ss = 0.f;
@@ -893,6 +900,9 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
         out_res[i] = (int)(f2bf(s0[i]) | (f2bf(s1[i]) << 16));
       }
       *reinterpret_cast<v4i*>(p.res_out + (size_t)rid * H + gcol) = out_res;
+      // Without the RMSNorm rendezvous, wave 0 could advance the epoch
+      // before another wave has even observed its producers' flags.
+      bar();
     }
     if (tid == 0) {
       if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)p.M) {
@@ -903,25 +913,6 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
     return;
   }
 
-  // Multi-row reducer (M > 16): wait once for all TP peers on my_tl, then loop over assigned rows!
-  if ((tid & 1) == 0) {
-#pragma clang loop unroll(disable)
-    for (int d = 0; d < p.tp; d++) {
-      const int src = (p.rank + d) % p.tp;
-      const int foff = par * SLOT_BYTES + src * PEER_STRIDE + flag_off_tile;
-      unsigned f = (d == 0) ? (unsigned)BLD1(r_loc, foff, A_SC1) : (unsigned)BLD1(r_loc, foff, A_SYS);
-      for (int spin = 0; f != ep; spin++) {
-        if (spin > (1 << 22)) {
-          trip(p, __LINE__);
-          break;
-        }
-        __builtin_amdgcn_s_sleep(1);
-        asm volatile("" ::: "memory");
-        f = (d == 0) ? (unsigned)BLD1(r_loc, foff, A_SC1) : (unsigned)BLD1(r_loc, foff, A_SYS);
-      }
-    }
-  }
-  __builtin_amdgcn_wave_barrier();
 #pragma clang loop unroll(disable)
   for (int row = rid; row < p.M; row += n_red) {
     const v4i res_pk = (row == rid) ? res_pk0 : *reinterpret_cast<const v4i*>(p.resid + (size_t)row * H + gcol);
@@ -931,16 +922,7 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
       s0[i] = bf2f((uint32_t)res_pk[i] & 0xffffu);
       s1[i] = bf2f((uint32_t)res_pk[i] >> 16);
     }
-#pragma clang loop unroll(disable)
-    for (int src = 0; src < p.tp; src++) {
-      const int off = par * SLOT_BYTES + src * PEER_STRIDE + (row * H + gcol) * 2;
-      const v4i pk = (src == p.rank) ? BLD(r_loc, off, A_SC1) : BLD(r_loc, off, A_SYS);
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        s0[i] += bf2f((uint32_t)pk[i] & 0xffffu);
-        s1[i] += bf2f((uint32_t)pk[i] >> 16);
-      }
-    }
+    add_row_tiles<false>(p, r_loc, par * SLOT_BYTES + (row * H + gcol) * 2, s0, s1);
     v4i out_res;
     if (do_norm) {
       float ss = 0.f;
@@ -975,6 +957,7 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
       *reinterpret_cast<v4i*>(p.res_out + (size_t)row * H + gcol) = out_res;
     }
   }
+  if (!do_norm) bar();
   if (tid == 0) {
     if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)n_red) {
       store_llc(p.ctl + 16, 0u);
@@ -988,9 +971,8 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
 //    for 1 <= M <= 16 (Grid = 256 + M <= 272 <= 304 CUs: 100% 1-wave resident!).
 //
 //    Key optimizations:
-//      1. PF1 1-deep weight prefetch + contiguous LDS-staged activation loads (2x b128 for M<=8,
-//         4x b128 for M<=16, 17-vec4 bank-conflict-free row stride) -> eliminates 8192B 4-way L1
-//         set-aliasing on `x`, cuts MALL activation transactions 2x for M<=8, keeps VGPRs at ~90 (0 spills!).
+//      1. Queue the wave's four K128 GU chunks, with contiguous b128 reads
+//         of activations and a wave-local transpose into MFMA operand order.
 //      2. Zero-epilogue-barrier 64-lane/wave DPP-packed 128-bit A_SC1 stores into K128-packed
 //         double-buffered `inter_par[32][M_CAP][128]` (stays hot in 256MB LLC/MALL; 100% coherent
 //         across all 8 XCDs without expensive `buffer_inv sc1` L2 flushes!).
@@ -998,10 +980,9 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
 //         `rdy_inter[16..23]*16` epoch-tagged ready flags): each XCD produces 1 exact 512-col chunk
 //         (32 tiles), waves N_EPI_WAVES..7 immediately prefetch Phase 2 w2_pack + s2 while waves
 //         0..N_EPI_WAVES-1 finish Phase 1 epilogue, and each Phase 2 wave `w` waits ONLY on chunk `w`!
-//      4. 4x faster 64-lane DPP-packed 128-bit ring-order xGMI peer IPC push + 64B-isolated FAST16 flags.
-//      5. RowPar Reducer WGs (b = 256..256+M-1) pre-load `resid` + optional `gamma` at t=0,
-//         sleep gently on Phase 1 chunk completion before polling per-tile IPC flags, compute TP AR
-//         + residual (+ optional RMSNorm), and advance `ctl[0]` via `store_llc` (zero buffer_wbl2!).
+//      4. Each quad broadcasts a packed 16B payload across its four destination lanes.
+//      5. Row reducers gate on a local output tile, then check peers in parallel before
+//         accumulating residual (+ optional RMSNorm) and advancing ctl[0].
 // ============================================================================
 template <int M_CAP, bool DO_NORM>
 __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Params p) {
@@ -1030,38 +1011,31 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
     __shared__ unsigned s_ep;
     if (tid == 0) s_ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
 
-    // ======================== PHASE 1: Gate + Up (W8A16 PF1 + LDS-staged x) ========================
+    // ======================== PHASE 1: Gate + Up ========================
     if (b < NTILE_GU) {
       const auto r_w13 = rsrc(p.w13_pack + (size_t)n16_gu * NCH * 4096);
       const auto r_s13 = rsrc(p.s13 + (size_t)n16_gu * NCH * 16);
       const auto r_x   = rsrc(p.x);
 
-      v4i wg0, wu0, wg1, wu1;
-      v4i xb[N_BLD];
-      uint32_t sgu;
-      if constexpr (M_CAP > 8) {
-        // For M_CAP=16 (4x b128 x loads), issue fast L1/L2 x loads before HBM weights for clean FIFO ordering
+      struct { v4i g0, g1, u0, u1; } weights[4];
+      v4i xb[4][N_BLD];
+      uint32_t scales[4];
 #pragma unroll
-        for (int q = 0; q < N_BLD; q++) {
-          const int r = q * 4 + lr;
-          xb[q] = BLD(r_x, (((r < p.M) ? r : 0) * H + kb0 * 128 + lk * 8) * 2, 0);
-        }
-        sgu = (uint32_t)BLD1(r_s13, (kb0 * 16 + c) * 4, 0);
-        wg0 = BLD(r_w13, kb0 * 4096 + lane * 16 + 0, A_W);
-        wu0 = BLD(r_w13, kb0 * 4096 + lane * 16 + 2048, A_W);
-        wg1 = BLD(r_w13, kb0 * 4096 + lane * 16 + 1024, A_W);
-        wu1 = BLD(r_w13, kb0 * 4096 + lane * 16 + 3072, A_W);
-      } else {
-        wg0 = BLD(r_w13, kb0 * 4096 + lane * 16 + 0, A_W);
-        wu0 = BLD(r_w13, kb0 * 4096 + lane * 16 + 2048, A_W);
-        wg1 = BLD(r_w13, kb0 * 4096 + lane * 16 + 1024, A_W);
-        wu1 = BLD(r_w13, kb0 * 4096 + lane * 16 + 3072, A_W);
+      for (int k = 0; k < 4; ++k) {
+        scales[k] = (uint32_t)BLD1(r_s13, ((kb0 + k) * 16 + c) * 4, 0);
 #pragma unroll
-        for (int q = 0; q < N_BLD; q++) {
+        for (int q = 0; q < N_BLD; ++q) {
           const int r = q * 4 + lr;
-          xb[q] = BLD(r_x, (((r < p.M) ? r : 0) * H + kb0 * 128 + lk * 8) * 2, 0);
+          xb[k][q] = BLD(r_x, (((r < p.M) ? r : 0) * H + (kb0 + k) * 128 + lk * 8) * 2, 0);
         }
-        sgu = (uint32_t)BLD1(r_s13, (kb0 * 16 + c) * 4, 0);
+      }
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int off = (kb0 + k) * 4096 + lane * 16;
+        weights[k].g0 = BLD(r_w13, off, A_W);
+        weights[k].u0 = BLD(r_w13, off + 2048, A_W);
+        weights[k].g1 = BLD(r_w13, off + 1024, A_W);
+        weights[k].u1 = BLD(r_w13, off + 3072, A_W);
       }
 
       v4f acc_g = {0.f, 0.f, 0.f, 0.f};
@@ -1069,30 +1043,20 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
 
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        const int kb = kb0 + i;
+        const uint32_t sgu = scales[i];
         const float wsg = bf2f(sgu & 0xffffu);
         const float wsu = bf2f(sgu >> 16);
-        const int noff = (kb + 1) * 4096 + lane * 16;
-        const bool do_nxt = (i + 1 < 4);
+        const auto& slot = weights[i];
+        const v4i wg0 = slot.g0, wg1 = slot.g1, wu0 = slot.u0, wu1 = slot.u1;
 
 #pragma unroll
-        for (int q = 0; q < N_BLD; q++) sx[wave][q * 4 + lr][lk] = xb[q];
+        for (int q = 0; q < N_BLD; q++) sx[wave][q * 4 + lr][lk] = xb[i][q];
         __builtin_amdgcn_wave_barrier();
 
         const v4i x0 = sx[wave][rc][kg + 0];
         const v4i x1 = sx[wave][rc][kg + 4];
         const v4i x2 = sx[wave][rc][kg + 8];
         const v4i x3 = sx[wave][rc][kg + 12];
-
-        if (do_nxt) {
-#pragma unroll
-          for (int q = 0; q < N_BLD; q++) {
-            const int r = q * 4 + lr;
-            xb[q] = BLD(r_x, (((r < p.M) ? r : 0) * H + (kb + 1) * 128 + lk * 8) * 2, 0);
-          }
-          sgu = (uint32_t)BLD1(r_s13, ((kb + 1) * 16 + c) * 4, 0);
-        }
-        if constexpr (M_CAP > 8) __builtin_amdgcn_sched_barrier(0);
 
         const v4s ax0 = s01(x0), ax1 = s23(x0), ax2 = s01(x1), ax3 = s23(x1);
         const v4s ax4 = s01(x2), ax5 = s23(x2), ax6 = s01(x3), ax7 = s23(x3);
@@ -1101,25 +1065,21 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax1, unpack_i8x4_bf16(wg0.y), pg, 0, 0, 0);
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax2, unpack_i8x4_bf16(wg0.z), pg, 0, 0, 0);
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax3, unpack_i8x4_bf16(wg0.w), pg, 0, 0, 0);
-        if (do_nxt) wg0 = BLD(r_w13, noff + 0, A_W);
 
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax0, unpack_i8x4_bf16(wu0.x), pu, 0, 0, 0);
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax1, unpack_i8x4_bf16(wu0.y), pu, 0, 0, 0);
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax2, unpack_i8x4_bf16(wu0.z), pu, 0, 0, 0);
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax3, unpack_i8x4_bf16(wu0.w), pu, 0, 0, 0);
-        if (do_nxt) wu0 = BLD(r_w13, noff + 2048, A_W);
 
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax4, unpack_i8x4_bf16(wg1.x), pg, 0, 0, 0);
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax5, unpack_i8x4_bf16(wg1.y), pg, 0, 0, 0);
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax6, unpack_i8x4_bf16(wg1.z), pg, 0, 0, 0);
         pg = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax7, unpack_i8x4_bf16(wg1.w), pg, 0, 0, 0);
-        if (do_nxt) wg1 = BLD(r_w13, noff + 1024, A_W);
 
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax4, unpack_i8x4_bf16(wu1.x), pu, 0, 0, 0);
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax5, unpack_i8x4_bf16(wu1.y), pu, 0, 0, 0);
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax6, unpack_i8x4_bf16(wu1.z), pu, 0, 0, 0);
         pu = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ax7, unpack_i8x4_bf16(wu1.w), pu, 0, 0, 0);
-        if (do_nxt) wu1 = BLD(r_w13, noff + 3072, A_W);
 
 #pragma unroll
         for (int r = 0; r < 4; r++) {
@@ -1184,15 +1144,20 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
       }
     }
 
-    // ======================== PHASE 2: Down_proj W8A16 (PF1 + LDS-staged inter) ========================
-    const auto r_w2 = rsrc(p.w2_pack + (size_t)n16 * NCH_DN * 2048);
-    const auto r_s2 = rsrc(p.s2 + (size_t)n16 * 8 * 16 * 4);
+    // ======================== PHASE 2: Down_proj W8A16 ========================
     const int kb0_dn = wave * DN_KB_PER_WAVE;
-    v4i w2_0 = BLD(r_w2, (kb0_dn + 0) * 2048 + lane * 16, A_W);
-    v4i w2_1 = BLD(r_w2, (kb0_dn + 0) * 2048 + 1024 + lane * 16, A_W);
+    const auto rw = rsrc(p.w2_pack + (size_t)n16 * NCH_DN * 2048);
+    v4i w2_0[DN_KB_PER_WAVE], w2_1[DN_KB_PER_WAVE];
+#pragma unroll
+    for (int i = 0; i < DN_KB_PER_WAVE; ++i) {
+      const int off = (kb0_dn + i) * 2048 + lane * 16;
+      w2_0[i] = BLD(rw, off, A_W);
+      w2_1[i] = BLD(rw, off + 1024, A_W);
+    }
+    const auto r_s2 = rsrc(p.s2 + (size_t)n16 * 8 * 16 * 4);
     const v2i s2_4 = BLD2(r_s2, (wave * 16 + c) * 8, 0);
 
-    // Each wave waits ONLY on its own 512-col chunk `wave` (no WG bar() before Phase 2!)
+    // Each wave waits only for the input K chunk it consumes.
     if (lane == 0) {
       const unsigned* fptr = p.rdy_inter + (16 + wave) * 16;
 #pragma clang loop unroll(disable)
@@ -1203,52 +1168,39 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
     }
     __builtin_amdgcn_wave_barrier();
 
-    v4i yb[N_BLD];
+    v4i a[DN_KB_PER_WAVE][N_BLD];
 #pragma unroll
-    for (int q = 0; q < N_BLD; q++) {
-      const int r = q * 4 + lr;
-      yb[q] = BLD(r_int, ((kb0_dn * M_CAP + ((r < p.M) ? r : 0)) * 128 + lk * 8) * 2, A_SC1);
+    for (int i = 0; i < DN_KB_PER_WAVE; ++i) {
+#pragma unroll
+      for (int q = 0; q < N_BLD; ++q) {
+        const int r = q * 4 + lr;
+        const int off = (((kb0_dn + i) * M_CAP + (r < p.M ? r : 0)) * 128 + lk * 8) * 2;
+        a[i][q] = BLD(r_int, off, A_SC1);
+      }
     }
 
     v4f acc_d = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < DN_KB_PER_WAVE; i++) {
-      const int kb = kb0_dn + i;
-      const bool do_nxt = (i + 1 < DN_KB_PER_WAVE);
       const uint32_t s2w = (uint32_t)((i < 2) ? s2_4.x : s2_4.y);
       const float ws = bf2f((i & 1) ? (s2w >> 16) : (s2w & 0xffffu));
 
 #pragma unroll
-      for (int q = 0; q < N_BLD; q++) sx[wave][q * 4 + lr][lk] = yb[q];
+      for (int q = 0; q < N_BLD; ++q) sx[wave][q * 4 + lr][lk] = a[i][q];
       __builtin_amdgcn_wave_barrier();
-
-      const v4i y0 = sx[wave][rc][kg + 0];
-      const v4i y1 = sx[wave][rc][kg + 4];
-      const v4i y2 = sx[wave][rc][kg + 8];
-      const v4i y3 = sx[wave][rc][kg + 12];
-
-      if (do_nxt) {
-#pragma unroll
-        for (int q = 0; q < N_BLD; q++) {
-          const int r = q * 4 + lr;
-          yb[q] = BLD(r_int, (((kb + 1) * M_CAP + ((r < p.M) ? r : 0)) * 128 + lk * 8) * 2, A_SC1);
-        }
-      }
-      if constexpr (M_CAP > 8) __builtin_amdgcn_sched_barrier(0);
+      const v4i y0 = sx[wave][rc][kg], y1 = sx[wave][rc][kg + 4];
+      const v4i y2 = sx[wave][rc][kg + 8], y3 = sx[wave][rc][kg + 12];
       const v4s ay0 = s01(y0), ay1 = s23(y0), ay2 = s01(y1), ay3 = s23(y1);
       const v4s ay4 = s01(y2), ay5 = s23(y2), ay6 = s01(y3), ay7 = s23(y3);
       v4f pd = {0.f, 0.f, 0.f, 0.f};
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay0, unpack_i8x4_bf16(w2_0.x), pd, 0, 0, 0);
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay1, unpack_i8x4_bf16(w2_0.y), pd, 0, 0, 0);
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay2, unpack_i8x4_bf16(w2_0.z), pd, 0, 0, 0);
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay3, unpack_i8x4_bf16(w2_0.w), pd, 0, 0, 0);
-      if (do_nxt) w2_0 = BLD(r_w2, (kb + 1) * 2048 + lane * 16, A_W);
-
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay4, unpack_i8x4_bf16(w2_1.x), pd, 0, 0, 0);
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay5, unpack_i8x4_bf16(w2_1.y), pd, 0, 0, 0);
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay6, unpack_i8x4_bf16(w2_1.z), pd, 0, 0, 0);
-      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay7, unpack_i8x4_bf16(w2_1.w), pd, 0, 0, 0);
-      if (do_nxt) w2_1 = BLD(r_w2, (kb + 1) * 2048 + 1024 + lane * 16, A_W);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay0, unpack_i8x4_bf16(w2_0[i].x), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay1, unpack_i8x4_bf16(w2_0[i].y), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay2, unpack_i8x4_bf16(w2_0[i].z), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay3, unpack_i8x4_bf16(w2_0[i].w), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay4, unpack_i8x4_bf16(w2_1[i].x), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay5, unpack_i8x4_bf16(w2_1[i].y), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay6, unpack_i8x4_bf16(w2_1[i].z), pd, 0, 0, 0);
+      pd = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ay7, unpack_i8x4_bf16(w2_1[i].w), pd, 0, 0, 0);
 
 #pragma unroll
       for (int r = 0; r < 4; r++) acc_d[r] += pd[r] * ws;
@@ -1259,11 +1211,16 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
       for (int r = 0; r < 4; r++) red2[wave][kg * 4 + r][c] = acc_d[r];
     }
     bar();
-    if (wave != 0) return;
+    if (wave >= TP / 4) return;
 
-    // 64-lane DPP-packed 128-bit ring-order xGMI peer IPC push
+    // One quad has four adjacent BF16 pairs. Broadcast its 16B payload to
+    // every lane, so the four lanes each own one destination (including its
+    // flag). No per-peer loop or redundant eight-wave LDS reductions.
     const int c0 = (lane & 7) * 2;
-    const auto r_loc_ipc = rsrc(p.ipc[p.rank]);
+    const int j = wave * 4;
+    const int peer = j + (lane & 3);
+    uint8_t* dst = (lane & 2) ? ((lane & 1) ? p.ipc[j + 3] : p.ipc[j + 2])
+                              : ((lane & 1) ? p.ipc[j + 1] : p.ipc[j]);
 #pragma unroll
     for (int pass = 0; pass < N_EPI_WAVES; pass++) {
       const int r_loc = pass * 8 + (lane >> 3);
@@ -1277,29 +1234,23 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
         }
         pair = f2bf(s0) | (f2bf(s1) << 16);
       }
-      const uint32_t p1 = __builtin_amdgcn_mov_dpp(pair, 0x0b1, 0xf, 0xf, true);
-      const uint32_t p2 = __builtin_amdgcn_mov_dpp(pair, 0x04e, 0xf, 0xf, true);
-      const uint32_t p3 = __builtin_amdgcn_mov_dpp(p1,   0x04e, 0xf, 0xf, true);
-      if (r_loc < p.M && (lane & 3) == 0) {
-        const v4i pk = {(int)pair, (int)p1, (int)p2, (int)p3};
-        const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + (r_loc * H + n16 * 16 + c0) * 2;
-#pragma clang loop unroll(disable)
-        for (int d = 1; d < p.tp; d++) {
-          const int peer = (p.rank + d) % p.tp;
-          BST4(pk, rsrc(p.ipc[peer]), off, A_SYS);
-        }
-        BST4(pk, r_loc_ipc, off, A_SC1);
+      const v4i pk = {
+        (int)__builtin_amdgcn_mov_dpp(pair, 0x00, 15, 15, true),
+        (int)__builtin_amdgcn_mov_dpp(pair, 0x55, 15, 15, true),
+        (int)__builtin_amdgcn_mov_dpp(pair, 0xaa, 15, 15, true),
+        (int)__builtin_amdgcn_mov_dpp(pair, 0xff, 15, 15, true)
+      };
+      if (r_loc < p.M && peer < p.tp) {
+        uint8_t* addr = dst + par * SLOT_BYTES + p.rank * PEER_STRIDE + (r_loc * H + n16 * 16 + (c0 & ~7)) * 2;
+        if (peer == p.rank) asm volatile("global_store_dwordx4 %0, %1, off sc1" :: "v"(addr), "v"(pk) : "memory");
+        else asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1" :: "v"(addr), "v"(pk) : "memory");
       }
     }
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    if (lane == 0) {
-      const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + FAST16_FLAG_OFF + n16 * 64;
-#pragma clang loop unroll(disable)
-      for (int d = 1; d < p.tp; d++) {
-        const int peer = (p.rank + d) % p.tp;
-        BST1((int)ep, rsrc(p.ipc[peer]), foff, A_SYS);
-      }
-      BST1((int)ep, r_loc_ipc, foff, A_SC1);
+    if (lane < 4 && peer < p.tp) {
+      uint8_t* flag = dst + par * SLOT_BYTES + p.rank * PEER_STRIDE + FAST16_FLAG_OFF + n16 * 64;
+      if (peer == p.rank) asm volatile("global_store_dword %0, %1, off sc1" :: "v"(flag), "v"(ep) : "memory");
+      else asm volatile("global_store_dword %0, %1, off sc0 sc1" :: "v"(flag), "v"(ep) : "memory");
     }
     return;
   }
@@ -1318,21 +1269,8 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
 
   const unsigned ep = s_ep;
   const int par = (int)(ep & 1u);
-  // Sleep on 1 scalar thread until Phase 1 finishes its chunk so reducer WGs generate ZERO
-  // LLC/MALL polling traffic during Phase 1!
-  if (tid == 0) {
-    const unsigned* p1_fptr = p.rdy_inter + (16 + (rid & 7)) * 16;
-#pragma clang loop unroll(disable)
-    for (int spin = 0; load_llc(p1_fptr) != ep; spin++) {
-      if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-      __builtin_amdgcn_s_sleep(8);
-    }
-  }
-  bar();
-
   const auto r_loc = rsrc(p.ipc[p.rank]);
-  const int my_tl = tid >> 1;
-  const int flag_off_tile = FAST16_FLAG_OFF + my_tl * 64;
+  wait_row_tiles<FAST16_FLAG_OFF, 64>(p, r_loc, par * SLOT_BYTES, ep, wave, lane);
 
   float s0[4], s1[4];
 #pragma unroll
@@ -1340,59 +1278,7 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
     s0[i] = bf2f((uint32_t)res_pk0[i] & 0xffffu);
     s1[i] = bf2f((uint32_t)res_pk0[i] >> 16);
   }
-  // 1) Wait & accumulate local rank FIRST (hides local load+add behind xGMI RTT!)
-  {
-    const int foff0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + flag_off_tile;
-    if ((tid & 1) == 0) {
-#pragma clang loop unroll(disable)
-      for (int spin = 0; ; spin++) {
-        unsigned f0;
-        asm volatile("buffer_load_dword %0, %1, %2, 0 offen sc1\n\ts_waitcnt vmcnt(0)"
-                     : "=v"(f0) : "v"(foff0), "s"(r_loc) : "memory");
-        if (f0 == ep) break;
-        if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-        __builtin_amdgcn_s_sleep(1);
-      }
-    }
-    __builtin_amdgcn_wave_barrier();
-    const int off0 = par * SLOT_BYTES + p.rank * PEER_STRIDE + (rid * H + gcol) * 2;
-    const v4i pk0 = BLD(r_loc, off0, A_SC1);
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      s0[i] += bf2f((uint32_t)pk0[i] & 0xffffu);
-      s1[i] += bf2f((uint32_t)pk0[i] >> 16);
-    }
-  }
-  // 2) Poll all remote peers' flags first (even lanes only -> 2x less MALL poll traffic), then stream remote payloads back-to-back
-  //    (non-unrolled peer loops keep VGPRs <= 98 across both TP4 and TP8 with 0 spills!)
-  if ((tid & 1) == 0) {
-#pragma clang loop unroll(disable)
-    for (int d = 1; d < p.tp; d++) {
-      const int src = (p.rank + d) % p.tp;
-      const int foff = par * SLOT_BYTES + src * PEER_STRIDE + flag_off_tile;
-#pragma clang loop unroll(disable)
-      for (int spin = 0; ; spin++) {
-        unsigned f;
-        asm volatile("buffer_load_dword %0, %1, %2, 0 offen sc0 sc1\n\ts_waitcnt vmcnt(0)"
-                     : "=v"(f) : "v"(foff), "s"(r_loc) : "memory");
-        if (f == ep) break;
-        if (spin > (1 << 22)) { trip(p, __LINE__); break; }
-        __builtin_amdgcn_s_sleep(1);
-      }
-    }
-  }
-  __builtin_amdgcn_wave_barrier();
-#pragma clang loop unroll(disable)
-  for (int d = 1; d < p.tp; d++) {
-    const int src = (p.rank + d) % p.tp;
-    const int off = par * SLOT_BYTES + src * PEER_STRIDE + (rid * H + gcol) * 2;
-    const v4i pk = BLD(r_loc, off, A_SYS);
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      s0[i] += bf2f((uint32_t)pk[i] & 0xffffu);
-      s1[i] += bf2f((uint32_t)pk[i] >> 16);
-    }
-  }
+  add_row_tiles<true>(p, r_loc, par * SLOT_BYTES + (rid * H + gcol) * 2, s0, s1);
 
   v4i out_res;
   if constexpr (DO_NORM) {
@@ -1426,6 +1312,7 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
       out_res[i] = (int)(f2bf(s0[i]) | (f2bf(s1[i]) << 16));
     }
     *reinterpret_cast<v4i*>(p.res_out + (size_t)rid * H + gcol) = out_res;
+    bar();  // All tile flags must have been observed before ctl[0] advances.
   }
   if (tid == 0) {
     // Advance shared xgpu_o ctl[0] epoch only after all M reducers finish (zero-wbl2 LLC barrier)

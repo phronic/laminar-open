@@ -50,12 +50,13 @@ struct Params {
   int tp;
   int bs;
   int sel_i64;                  // 1 if select_index is int64, 0 if int32
-  int* valid_rows;              // optional [1] int32 output for L0 cum_prod_prob pre-trim
+  int* valid_rows;              // optional L0 prefix length: INT8 output, BF16 verify input
   float prune_tau;              // cum_prod_prob threshold (<= 0 -> disabled)
   int topk;                     // <=1: fast argmax path; 2 or 4: exact BF16 topk + global softmax
   const uint16_t* norm_w;       // optional [H] bf16 RMSNorm gamma (nullptr -> disabled)
   float norm_eps;               // RMSNorm eps (used only when norm_w != nullptr)
 };
+static_assert(TP != 4 || sizeof(Params) == 160, "TP4 draft head kernarg layout");
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
   const unsigned long long a = (unsigned long long)p;
@@ -173,7 +174,6 @@ __device__ __forceinline__ int load_sel(const Params& p, int m) {
 
 template <int MT>
 __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel(Params p) {
-  __shared__ unsigned s_epoch;
   __shared__ uint64_t s_red[4];
 
   const int tid = threadIdx.x;
@@ -183,9 +183,16 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
   const int col = lane & 15;
   const int b_wg = blockIdx.x;
 
-  if (tid == 0) s_epoch = (unsigned)BLD1(rsrc(p.ctl), 0, AUX_SYS);
-  bar();
-  const unsigned epoch = s_epoch;
+  // valid_rows is the L0 prefix length for verification. Inactive outputs are
+  // never read by verify-advance and must not participate in xGMI rendezvous.
+  const int rows = p.valid_rows ? max(1, min(p.bs, *p.valid_rows)) : p.bs;
+  const int nqtr = p.nvb * 4;
+  const int m = GRID - 1 - b_wg;
+  constexpr int PACK_WGS = NK32 / 4;
+  constexpr bool PACK_X = MT > 1;
+  if (b_wg >= nqtr && m >= rows && (!PACK_X || b_wg >= PACK_WGS)) return;
+  unsigned epoch_lane = lane == 0 ? (unsigned)BLD1(rsrc(p.ctl), 0, AUX_SC1) : 0;
+  const unsigned epoch = __builtin_amdgcn_readfirstlane(epoch_lane);
   const unsigned e16 = epoch & 0xffffu;
   const unsigned par = epoch & 1u;
 
@@ -194,27 +201,58 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
   const auto r_x = rsrc(p.hidden);
 
   int x_row_off[MT];
-  bool row_v[MT];
 #pragma unroll
   for (int mt = 0; mt < MT; mt++) {
     const int r = mt * 16 + col;
-    row_v[mt] = r < p.bs;
-    const int src_row = row_v[mt] ? load_sel(p, r) : 0;
+    // Padded MFMA rows are never consumed. Duplicate row zero rather than
+    // masking every activation load in the K loop.
+    const int src_row = r < rows ? load_sel(p, r) : 0;
     x_row_off[mt] = (src_row * H + kg * 8) * 2;
+  }
+  // For multi-tile M, the original 8192-byte row stride aliases all sixteen
+  // operands in the same L1 sets. Pack once into the native MFMA lane order.
+  // No overlap with either parity of the compact argmax partials. Top-K
+  // and argmax never run concurrently on a single head workspace.
+  constexpr size_t X_OFF = 2ull * BS_MAX * NQTR_MAX * sizeof(uint64_t);
+  static_assert(X_OFF + 2ull * H * MT * 16 <= PART_BYTES);
+  const auto r_packed = rsrc(reinterpret_cast<uint8_t*>(p.part) + X_OFF);
+  if constexpr (PACK_X) {
+    if (b_wg < PACK_WGS) {
+      const int k = b_wg * 4 + wave;
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        const v4i x = BLD(r_x, x_row_off[mt] + k * 64, 0);
+        __builtin_amdgcn_raw_buffer_store_b128(x, r_packed, ((k * MT + mt) * 64 + lane) * 16, 0, AUX_SC1);
+      }
+      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+      bar();
+      if (tid == 0) __hip_atomic_fetch_add(p.ctl + 24, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    if (b_wg >= nqtr && m >= rows) return;
+    if (tid == 0) {
+      const auto rctl = rsrc(p.ctl);
+      for (unsigned spin = 0; BLD1(rctl, 24 * 4, AUX_SC1) != PACK_WGS; ++spin) {
+        if (spin > (1u << 22)) { trip(p, __LINE__); break; }
+        asm volatile("" ::: "memory");
+      }
+    }
+    bar();
+    asm volatile("buffer_inv sc0" ::: "memory");
   }
 
   // Stage 1: Each WG processes quarter-blocks `qb = b_wg, b_wg + GRID, ... < 4*nvb` (32 vocab rows = 1 original wave!).
   // All 4 waves split K=4096 into 4 contiguous 64 KB chunks (32 steps of 2048 B each) -> 4 WGs/CU = 1216 WGs = 4+ TB/s!
-  const int nqtr = p.nvb * 4;
   constexpr size_t BLK_BYTES = (size_t)4 * NK32 * 2 * 64 * 16;  // 1 MB
   constexpr size_t WAVE_BYTES = (size_t)NK32 * 2 * 64 * 16;     // 256 KB
   constexpr int K_STEPS = NK32 / 4;                             // 32 contiguous steps of 2048 B!
-  constexpr int PF = (MT <= 1) ? 4 : 2;
-  __shared__ float s_kred[4][16][16];  // ONLY 4 KB LDS for ALL MT=1,2,4 -> 4 WGs/CU ALWAYS!
+  constexpr int PF = MT == 1 ? 4 : MT == 2 ? 2 : 1;
+  __shared__ float2 s_kred[4][16][16];
 
   const int k32_base = wave * K_STEPS;
 
-  for (int qb = b_wg; qb < nqtr; qb += GRID) {
+  const int groups = nqtr >> 3;
+  for (int q = b_wg; q < nqtr; q += GRID) {
+    const int qb = q < groups * 8 ? (q & 7) * groups + (q >> 3) : q;
     const int vb = qb >> 2;
     const int orig_wave = qb & 3;
     const auto r_w = rsrc(p.w_pack + (size_t)vb * BLK_BYTES + (size_t)orig_wave * WAVE_BYTES + (size_t)k32_base * 2048);
@@ -226,67 +264,77 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
       acc1[mt] = {0.f, 0.f, 0.f, 0.f};
     }
 
-    v4i w0_pf[PF], w1_pf[PF];
-    auto issue_w = [&](int s, int j) {
-      w0_pf[j] = BLD(r_w, s * 2048 + lane * 16, AUX_NT);
-      w1_pf[j] = BLD(r_w, s * 2048 + 1024 + lane * 16, AUX_NT);
+    struct Batch { v4i w0[PF], w1[PF], x[PF][MT]; };
+    auto load = [&](Batch& b, int base) {
+#pragma unroll
+      for (int j = 0; j < PF; ++j) {
+        const int s = base + j;
+        b.w0[j] = BLD(r_w, s * 2048 + lane * 16, AUX_NT | AUX_SC1);
+        b.w1[j] = BLD(r_w, s * 2048 + 1024 + lane * 16, AUX_NT | AUX_SC1);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+          if constexpr (PACK_X)
+            b.x[j][mt] = BLD(r_packed, (((k32_base + s) * MT + mt) * 64 + lane) * 16, 0);
+          else
+            b.x[j][mt] = BLD(r_x, x_row_off[mt] + (k32_base + s) * 64, 0);
+      }
     };
-#pragma unroll
-    for (int j = 0; j < PF; j++) issue_w(j, j);
-
-#pragma clang loop unroll(disable)
-    for (int s = 0; s < K_STEPS; s++) {
-      const int j = s & (PF - 1);
-      const int k32 = k32_base + s;
-      v4i xv[MT];
-#pragma unroll
-      for (int mt = 0; mt < MT; mt++) {
-        xv[mt] = row_v[mt] ? BLD(r_x, x_row_off[mt] + k32 * 64, 0) : (v4i){0, 0, 0, 0};
-      }
+    auto accumulate = [&](const Batch& b) {
       __builtin_amdgcn_sched_barrier(0);
-      const v4s w0_lo = s01(w0_pf[j]), w0_hi = s23(w0_pf[j]);
-      const v4s w1_lo = s01(w1_pf[j]), w1_hi = s23(w1_pf[j]);
-      if (s + PF < K_STEPS) issue_w(s + PF, j);
 #pragma unroll
-      for (int mt = 0; mt < MT; mt++) {
-        const v4s a_lo = s01(xv[mt]), a_hi = s23(xv[mt]);
-        acc0[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_lo, w0_lo, acc0[mt], 0, 0, 0);
-        acc0[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_hi, w0_hi, acc0[mt], 0, 0, 0);
-        acc1[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_lo, w1_lo, acc1[mt], 0, 0, 0);
-        acc1[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_hi, w1_hi, acc1[mt], 0, 0, 0);
+      for (int j = 0; j < PF; ++j) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          const v4s al = s01(b.x[j][mt]), ah = s23(b.x[j][mt]);
+          acc0[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(al, s01(b.w0[j]), acc0[mt], 0, 0, 0);
+          acc0[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ah, s23(b.w0[j]), acc0[mt], 0, 0, 0);
+          acc1[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(al, s01(b.w1[j]), acc1[mt], 0, 0, 0);
+          acc1[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(ah, s23(b.w1[j]), acc1[mt], 0, 0, 0);
+        }
       }
+    };
+    Batch a, b;
+    load(a, 0);
+#pragma unroll 1
+    for (int base = 0; base + 2 * PF < K_STEPS; base += 2 * PF) {
+      load(b, base + PF);
+      accumulate(a);
+      load(a, base + 2 * PF);
+      accumulate(b);
     }
+    static_assert(K_STEPS % (2 * PF) == 0, "split K must contain whole prefetch pairs");
+    load(b, K_STEPS - PF);
+    accumulate(a);
+    accumulate(b);
 
-    // 4-way K reduction in LDS (1 MT-tile x 1 nt at a time -> ONLY 4 KB LDS -> 4 WGs/CU for ALL bs=1..64!)
-    const int v_idx0 = vb * 128 + orig_wave * 32 + col;
-    const int v_idx1 = v_idx0 + 16;
-    const bool ok0 = v_idx0 < p.nvalid;
-    const bool ok1 = v_idx1 < p.nvalid;
+    // The two vocabulary tiles share one LDS transpose and one barrier.
+    // Order the local winners in 32 bits: the BF16 key ties on the lower
+    // five-bit vocabulary offset. Expand the winner to the IPC format once.
+    const int vocab_base = qb * 32;
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
-      if (mt * 16 >= p.bs) break;
+      if (mt * 16 >= rows) break;
 #pragma unroll
-      for (int r = 0; r < 4; r++) s_kred[wave][kg * 4 + r][col] = acc0[mt][r];
+      for (int r = 0; r < 4; r++)
+        s_kred[wave][kg * 4 + r][col] = make_float2(acc0[mt][r], acc1[mt][r]);
       bar();
       const int r_loc = tid >> 4;
       const int row_m = mt * 16 + r_loc;
-      uint64_t e0 = pack_entry(0u, 0xffffffu, e16);
-      if (row_m < p.bs && ok0) {
-        const float v0 = s_kred[0][r_loc][col] + s_kred[1][r_loc][col] + s_kred[2][r_loc][col] + s_kred[3][r_loc][col];
-        e0 = pack_entry(okey(f2bf(v0)), (uint32_t)v_idx0, e16);
-      }
-      bar();
+      if (row_m < rows) {
+        auto partial = [&](int w) { return s_kred[w][r_loc][col]; };
+        const float2 a = partial(0), b = partial(1), c = partial(2), d = partial(3);
+        unsigned k0 = vocab_base + col < p.nvalid
+                         ? (okey(f2bf(a.x + b.x + c.x + d.x)) << 5) | (31 - col) : 0;
+        unsigned k1 = vocab_base + 16 + col < p.nvalid
+                         ? (okey(f2bf(a.y + b.y + c.y + d.y)) << 5) | (15 - col) : 0;
+        unsigned best = max(k0, k1);
 #pragma unroll
-      for (int r = 0; r < 4; r++) s_kred[wave][kg * 4 + r][col] = acc1[mt][r];
-      bar();
-      uint64_t e1 = pack_entry(0u, 0xffffffu, e16);
-      if (row_m < p.bs && ok1) {
-        const float v1 = s_kred[0][r_loc][col] + s_kred[1][r_loc][col] + s_kred[2][r_loc][col] + s_kred[3][r_loc][col];
-        e1 = pack_entry(okey(f2bf(v1)), (uint32_t)v_idx1, e16);
-      }
-      if (row_m < p.bs) {
-        uint64_t eb = max16_u64(best_entry(e0, e1));
-        if (col == 0) st64(eb, r_part, (int)(((size_t)row_m * NQTR_MAX + qb) * 8));
+        for (int delta = 1; delta <= 8; delta *= 2) best = max(best, __shfl_xor(best, delta));
+        if (col == 0) {
+          uint64_t e = best ? pack_entry(best >> 5, vocab_base + (31 - (best & 31)), e16)
+                            : pack_entry(0, 0xffffffu, e16);
+          st64(e, r_part, (int)(((size_t)row_m * NQTR_MAX + qb) * 8));
+        }
       }
       if (mt + 1 < MT) bar();
     }
@@ -294,12 +342,11 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
   }
 
   // Stage 2: Dedicated reducer WGs `GRID - 1 - m` for each request `m < bs`!
-  const int m = (GRID - 1) - b_wg;
-  if (m >= 0 && m < p.bs) {
+  if (m >= 0 && m < rows) {
     uint64_t loc_best = pack_entry(0u, 0xffffffu, e16);
     for (int qb = tid; qb < nqtr; qb += 256) {
       const int off = (int)(((size_t)m * NQTR_MAX + qb) * 8);
-      uint64_t v = ld64(r_part, off);
+      uint64_t v = ld64_sc1(r_part, off);
       for (int spin = 0;; spin++) {
         const bool stale = (v & 0xffffu) != e16;
         if (!__any(stale)) break;
@@ -307,9 +354,8 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
           if (lane == 0) trip(p, __LINE__);
           break;
         }
-        __builtin_amdgcn_s_sleep(1);
         asm volatile("" ::: "memory");
-        if (stale) v = ld64(r_part, off);
+        if (stale) v = ld64_sc1(r_part, off);
       }
       loc_best = best_entry(loc_best, v);
     }
@@ -327,7 +373,7 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
       const int ipc_off = (int)((((size_t)par * TP + p.rank) * BS_MAX + m) * 8);
 #pragma unroll
       for (int peer = 0; peer < TP; peer++) {
-        if (peer < p.tp) st64(g_entry, rsrc(p.ipc[peer]), ipc_off);
+        if (peer < p.tp && peer != p.rank) st64_sys(g_entry, rsrc(p.ipc[peer]), ipc_off);
       }
       const auto r_loc = rsrc(p.ipc[p.rank]);
       uint64_t final_best = g_entry;
@@ -341,7 +387,6 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
             trip(p, __LINE__);
             break;
           }
-          __builtin_amdgcn_s_sleep(1);
           asm volatile("" ::: "memory");
           pv = ld64(r_loc, soff);
         }
@@ -352,12 +397,15 @@ __global__ void __launch_bounds__(256, (MT <= 4) ? 4 : 2) mimo_draft_head_kernel
     }
   }
 
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  bar();
-  if (tid == 0) {
-    if (atomicAdd(p.ctl + 1, 1u) == (unsigned)(GRID - 1)) {
+  // Only reducers retire the epoch. Every producer has loaded its epoch
+  // before its tagged partial can be observed by any row reducer.
+  if (m < rows) {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();
+    if (tid == 0 && atomicAdd(p.ctl + 1, 1u) == (unsigned)(rows - 1)) {
+      if constexpr (PACK_X) __hip_atomic_store(p.ctl + 24, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_store(p.ctl + 1, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-      __hip_atomic_store(p.ctl + 0, epoch + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(p.ctl, epoch + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
   }
 }
@@ -1223,7 +1271,7 @@ __global__ void __launch_bounds__(512, 2) mimo_draft_head_i8_1k_inwg_kernel(Para
           }
         }
       } else {
-#pragma unroll 1
+#pragma unroll 2
         for (int j = 0; j < AM_ITERS; j++) {
           const int off = (j * 64 + lane) * 16;
           const v4i v = BLD(r_x, base_b + off, 0);
@@ -1244,7 +1292,7 @@ __global__ void __launch_bounds__(512, 2) mimo_draft_head_i8_1k_inwg_kernel(Para
         const float am_n = fmaxf(am * rstd, 1e-10f);
         my_xs = am_n * (1.0f / 127.0f);
         const float eff_sc = (127.0f / am_n) * rstd;
-#pragma unroll 1
+#pragma unroll 2
         for (int j = 0; j < AM_ITERS; j++) {
           const int k64_w = j * 8 + (lane >> 3);
           const int half = (lane >> 2) & 1;
@@ -1398,20 +1446,22 @@ __global__ void __launch_bounds__(512, 2) mimo_draft_head_i8_1k_inwg_kernel(Para
           acc_sum(l0, lane * 4); acc_sum(l1, (lane + 64) * 4);
           acc_sum(l2, (lane + 128) * 4); acc_sum(l3, (lane + 192) * 4);
           const float rse = wave_sum64_dpp(lsum);
-          if (lane == 0) {
-            uint64_t rank_best = 0ull;
-            uint32_t rank_lkey = 0u;
-            const auto r_rb = rsrc(row_best_g);
+          uint64_t rank_best = 0;
+          unsigned rank_lkey = 0;
+          if (lane < 8) {
+            const auto rb = rsrc(row_best_g);
+            const int off = (m * 8 + lane) * 128;
+            rank_best = ld64_sc1(rb, off);
+            rank_lkey = (unsigned)BLD1(rb, off + 8, AUX_SC1);
+            st64(0, rb, off);
+            __builtin_amdgcn_raw_buffer_store_b32(0, rb, off + 8, 0, AUX_SC1);
+          }
 #pragma unroll
-            for (int sh = 0; sh < 8; sh++) {
-              const int roff = (m * 8 + sh) * 16 * 8;
-              const uint64_t v = ld64_sc1(r_rb, roff);
-              const uint32_t lk = (uint32_t)BLD1(r_rb, roff + 8, AUX_SC1);
-              st64(0ull, r_rb, roff);
-              __builtin_amdgcn_raw_buffer_store_b32(0, r_rb, roff + 8, 0, AUX_SC1);
-              rank_best = best_entry(rank_best, v);
-              if (lk > rank_lkey) rank_lkey = lk;
-            }
+          for (int d = 1; d < 8; d *= 2) {
+            rank_best = best_entry(rank_best, __shfl_xor(rank_best, d));
+            rank_lkey = max(rank_lkey, __shfl_xor(rank_lkey, d));
+          }
+          if (lane == 0) {
             const uint32_t rank_lu = (rank_lkey & 0x80000000u) ? (rank_lkey & 0x7fffffffu) : ~rank_lkey;
             const float rmax_exact = (rank_lkey != 0u) ? __uint_as_float(rank_lu) : -1e30f;
             // Convert exact sum(exp(z_i)) = rse * 2^rmax2 into exact sum(exp(z_i - rmax_exact))!

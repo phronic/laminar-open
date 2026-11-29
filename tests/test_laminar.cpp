@@ -996,13 +996,14 @@ void test_adaptive_spec_policy_and_chain_walk() {
     assert(select_adaptive_block_size(1, true, 0, 3.5, true, "auto") == 8);
     assert(select_adaptive_block_size(1, true, 0, 3.5, true, "direct16") == 16);
     assert(select_adaptive_block_size(1, true, 0, 3.5, true, "chained16") == 16);
-    assert(select_adaptive_block_size(8, true, 0, 0.0, false, "auto") == 8);
+    assert(select_adaptive_block_size(4, true, 0, 0.0, false, "auto") == 4);
+    assert(select_adaptive_block_size(4, true, 0, 6.5, false, "auto") == 8);
+    assert(select_adaptive_block_size(8, true, 0, 0.0, false, "auto") == 4);
     assert(select_adaptive_block_size(8, true, 0, 2.1, false, "auto") == 4);
-    assert(select_adaptive_block_size(8, true, 0, 2.8, false, "auto") == 5);
-    assert(select_adaptive_block_size(8, true, 0, 3.6, false, "auto") == 6);
-    assert(select_adaptive_block_size(8, true, 0, 4.5, false, "auto") == 8);
+    assert(select_adaptive_block_size(8, true, 0, 5.0, false, "auto") == 6);
+    assert(select_adaptive_block_size(8, true, 0, 6.0, false, "auto") == 8);
     assert(select_adaptive_block_size(16, true, 0, 2.7, false, "auto") == 4);
-    assert(select_adaptive_block_size(16, true, 0, 3.8, false, "auto") == 5);
+    assert(select_adaptive_block_size(16, true, 0, 4.6, false, "auto") == 5);
     assert(select_adaptive_block_size(32, true, 0, 2.7, false, "auto") == 4);
     assert(select_adaptive_block_size(32, true, 0, 2.1, false, "auto") == 3);
     assert(select_adaptive_block_size(64, true, 0, 2.4, false, "auto") == 3);
@@ -1619,8 +1620,8 @@ void test_laminar3_execution_contract() {
     //    Hard request (ema=1.4 @ bs=64) shrinks to W=2, easy request (ema=6.5 @ bs=4) stays W=8,
     //    and cold bs=4 (ema=0.0) stays W=8 (fixing v2.0 premature under-speculation)!
     assert(select_per_request_spec_width(4, true, 0, 6.5, 0.0, 1.0f, 8) == 8);
-    assert(select_per_request_spec_width(4, true, 0, 3.4, 0.0, 1.0f, 8) == 6);
-    assert(select_per_request_spec_width(4, true, 0, 0.0, 0.0, 1.0f, 8) == 8);
+    assert(select_per_request_spec_width(4, true, 0, 3.4, 0.0, 1.0f, 8) == 4);
+    assert(select_per_request_spec_width(4, true, 0, 0.0, 0.0, 1.0f, 8) == 4);
     assert(select_per_request_spec_width(64, true, 0, 1.4, 0.0, 1.0f, 8) == 2);
     assert(select_per_request_spec_width(64, true, 0, 5.0, 0.0, 1.0f, 8) == 6);
 

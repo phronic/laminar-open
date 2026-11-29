@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // V3 High-Occupancy Fused MoE xGMI AR + residual + input_layernorm + block-128 FP8 E4M3FNUZ qkv_proj
 // + NeoX RoPE (rotary_dim=64, zero-copy bf16/fp32 cos_sin_cache) + asymmetric K(192)/V(128) KV store.
-// Stage A: 32 WGs with 0-barrier 1-pass fast path (wave=row, 2 cols/lane, parallel TP-peer poll, direct pk_fp8).
-// Stage B: 196 WGs (TP4 SWA) / 178 WGs (TP4 Full) / 98 WGs (TP8 SWA) with 4-way Split-K + A_SC1 L2-cached intra-GPU reads.
+// Stage A: 32 chunk producers; one wave per row for M <= 16.
+// Stage B: one 16-way split-K workgroup per pair of N16 projection tiles.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "megakernel_model_spec.cuh"
@@ -33,6 +33,8 @@ constexpr int PEER_STRIDE = PAYLOAD_BYTES + FLAG_BYTES;
 constexpr int SLOT_BYTES = TP * PEER_STRIDE;
 constexpr size_t IPC_BYTES = 2 * (size_t)SLOT_BYTES;
 static_assert(Q_SCALE_OFF + MMAX * NCH * 4 <= PAYLOAD_BYTES, "quantized AR payload + scales must fit in PAYLOAD_BYTES");
+// Each chunk producer sends contiguous rows and owns a distinct flag slot.
+constexpr int CH_FLAG_STRIDE = FLAG_BYTES / NCH;
 
 // TP8 high-batch (M >= 192) 2-stage INT8 Reduce-Scatter + BF16 All-Gather IPC layout (reuses existing IPC_BYTES!):
 // Each peer slot (PEER_STRIDE = 4,196,352 B) has PAYLOAD_BYTES = 4,194,304 B:
@@ -308,12 +310,120 @@ __device__ __forceinline__ void store_llc(unsigned* ptr, unsigned val) {
   asm volatile("global_store_dword %0, %1, off sc0 sc1" :: "v"(ptr), "v"(val) : "memory");
 }
 
+// The router writes -1 to *all eight* IDs of a pruned row. A negative
+// first slot alone is insufficient for standalone callers with mixed IDs.
+__device__ __forceinline__ bool pruned_ids(v4i a, v4i b) {
+  const v4i mask = a & b;
+  return (mask[0] & mask[1] & mask[2] & mask[3]) == -1;
+}
+// One wave owns an entire row of a 128-column chunk. All eight expert
+// loads are independent; neither the local reduction nor the peer exchange
+// needs LDS or a block barrier.
+template <bool SKIP, bool MOE, bool M8, bool SWA>
+__device__ __forceinline__ void row_stage_a(const Params& p, unsigned* block_epoch) {
+  const int tid = threadIdx.x, lane = tid & 63, row = tid / 64, c = blockIdx.x;
+  if (row >= p.M) return;
+  const unsigned epoch = __builtin_amdgcn_readfirstlane((unsigned)BLD1(rsrc(p.ctl), 0, A_SC1));
+  if (tid == 0) *block_epoch = epoch;
+  const int par = epoch & 1, col = c * 128 + lane * 2;
+  const auto* rp = reinterpret_cast<const uint32_t*>(p.resid + row * H + col);
+  const auto* gp = reinterpret_cast<const uint32_t*>(p.gamma + col);
+  uint32_t xr = *rp, ga = *gp;
+  if constexpr (!SKIP) {
+    uint32_t self;
+    if constexpr (MOE) {
+      const auto* xp = reinterpret_cast<const uint32_t*>(p.x_partial + row * 8 * H + col);
+      const v4i id0 = *reinterpret_cast<const v4i*>(p.moe_ids + row*8);
+      const v4i id1 = *reinterpret_cast<const v4i*>(p.moe_ids + row*8+4);
+      if (pruned_ids(id0, id1)) {
+        self = 0;
+      } else {
+        uint32_t a[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) a[e] = xp[e*(H/2)];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if ((unsigned)id0[e] >= 256) a[e] = 0;
+          if ((unsigned)id1[e] >= 256) a[4+e] = 0;
+        }
+        float lo = 0, hi = 0;
+#pragma unroll
+        for (int e=0;e<8;e+=2) {
+          lo += bf2f(a[e] & 65535u) + bf2f(a[e+1] & 65535u);
+          hi += bf2f(a[e] >> 16) + bf2f(a[e+1] >> 16);
+        }
+        self = f2bf(lo) | (f2bf(hi) << 16);
+      }
+    } else {
+      self = *reinterpret_cast<const uint32_t*>(p.x_partial + row * H + col);
+    }
+    float lo = bf2f(xr & 65535u) + bf2f(self & 65535u);
+    float hi = bf2f(xr >> 16) + bf2f(self >> 16);
+    if (p.tp > 1) {
+      const auto local = rsrc(p.ipc[p.rank]);
+      const int payload = par*SLOT_BYTES + ((c*p.M+row)*64+lane)*4;
+      const int flag = par*SLOT_BYTES + PAYLOAD_BYTES + c*CH_FLAG_STRIDE + row*4;
+      __builtin_amdgcn_raw_buffer_store_b32(self, local, payload + p.rank*PEER_STRIDE, 0, A_SYS);
+      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+      if (lane == 0) {
+#pragma unroll
+        for (int d=1;d<TP;++d) {
+          const int r=(p.rank+d)&(TP-1);
+          if (r<p.tp) __builtin_amdgcn_raw_buffer_store_b32(epoch, rsrc(p.ipc[r]), flag+p.rank*PEER_STRIDE, 0, A_SYS);
+        }
+      }
+      const int off=flag+lane*PEER_STRIDE;
+      unsigned f=(lane<p.tp && lane!=p.rank)? (unsigned)BLD1(local,off,A_SYS):epoch;
+      for (int spin=0;__any(f!=epoch);++spin) {
+        if (spin>(1<<22)) { if (lane==0) trip(p,__LINE__); break; }
+        asm volatile("" ::: "memory");
+        if (spin>=512) __builtin_amdgcn_s_sleep(1);
+        if (f!=epoch) f=(unsigned)BLD1(local,off,A_SYS);
+      }
+      uint32_t x[TP-1];
+#pragma unroll
+      for (int d=1;d<TP;++d) {
+        const int r=(p.rank+d)&(TP-1);
+        x[d-1] = r<p.tp ? BLD1(rsrc(p.ipc[r]),payload+r*PEER_STRIDE,A_SYS) : 0;
+      }
+#pragma unroll
+      for (int d=1;d<TP;++d) {
+        lo+=bf2f(x[d-1]&65535u); hi+=bf2f(x[d-1]>>16);
+      }
+    }
+    xr=f2bf(lo)|(f2bf(hi)<<16);
+  }
+  const float h0=bf2f(xr & 65535u), h1=bf2f(xr>>16);
+  const float y0=h0*bf2f(ga & 65535u), y1=h1*bf2f(ga>>16);
+  const float ss2=h0*h0+h1*h1;
+  float ss=__shfl(ss2,0,4);
+#pragma unroll
+  for (int j=1;j<4;++j) ss+=__shfl(ss2,j,4);
+  ss+=__shfl_xor(ss,4); ss+=__shfl_xor(ss,8); ss+=__shfl_xor(ss,16); ss+=__shfl_xor(ss,32);
+  const float am=fmaxf(1e-10f,wave_max64(fmaxf(fabsf(y0),fabsf(y1))));
+  const float inv=240.f*fast_rcpf(am);
+  const uint32_t pair=__builtin_amdgcn_cvt_pk_fp8_f32(y0*inv,y1*inv,0,false)&65535u;
+  const int word=(int)(pair|(__shfl_xor(pair,1)<<16));
+  const v4i block={word,__shfl_xor(word,2),__shfl_xor(word,4),__shfl_xor(word,6)};
+  constexpr int rows=M8?8:16;
+  const int qa_par = SWA ? NCH*2048 : 2*NCH*rows*128;
+  const int sa_par = SWA ? NCH*16 : 2*NCH*16;
+  if ((lane&7)==0) __builtin_amdgcn_raw_buffer_store_b128(block,rsrc(p.q_act+par*qa_par),((c*8+lane/8)*rows+row)*16,0,A_SC1);
+  if (lane==0) {
+    __builtin_amdgcn_raw_buffer_store_b32(__float_as_int(am*(1.f/240.f)),rsrc(p.s_act+par*sa_par),(c*16+row)*4,0,A_SC1);
+    __builtin_amdgcn_raw_buffer_store_b32(__float_as_int(ss),rsrc(p.ss_buf+par*MMAX*NCH),(row*NCH+c)*4,0,A_SC1);
+  }
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  bar();
+  if (tid==0) __builtin_amdgcn_raw_buffer_store_b32(epoch,rsrc(p.ch_ready), (par*NCH+c)*128,0,A_SC1);
+  *reinterpret_cast<uint32_t*>(p.res_out+row*H+col)=xr;
+}
+
 // V10 High-Occupancy SK16 Paired Fast-Path (M <= 32, template-specialized on SKIP_AR, HAS_MOE, M_LE_8):
 //   - 1024 threads/WG (16 waves/WG = 4 waves/SIMD), ~68 VGPRs, 0 VGPR/SGPR spills, 0 scratch.
-//   - Stage A: 4-way split (M<=8, 16KB LDS) / 4-way split (M=9..16) / 2-way split (M=17..32) with unconditional
-//     v4i topk-8 loads (zero divergence/waitcnt stall), preloaded TP peer IPC descriptors, and fast_rcpf FP8 quant.
+//   - Stage A: wave-owned rows through M=16; two expert groups per row for M=17..32.
 //   - Stage B: SK16 (2 chunks/wave -> 16 MFMAs/wave, 2-lane ready poll), zero-bpermute v4f s_act loads,
-//     v2f packed LDS reduction, and TP>1 HBM yield so Stage A xGMI fires uncontended.
+//     and v2f packed LDS reduction.
 //   - Supports M = 1..32 (M_LE_8=true for M<=8; M_LE_8=false loops 1..2 M-tiles of 16 reusing weights in registers).
 template <bool SKIP_AR, bool HAS_MOE, bool M_LE_8>
 __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p) {
@@ -325,7 +435,7 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
       float sv[M_LE_8 ? 8 : 32][16];
     } qkv;
     struct {
-      v4f buf[M_LE_8 ? 3 : 8][8][16][2];  // 12 KB (M<=8) or 32 KB (M<=32)
+      v4f buf[2][8][16][2];  // two groups of eight rows for M=17..32
     } topk;
   } sm;
   __shared__ unsigned s_epoch;
@@ -338,20 +448,15 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
   constexpr int MT_QA_STRIDE = NCH * CH_STRIDE;  // 64 KB per M-tile of 16
   constexpr int MT_SA_STRIDE = NCH * 16;         // 512 floats per M-tile of 16
 
-  if (b < NCH) {
-    if constexpr (M_LE_8) {
-      if (wave >= 8) return;
-    }
+  if (b < NCH && (M_LE_8 || p.M <= 16)) {
+    row_stage_a<SKIP_AR, HAS_MOE, M_LE_8, false>(p, &s_epoch);
+  } else if (b < NCH) {
     if (tid == 0) s_epoch = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
     const int c = b;
     const int col8 = lane & 15, gcol = c * 128 + col8 * 8;
-    const bool is_gt16 = (!M_LE_8) && (p.M > 16);
-    const int sub_row = M_LE_8 ? ((wave & 1) * 4 + (lane >> 4))
-                               : (is_gt16 ? ((wave & 7) * 4 + (lane >> 4))
-                                          : ((wave & 3) * 4 + (lane >> 4)));
-    const bool active_row = M_LE_8 ? (wave < 2 && sub_row < p.M)
-                                   : (is_gt16 ? (wave < 8 && sub_row < p.M)
-                                              : (wave < 4 && sub_row < p.M));
+    const int sub_row = (wave & 7) * 4 + (lane >> 4);
+    const bool active_row = wave < 8 && sub_row < p.M;
+    const int ipc_elem = (c * p.M + sub_row) * 128 + col8 * 8;
 
     v4i res_pk = {0, 0, 0, 0}, gam_pk = {0, 0, 0, 0};
     const bool pre_rg = SKIP_AR || (p.tp <= 1);
@@ -362,35 +467,33 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
 
     v4i self_xp = {0, 0, 0, 0};
     if constexpr (!SKIP_AR) {
-      if constexpr (HAS_MOE && M_LE_8) {
-        const int grp = wave >> 1;
-        const int r_id = (wave & 1) * 4 + (lane >> 4);
-        if (r_id < p.M) {
-          const v2i ids2 = *reinterpret_cast<const v2i*>(p.moe_ids + r_id * 8 + grp * 2);
-          v4i v0 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(r_id * 8 + grp * 2) * H + gcol);
-          v4i v1 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(r_id * 8 + grp * 2 + 1) * H + gcol);
-          if ((unsigned)ids2[0] >= 256u) v0 = (v4i){0, 0, 0, 0};
-          if ((unsigned)ids2[1] >= 256u) v1 = (v4i){0, 0, 0, 0};
-          const v4f p0 = {
-              bf2f((uint32_t)v0[0] & 0xffffu) + bf2f((uint32_t)v1[0] & 0xffffu),
-              bf2f((uint32_t)v0[0] >> 16) + bf2f((uint32_t)v1[0] >> 16),
-              bf2f((uint32_t)v0[1] & 0xffffu) + bf2f((uint32_t)v1[1] & 0xffffu),
-              bf2f((uint32_t)v0[1] >> 16) + bf2f((uint32_t)v1[1] >> 16)};
-          const v4f p1 = {
-              bf2f((uint32_t)v0[2] & 0xffffu) + bf2f((uint32_t)v1[2] & 0xffffu),
-              bf2f((uint32_t)v0[2] >> 16) + bf2f((uint32_t)v1[2] >> 16),
-              bf2f((uint32_t)v0[3] & 0xffffu) + bf2f((uint32_t)v1[3] & 0xffffu),
-              bf2f((uint32_t)v0[3] >> 16) + bf2f((uint32_t)v1[3] >> 16)};
-          if (grp > 0) {
-            sm.topk.buf[grp - 1][r_id][col8][0] = p0;
-            sm.topk.buf[grp - 1][r_id][col8][1] = p1;
+      if constexpr (HAS_MOE) {
+        const int grp = wave >> 3;
+        if (sub_row < p.M) {
+          const v4i id4 = *reinterpret_cast<const v4i*>(p.moe_ids + sub_row * 8 + grp * 4);
+          v4i vs[4];
+#pragma unroll
+          for (int sl = 0; sl < 4; sl++) {
+            vs[sl] = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(sub_row * 8 + grp * 4 + sl) * H + gcol);
+          }
+          v4f p0 = {0.f, 0.f, 0.f, 0.f}, p1 = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+          for (int sl = 0; sl < 4; sl++) {
+            if ((unsigned)id4[sl] < 256u) {
+              p0[0] += bf2f((uint32_t)vs[sl][0] & 0xffffu); p0[1] += bf2f((uint32_t)vs[sl][0] >> 16);
+              p0[2] += bf2f((uint32_t)vs[sl][1] & 0xffffu); p0[3] += bf2f((uint32_t)vs[sl][1] >> 16);
+              p1[0] += bf2f((uint32_t)vs[sl][2] & 0xffffu); p1[1] += bf2f((uint32_t)vs[sl][2] >> 16);
+              p1[2] += bf2f((uint32_t)vs[sl][3] & 0xffffu); p1[3] += bf2f((uint32_t)vs[sl][3] >> 16);
+            }
+          }
+          if (grp == 1) {
+            sm.topk.buf[sub_row >> 3][sub_row & 7][col8][0] = p0;
+            sm.topk.buf[sub_row >> 3][sub_row & 7][col8][1] = p1;
           }
           bar();
           if (grp == 0) {
-            const v4f s0 = p0 + sm.topk.buf[0][r_id][col8][0] + sm.topk.buf[1][r_id][col8][0] +
-                           sm.topk.buf[2][r_id][col8][0];
-            const v4f s1 = p1 + sm.topk.buf[0][r_id][col8][1] + sm.topk.buf[1][r_id][col8][1] +
-                           sm.topk.buf[2][r_id][col8][1];
+            const v4f s0 = p0 + sm.topk.buf[sub_row >> 3][sub_row & 7][col8][0];
+            const v4f s1 = p1 + sm.topk.buf[sub_row >> 3][sub_row & 7][col8][1];
             self_xp[0] = (int)(f2bf(s0[0]) | (f2bf(s0[1]) << 16));
             self_xp[1] = (int)(f2bf(s0[2]) | (f2bf(s0[3]) << 16));
             self_xp[2] = (int)(f2bf(s1[0]) | (f2bf(s1[1]) << 16));
@@ -398,83 +501,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
           }
         } else {
           bar();
-        }
-      } else if constexpr (HAS_MOE) {
-        if (!is_gt16) {
-          const int grp = wave >> 2;
-          if (sub_row < p.M) {
-            const v2i ids2 = *reinterpret_cast<const v2i*>(p.moe_ids + sub_row * 8 + grp * 2);
-            v4i v0 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(sub_row * 8 + grp * 2) * H + gcol);
-            v4i v1 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(sub_row * 8 + grp * 2 + 1) * H + gcol);
-            if ((unsigned)ids2[0] >= 256u) v0 = (v4i){0, 0, 0, 0};
-            if ((unsigned)ids2[1] >= 256u) v1 = (v4i){0, 0, 0, 0};
-            const v4f p0 = {
-                bf2f((uint32_t)v0[0] & 0xffffu) + bf2f((uint32_t)v1[0] & 0xffffu),
-                bf2f((uint32_t)v0[0] >> 16) + bf2f((uint32_t)v1[0] >> 16),
-                bf2f((uint32_t)v0[1] & 0xffffu) + bf2f((uint32_t)v1[1] & 0xffffu),
-                bf2f((uint32_t)v0[1] >> 16) + bf2f((uint32_t)v1[1] >> 16)};
-            const v4f p1 = {
-                bf2f((uint32_t)v0[2] & 0xffffu) + bf2f((uint32_t)v1[2] & 0xffffu),
-                bf2f((uint32_t)v0[2] >> 16) + bf2f((uint32_t)v1[2] >> 16),
-                bf2f((uint32_t)v0[3] & 0xffffu) + bf2f((uint32_t)v1[3] & 0xffffu),
-                bf2f((uint32_t)v0[3] >> 16) + bf2f((uint32_t)v1[3] >> 16)};
-            if (grp > 0) {
-              const int idx_g = (grp - 1) * 2 + (sub_row >> 3);
-              sm.topk.buf[idx_g][sub_row & 7][col8][0] = p0;
-              sm.topk.buf[idx_g][sub_row & 7][col8][1] = p1;
-            }
-            bar();
-            if (grp == 0) {
-              const int hi_r = sub_row >> 3, lo_r = sub_row & 7;
-              const v4f s0 = p0 + sm.topk.buf[0 * 2 + hi_r][lo_r][col8][0] +
-                             sm.topk.buf[1 * 2 + hi_r][lo_r][col8][0] +
-                             sm.topk.buf[2 * 2 + hi_r][lo_r][col8][0];
-              const v4f s1 = p1 + sm.topk.buf[0 * 2 + hi_r][lo_r][col8][1] +
-                             sm.topk.buf[1 * 2 + hi_r][lo_r][col8][1] +
-                             sm.topk.buf[2 * 2 + hi_r][lo_r][col8][1];
-              self_xp[0] = (int)(f2bf(s0[0]) | (f2bf(s0[1]) << 16));
-              self_xp[1] = (int)(f2bf(s0[2]) | (f2bf(s0[3]) << 16));
-              self_xp[2] = (int)(f2bf(s1[0]) | (f2bf(s1[1]) << 16));
-              self_xp[3] = (int)(f2bf(s1[2]) | (f2bf(s1[3]) << 16));
-            }
-          } else {
-            bar();
-          }
-        } else {
-          const int grp = wave >> 3;
-          if (sub_row < p.M) {
-            const v4i id4 = *reinterpret_cast<const v4i*>(p.moe_ids + sub_row * 8 + grp * 4);
-            v4i vs[4];
-#pragma unroll
-            for (int sl = 0; sl < 4; sl++) {
-              vs[sl] = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(sub_row * 8 + grp * 4 + sl) * H + gcol);
-            }
-            v4f p0 = {0.f, 0.f, 0.f, 0.f}, p1 = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-            for (int sl = 0; sl < 4; sl++) {
-              if ((unsigned)id4[sl] < 256u) {
-                p0[0] += bf2f((uint32_t)vs[sl][0] & 0xffffu); p0[1] += bf2f((uint32_t)vs[sl][0] >> 16);
-                p0[2] += bf2f((uint32_t)vs[sl][1] & 0xffffu); p0[3] += bf2f((uint32_t)vs[sl][1] >> 16);
-                p1[0] += bf2f((uint32_t)vs[sl][2] & 0xffffu); p1[1] += bf2f((uint32_t)vs[sl][2] >> 16);
-                p1[2] += bf2f((uint32_t)vs[sl][3] & 0xffffu); p1[3] += bf2f((uint32_t)vs[sl][3] >> 16);
-              }
-            }
-            if (grp == 1) {
-              sm.topk.buf[sub_row >> 3][sub_row & 7][col8][0] = p0;
-              sm.topk.buf[sub_row >> 3][sub_row & 7][col8][1] = p1;
-            }
-            bar();
-            if (grp == 0) {
-              const v4f s0 = p0 + sm.topk.buf[sub_row >> 3][sub_row & 7][col8][0];
-              const v4f s1 = p1 + sm.topk.buf[sub_row >> 3][sub_row & 7][col8][1];
-              self_xp[0] = (int)(f2bf(s0[0]) | (f2bf(s0[1]) << 16));
-              self_xp[1] = (int)(f2bf(s0[2]) | (f2bf(s0[3]) << 16));
-              self_xp[2] = (int)(f2bf(s1[0]) | (f2bf(s1[1]) << 16));
-              self_xp[3] = (int)(f2bf(s1[2]) | (f2bf(s1[3]) << 16));
-            }
-          } else {
-            bar();
-          }
         }
       } else {
         if (active_row) {
@@ -486,6 +512,8 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
       bar();
     }
 
+    // Only the first wave for each group of four rows owns a reduced payload.
+    if (wave >= (p.M + 3) / 4) return;
     const unsigned epoch = s_epoch;
     const int par = (int)(epoch & 1u);
     uint8_t* q_act_p = p.q_act + (size_t)par * (2 * MT_QA_STRIDE);
@@ -508,25 +536,12 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
           r_peer[d - 1] = rsrc((peer < p.tp) ? p.ipc[peer] : p.ipc[p.rank]);
         }
         if (active_row) {
-          const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + (sub_row * H + gcol) * 2;
-          if (p.tp == TP) {
-#pragma unroll
-            for (int d = 1; d < TP; d++) {
-              __builtin_amdgcn_raw_buffer_store_b128(self_xp, r_peer[d - 1], off, 0, A_SYS);
-            }
-          } else {
-#pragma unroll
-            for (int d = 1; d < TP; d++) {
-              const int peer = (p.rank + d) & (TP - 1);
-              if (peer < p.tp)
-                __builtin_amdgcn_raw_buffer_store_b128(self_xp, r_peer[d - 1], off, 0, A_SYS);
-            }
-          }
+          const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + ipc_elem * 2;
+          __builtin_amdgcn_raw_buffer_store_b128(self_xp, r_loc, off, 0, A_SYS);
         }
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-        bar();
-        if (tid == 0) {
-          const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + PAYLOAD_BYTES + c * 4;
+        if (lane == 0) {
+          const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + PAYLOAD_BYTES + c * CH_FLAG_STRIDE + wave * 4;
           if (p.tp == TP) {
 #pragma unroll
             for (int d = 1; d < TP; d++) {
@@ -545,9 +560,9 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
           res_pk = *reinterpret_cast<const v4i*>(p.resid + (size_t)sub_row * H + gcol);
           gam_pk = *reinterpret_cast<const v4i*>(p.gamma + gcol);
         }
-        if (wave == 0) {
+        {
           const bool poll_lane = (lane < p.tp && lane != p.rank);
-          const int foff = par * SLOT_BYTES + lane * PEER_STRIDE + PAYLOAD_BYTES + c * 4;
+          const int foff = par * SLOT_BYTES + lane * PEER_STRIDE + PAYLOAD_BYTES + c * CH_FLAG_STRIDE + wave * 4;
           unsigned f = poll_lane ? (unsigned)BLD1(r_loc, foff, A_SYS) : epoch;
           for (int spin = 0; __any(f != epoch); spin++) {
             if (spin > (1 << 22)) { if (lane == 0) trip(p, __LINE__); break; }
@@ -556,7 +571,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
             if (f != epoch) f = (unsigned)BLD1(r_loc, foff, A_SYS);
           }
         }
-        bar();
       }
     }
 
@@ -566,18 +580,18 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
       if constexpr (!SKIP_AR) {
         v4i peer_pk[TP - 1];
         if (p.tp > 1) {
-          const int base_off = par * SLOT_BYTES + (sub_row * H + gcol) * 2;
+          const int base_off = par * SLOT_BYTES + ipc_elem * 2;
           if (p.tp == TP) {
 #pragma unroll
             for (int d = 1; d < TP; d++) {
               const int src = (p.rank + d) & (TP - 1);
-              peer_pk[d - 1] = BLD(r_loc, base_off + src * PEER_STRIDE, A_SYS);
+              peer_pk[d - 1] = BLD(rsrc(p.ipc[src]), base_off + src * PEER_STRIDE, A_SYS);
             }
           } else {
 #pragma unroll
             for (int d = 1; d < TP; d++) {
               const int src = (p.rank + d) & (TP - 1);
-              if (src < p.tp) peer_pk[d - 1] = BLD(r_loc, base_off + src * PEER_STRIDE, A_SYS);
+              if (src < p.tp) peer_pk[d - 1] = BLD(rsrc(p.ipc[src]), base_off + src * PEER_STRIDE, A_SYS);
             }
           }
         }
@@ -695,10 +709,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
 
     const float* sq_ptr = reinterpret_cast<const float*>(to_sgpr_ptr(p.sq + (size_t)n_scale_row * NCH + kb_start));
     const float ws0 = sq_ptr[0], ws1 = sq_ptr[1];
-
-    if constexpr (!SKIP_AR) {
-      if (p.tp > 1) __builtin_amdgcn_s_sleep(16);
-    }
 
     v4i wx0[2], wx1[2], wy0[2], wy1[2];
 #pragma unroll
@@ -886,297 +896,15 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
 // =========================================================================
 // V10 Fused MoE AR + RMSNorm + FP8 QKV + RoPE + KV Store + SWA-128 Attention (M <= 16, bs <= 16)
 //   - 1024 threads/WG (16 waves/WG), 276 WGs <= 304 CUs, 0 VGPR/SGPR spills, 0 scratch!
-//   - Stage A: 4-way split (M<=8, 16KB LDS) / 4-way split (M=9..16), unconditional topk-8 loads,
-//     preloaded TP peer IPC descriptors, fast_rcpf FP8 quant.
+//   - Stage A: wave-owned rows, direct peer pulls and block-128 quantization.
 //   - Stage B: SK16 (2 chunks/wave -> 16 MFMAs/wave), zero-bpermute v4f s_act loads, v2f packed LDS red,
-//     per-wave Q readiness flags, and TP>1 HBM yield so Stage A xGMI fires uncontended.
+//     and per-wave Q readiness flags.
 //   - Stage C:
 //     * M <= 8: 8 active waves/WG (128 WGs), pinned pre-unpacked kf, overlapped KV-check + non-blocking
 //       extend K/V loads hidden behind v_pk_fma_f32 prefix Q*K + interleaved dpp_sum16x4!
 //     * M = 9..16: 16 active waves/WG (2 rows/WG, 128 WGs -> SINGLE PASS, 0 SGPR spills!).
 // =========================================================================
-template <bool SKIP_AR, bool HAS_MOE, bool M_LE_8>
-__device__ __forceinline__ void swa_stage_a(const Params& p, unsigned* s_epoch_ptr, v4f (*topk_buf)[8][16][2]) {
-  const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, c = blockIdx.x;
-  if constexpr (M_LE_8) {
-    if (wave >= 8) return;
-  }
-  constexpr int RDY_STRIDE_U32 = 32;
-  constexpr int KG_STRIDE = M_LE_8 ? 128 : 256;
-  constexpr int HALF_STRIDE = KG_STRIDE * 4;
-  constexpr int CH_STRIDE = HALF_STRIDE * 2;
-  if (tid == 0) *s_epoch_ptr = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
-  const int col8 = lane & 15, gcol = c * 128 + col8 * 8;
-  const int sub_row = M_LE_8 ? ((wave & 1) * 4 + (lane >> 4)) : ((wave & 3) * 4 + (lane >> 4));
-  const bool active_row = M_LE_8 ? (wave < 2 && sub_row < p.M) : (wave < 4 && sub_row < p.M);
-
-  v4i res_pk = {0, 0, 0, 0}, gam_pk = {0, 0, 0, 0};
-  const bool pre_rg = SKIP_AR || (p.tp <= 1);
-  if (pre_rg && active_row) {
-    res_pk = *reinterpret_cast<const v4i*>(p.resid + (size_t)sub_row * H + gcol);
-    gam_pk = *reinterpret_cast<const v4i*>(p.gamma + gcol);
-  }
-
-  v4i self_xp = {0, 0, 0, 0};
-  if constexpr (!SKIP_AR) {
-    if constexpr (HAS_MOE && M_LE_8) {
-      const int grp = wave >> 1;
-      const int r_id = (wave & 1) * 4 + (lane >> 4);
-      if (r_id < p.M) {
-        const v2i ids2 = *reinterpret_cast<const v2i*>(p.moe_ids + r_id * 8 + grp * 2);
-        v4i v0 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(r_id * 8 + grp * 2) * H + gcol);
-        v4i v1 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(r_id * 8 + grp * 2 + 1) * H + gcol);
-        if ((unsigned)ids2[0] >= 256u) v0 = (v4i){0, 0, 0, 0};
-        if ((unsigned)ids2[1] >= 256u) v1 = (v4i){0, 0, 0, 0};
-        const v4f p0 = {
-            bf2f((uint32_t)v0[0] & 0xffffu) + bf2f((uint32_t)v1[0] & 0xffffu),
-            bf2f((uint32_t)v0[0] >> 16) + bf2f((uint32_t)v1[0] >> 16),
-            bf2f((uint32_t)v0[1] & 0xffffu) + bf2f((uint32_t)v1[1] & 0xffffu),
-            bf2f((uint32_t)v0[1] >> 16) + bf2f((uint32_t)v1[1] >> 16)};
-        const v4f p1 = {
-            bf2f((uint32_t)v0[2] & 0xffffu) + bf2f((uint32_t)v1[2] & 0xffffu),
-            bf2f((uint32_t)v0[2] >> 16) + bf2f((uint32_t)v1[2] >> 16),
-            bf2f((uint32_t)v0[3] & 0xffffu) + bf2f((uint32_t)v1[3] & 0xffffu),
-            bf2f((uint32_t)v0[3] >> 16) + bf2f((uint32_t)v1[3] >> 16)};
-        if (grp > 0) {
-          topk_buf[grp - 1][r_id][col8][0] = p0;
-          topk_buf[grp - 1][r_id][col8][1] = p1;
-        }
-        bar();
-        if (grp == 0) {
-          const v4f s0 = p0 + topk_buf[0][r_id][col8][0] + topk_buf[1][r_id][col8][0] + topk_buf[2][r_id][col8][0];
-          const v4f s1 = p1 + topk_buf[0][r_id][col8][1] + topk_buf[1][r_id][col8][1] + topk_buf[2][r_id][col8][1];
-          self_xp[0] = (int)(f2bf(s0[0]) | (f2bf(s0[1]) << 16));
-          self_xp[1] = (int)(f2bf(s0[2]) | (f2bf(s0[3]) << 16));
-          self_xp[2] = (int)(f2bf(s1[0]) | (f2bf(s1[1]) << 16));
-          self_xp[3] = (int)(f2bf(s1[2]) | (f2bf(s1[3]) << 16));
-        }
-      } else {
-        bar();
-      }
-    } else if constexpr (HAS_MOE) {
-      const int grp = wave >> 2;
-      if (sub_row < p.M) {
-        const v2i ids2 = *reinterpret_cast<const v2i*>(p.moe_ids + sub_row * 8 + grp * 2);
-        v4i v0 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(sub_row * 8 + grp * 2) * H + gcol);
-        v4i v1 = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)(sub_row * 8 + grp * 2 + 1) * H + gcol);
-        if ((unsigned)ids2[0] >= 256u) v0 = (v4i){0, 0, 0, 0};
-        if ((unsigned)ids2[1] >= 256u) v1 = (v4i){0, 0, 0, 0};
-        const v4f p0 = {
-            bf2f((uint32_t)v0[0] & 0xffffu) + bf2f((uint32_t)v1[0] & 0xffffu),
-            bf2f((uint32_t)v0[0] >> 16) + bf2f((uint32_t)v1[0] >> 16),
-            bf2f((uint32_t)v0[1] & 0xffffu) + bf2f((uint32_t)v1[1] & 0xffffu),
-            bf2f((uint32_t)v0[1] >> 16) + bf2f((uint32_t)v1[1] >> 16)};
-        const v4f p1 = {
-            bf2f((uint32_t)v0[2] & 0xffffu) + bf2f((uint32_t)v1[2] & 0xffffu),
-            bf2f((uint32_t)v0[2] >> 16) + bf2f((uint32_t)v1[2] >> 16),
-            bf2f((uint32_t)v0[3] & 0xffffu) + bf2f((uint32_t)v1[3] & 0xffffu),
-            bf2f((uint32_t)v0[3] >> 16) + bf2f((uint32_t)v1[3] >> 16)};
-        if (grp > 0) {
-          const int idx_g = (grp - 1) * 2 + (sub_row >> 3);
-          topk_buf[idx_g][sub_row & 7][col8][0] = p0;
-          topk_buf[idx_g][sub_row & 7][col8][1] = p1;
-        }
-        bar();
-        if (grp == 0) {
-          const int hi_r = sub_row >> 3, lo_r = sub_row & 7;
-          const v4f s0 = p0 + topk_buf[0 * 2 + hi_r][lo_r][col8][0] +
-                         topk_buf[1 * 2 + hi_r][lo_r][col8][0] +
-                         topk_buf[2 * 2 + hi_r][lo_r][col8][0];
-          const v4f s1 = p1 + topk_buf[0 * 2 + hi_r][lo_r][col8][1] +
-                         topk_buf[1 * 2 + hi_r][lo_r][col8][1] +
-                         topk_buf[2 * 2 + hi_r][lo_r][col8][1];
-          self_xp[0] = (int)(f2bf(s0[0]) | (f2bf(s0[1]) << 16));
-          self_xp[1] = (int)(f2bf(s0[2]) | (f2bf(s0[3]) << 16));
-          self_xp[2] = (int)(f2bf(s1[0]) | (f2bf(s1[1]) << 16));
-          self_xp[3] = (int)(f2bf(s1[2]) | (f2bf(s1[3]) << 16));
-        }
-      } else {
-        bar();
-      }
-    } else {
-      if (active_row) self_xp = *reinterpret_cast<const v4i*>(p.x_partial + (size_t)sub_row * H + gcol);
-      bar();
-    }
-  } else {
-    bar();
-  }
-
-  const unsigned epoch = *s_epoch_ptr;
-  const int par = (int)(epoch & 1u);
-  const auto r_loc = rsrc(p.ipc[p.rank]);
-  const auto r_qa = rsrc(p.q_act + (size_t)par * NCH * 2048);
-  const auto r_sa = rsrc(p.s_act + (size_t)par * NCH * 16);
-  const auto r_ss = rsrc(p.ss_buf + (size_t)par * MMAX * NCH);
-  const auto r_rdy = rsrc(p.ch_ready + (size_t)par * NCH * RDY_STRIDE_U32);
-
-  if constexpr (!SKIP_AR) {
-    if (p.tp > 1) {
-      __amdgpu_buffer_rsrc_t r_peer[TP - 1];
-#pragma unroll
-      for (int d = 1; d < TP; d++) {
-        const int peer = (p.rank + d) & (TP - 1);
-        r_peer[d - 1] = rsrc((peer < p.tp) ? p.ipc[peer] : p.ipc[p.rank]);
-      }
-      if (active_row) {
-        const int off = par * SLOT_BYTES + p.rank * PEER_STRIDE + (sub_row * H + gcol) * 2;
-        if (p.tp == TP) {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            __builtin_amdgcn_raw_buffer_store_b128(self_xp, r_peer[d - 1], off, 0, A_SYS);
-          }
-        } else {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            const int peer = (p.rank + d) & (TP - 1);
-            if (peer < p.tp)
-              __builtin_amdgcn_raw_buffer_store_b128(self_xp, r_peer[d - 1], off, 0, A_SYS);
-          }
-        }
-      }
-      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-      bar();
-      if (tid == 0) {
-        const int foff = par * SLOT_BYTES + p.rank * PEER_STRIDE + PAYLOAD_BYTES + c * 4;
-        if (p.tp == TP) {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            __builtin_amdgcn_raw_buffer_store_b32((int)epoch, r_peer[d - 1], foff, 0, A_SYS);
-          }
-        } else {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            const int peer = (p.rank + d) & (TP - 1);
-            if (peer < p.tp)
-              __builtin_amdgcn_raw_buffer_store_b32((int)epoch, r_peer[d - 1], foff, 0, A_SYS);
-          }
-        }
-      }
-      if (!pre_rg && active_row) {
-        res_pk = *reinterpret_cast<const v4i*>(p.resid + (size_t)sub_row * H + gcol);
-        gam_pk = *reinterpret_cast<const v4i*>(p.gamma + gcol);
-      }
-      if (wave == 0) {
-        const bool poll_lane = (lane < p.tp && lane != p.rank);
-        const int foff = par * SLOT_BYTES + lane * PEER_STRIDE + PAYLOAD_BYTES + c * 4;
-        unsigned f = poll_lane ? (unsigned)BLD1(r_loc, foff, A_SYS) : epoch;
-        for (int spin = 0; __any(f != epoch); spin++) {
-          if (spin > (1 << 22)) { if (lane == 0) trip(p, __LINE__); break; }
-          asm volatile("" ::: "memory");
-          if (spin >= 512) __builtin_amdgcn_s_sleep(1);
-          if (f != epoch) f = (unsigned)BLD1(r_loc, foff, A_SYS);
-        }
-      }
-      bar();
-    }
-  }
-
-  v4i out_res = {0, 0, 0, 0};
-  if (active_row) {
-    float h[8], y[8];
-    if constexpr (!SKIP_AR) {
-      v4i peer_pk[TP - 1];
-      if (p.tp > 1) {
-        const int base_off = par * SLOT_BYTES + (sub_row * H + gcol) * 2;
-        if (p.tp == TP) {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            const int src = (p.rank + d) & (TP - 1);
-            peer_pk[d - 1] = BLD(r_loc, base_off + src * PEER_STRIDE, A_SYS);
-          }
-        } else {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            const int src = (p.rank + d) & (TP - 1);
-            if (src < p.tp) peer_pk[d - 1] = BLD(r_loc, base_off + src * PEER_STRIDE, A_SYS);
-          }
-        }
-      }
-      float s0[4], s1[4];
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        s0[i] = bf2f((uint32_t)res_pk[i] & 0xffffu) + bf2f((uint32_t)self_xp[i] & 0xffffu);
-        s1[i] = bf2f((uint32_t)res_pk[i] >> 16) + bf2f((uint32_t)self_xp[i] >> 16);
-      }
-      if (p.tp > 1) {
-        if (p.tp == TP) {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-#pragma unroll
-            for (int i = 0; i < 4; i++) {
-              s0[i] += bf2f((uint32_t)peer_pk[d - 1][i] & 0xffffu);
-              s1[i] += bf2f((uint32_t)peer_pk[d - 1][i] >> 16);
-            }
-          }
-        } else {
-#pragma unroll
-          for (int d = 1; d < TP; d++) {
-            const int src = (p.rank + d) & (TP - 1);
-            if (src < p.tp) {
-#pragma unroll
-              for (int i = 0; i < 4; i++) {
-                s0[i] += bf2f((uint32_t)peer_pk[d - 1][i] & 0xffffu);
-                s1[i] += bf2f((uint32_t)peer_pk[d - 1][i] >> 16);
-              }
-            }
-          }
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const uint32_t b0 = f2bf(s0[i]), b1 = f2bf(s1[i]);
-        out_res[i] = (int)(b0 | (b1 << 16));
-        h[2 * i] = bf2f(b0);
-        h[2 * i + 1] = bf2f(b1);
-      }
-    } else {
-      out_res = res_pk;
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        h[2 * i] = bf2f((uint32_t)res_pk[i] & 0xffffu);
-        h[2 * i + 1] = bf2f((uint32_t)res_pk[i] >> 16);
-      }
-    }
-    float ss = 0.f, am = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      const float g0 = bf2f((uint32_t)gam_pk[i] & 0xffffu);
-      const float g1 = bf2f((uint32_t)gam_pk[i] >> 16);
-      y[2 * i] = h[2 * i] * g0;
-      y[2 * i + 1] = h[2 * i + 1] * g1;
-      ss += h[2 * i] * h[2 * i] + h[2 * i + 1] * h[2 * i + 1];
-      am = fmaxf(am, fmaxf(fabsf(y[2 * i]), fabsf(y[2 * i + 1])));
-    }
-    ss = dpp_sum16(ss);
-    am = dpp_max16(am);
-    const float am_c = fmaxf(am, 1.e-10f);
-    const float sc = am_c * (1.f / 240.f);
-    const float inv_sc = 240.f * fast_rcpf(am_c);
-    const uint32_t p0 = (__builtin_amdgcn_cvt_pk_fp8_f32(y[0] * inv_sc, y[1] * inv_sc, 0, false) & 0xffffu) |
-                        ((__builtin_amdgcn_cvt_pk_fp8_f32(y[2] * inv_sc, y[3] * inv_sc, 0, false) & 0xffffu) << 16);
-    const uint32_t p1 = (__builtin_amdgcn_cvt_pk_fp8_f32(y[4] * inv_sc, y[5] * inv_sc, 0, false) & 0xffffu) |
-                        ((__builtin_amdgcn_cvt_pk_fp8_f32(y[6] * inv_sc, y[7] * inv_sc, 0, false) & 0xffffu) << 16);
-    const int half_k = col8 >> 3, kg_k = (col8 >> 1) & 3, sub8 = col8 & 1;
-    const uint32_t q2 = __shfl_xor(p0, 1);
-    const uint32_t q3 = __shfl_xor(p1, 1);
-    if (sub8 == 0) {
-      const int qa_off = c * CH_STRIDE + half_k * HALF_STRIDE + kg_k * KG_STRIDE + sub_row * 16;
-      __builtin_amdgcn_raw_buffer_store_b128((v4i){(int)p0, (int)p1, (int)q2, (int)q3}, r_qa, qa_off, 0, A_SC1);
-    }
-    if (col8 == 0) {
-      __builtin_amdgcn_raw_buffer_store_b32(__float_as_int(sc), r_sa, (c * 16 + sub_row) * 4, 0, A_SC1);
-      __builtin_amdgcn_raw_buffer_store_b32(__float_as_int(ss), r_ss, (sub_row * NCH + c) * 4, 0, A_SC1);
-    }
-  }
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  bar();
-  if (tid == 0) __builtin_amdgcn_raw_buffer_store_b32((int)epoch, r_rdy, c * (RDY_STRIDE_U32 * 4), 0, A_SC1);
-  if (active_row) {
-    *reinterpret_cast<v4i*>(p.res_out + (size_t)sub_row * H + gcol) = out_res;
-  }
-}
-
-template <bool SKIP_AR, bool PRELOAD_KV, bool KV_FP8 = false>
+template <bool SKIP_AR, bool HAS_MOE, bool PRELOAD_KV, bool KV_FP8 = false>
 __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoch_ptr,
                                                float2* s_ml, float (*s_o)[128],
                                                int q_size, int k_wgs, int v_wgs, int stage_b_wgs) {
@@ -1199,6 +927,14 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
   const unsigned* sb_rdy = p.ch_ready + SWA_CNT_BASE + (size_t)par * (140 * 32);
   const int r_qh = swa_id / n_slots;
   const int r_row = swa_id - r_qh * n_slots;
+  if constexpr (HAS_MOE) {
+    const int* ids = p.moe_ids + r_row * 8;
+    if (p.swa_bs == 1 && ids[0] == -1 &&
+        pruned_ids(*reinterpret_cast<const v4i*>(ids), *reinterpret_cast<const v4i*>(ids + 4))) {
+      if (tid < 64) reinterpret_cast<uint32_t*>(p.swa_out + (r_row * p.num_q_heads + r_qh) * V_DIM)[tid] = 0;
+      return;
+    }
+  }
   const int kvh = (r_qh * p.num_kv_heads) / p.num_q_heads;
 
   const int qo_i64 = (p.swa_kv_idx_i64 >> 1) & 1;
@@ -1271,9 +1007,6 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
     float kf[4][12];
     float vf[4][8];
     if constexpr (PRELOAD_KV) {
-      if constexpr (!SKIP_AR) {
-        if (p.tp > 1) __builtin_amdgcn_s_sleep(16);
-      }
       if constexpr (!kv_is_fp8) {
         v4i kk0[4]; v2i kk1[4]; v4i vv[4];
 #pragma unroll
@@ -1717,9 +1450,6 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
   float kf[4][12];
   float vf[4][8];
   if constexpr (PRELOAD_KV) {
-    if constexpr (!SKIP_AR) {
-      if (p.tp > 1) __builtin_amdgcn_s_sleep(16);
-    }
     if (valid_row) {
       if constexpr (!kv_is_fp8) {
         v4i kk0[4]; v2i kk1[4]; v4i vv[4];
@@ -2070,9 +1800,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
       float sv[M_LE_8 ? 8 : 16][16];
     } qkv;
     struct {
-      v4f buf[M_LE_8 ? 3 : 6][8][16][2];
-    } topk;
-    struct {
       float2 ml[2][8];
       float o[2][8][128];
     } swa;
@@ -2088,10 +1815,10 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
   const int stage_b_wgs = q_wgs + k_wgs + v_wgs;
 
   if (b < NCH) {
-    swa_stage_a<SKIP_AR, HAS_MOE, M_LE_8>(p, &s_epoch, sm.topk.buf);
+    row_stage_a<SKIP_AR, HAS_MOE, M_LE_8, true>(p, &s_epoch);
   } else if (b >= NCH + stage_b_wgs) {
     if constexpr (M_LE_8) {
-      swa_stage_c_m8<SKIP_AR, PRELOAD_KV, KV_FP8>(p, &s_epoch, sm.swa.ml[0], sm.swa.o[0], q_size, k_wgs, v_wgs, stage_b_wgs);
+      swa_stage_c_m8<SKIP_AR, HAS_MOE, PRELOAD_KV, KV_FP8>(p, &s_epoch, sm.swa.ml[0], sm.swa.o[0], q_size, k_wgs, v_wgs, stage_b_wgs);
     } else {
       swa_stage_c_m16<SKIP_AR, PRELOAD_KV, KV_FP8>(p, &s_epoch, sm.swa.ml, sm.swa.o, q_size, k_wgs, v_wgs, stage_b_wgs);
     }
@@ -2132,10 +1859,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
 
   const float* sq_ptr = reinterpret_cast<const float*>(to_sgpr_ptr(p.sq + (size_t)n_scale_row * NCH + kb_start));
   const float ws0 = sq_ptr[0], ws1 = sq_ptr[1];
-
-  if constexpr (!SKIP_AR) {
-    if (p.tp > 1) __builtin_amdgcn_s_sleep(16);
-  }
 
   v4i wx0[2], wx1[2], wy0[2], wy1[2];
 #pragma unroll
@@ -2925,7 +2648,16 @@ __global__ void __launch_bounds__(256, 2) mimo_moear_qkv_hi_stage_b_kernel(Param
   static_assert(NP == 1 || NP == 2, "NP must be 1 or 2");
   const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
   const int kg = lane >> 4, c = lane & 15;
-  const int mb = blockIdx.y;
+  int mb = blockIdx.y, tile_x = blockIdx.x;
+  if constexpr (MB == 32 && TP == 4) {
+    // Eight successive N tiles occupy different XCCs. Revisit each XCC's
+    // N tile for the next M tile before fetching another set of weights.
+    const int n = gridDim.x, m = gridDim.y;
+    const int linear = mb * n + tile_x, group = linear / (8 * m);
+    const int j = linear - group * (8 * m), width = min(8, n - group * 8);
+    mb = j / width;
+    tile_x = group * 8 + j % width;
+  }
   const int m0 = mb * MB;
   if (m0 >= p.M) return;
   const int m_rem = min(MB, p.M - m0);
@@ -3313,7 +3045,7 @@ __global__ void __launch_bounds__(256, 2) mimo_moear_qkv_hi_stage_b_kernel(Param
       }
     }
   } else {
-    const int sb = blockIdx.x;
+    const int sb = tile_x;
     int kind, head_idx, sub, n16_tile, is_rot;
     decode_sb(sb, kind, head_idx, sub, n16_tile, is_rot);
     const int n16_2 = is_rot ? (n16_tile + 2) : (n16_tile + 1);
@@ -3335,90 +3067,125 @@ __global__ void __launch_bounds__(256, 2) mimo_moear_qkv_hi_stage_b_kernel(Param
 
     const int wm = wave >> 1, wk = wave & 1;
     const int kb_base = wk * 16;
-    const int ld_r = (wm * 64 + lane) >> 3;
-    const int ld_c16 = (lane & 7) * 16;
-    const bool ld_v0 = (ld_r < m_rem);
-    const bool ld_v1 = (ld_r + 16 < m_rem);
-    const bool ld_vs = (lane < m_rem);
-    const int qa_off0 = (m0 + ld_r) * H + ld_c16;
-    const int qa_off1 = (m0 + ld_r + 16) * H + ld_c16;
-    const int sa_off0 = (m0 + lane) * NCH;
-    auto issue_qa_wk = [&](int kb_local, v4i& g0, v4i& g1, float& gs) {
-      const int kb = kb_base + kb_local;
-      g0 = ld_v0 ? BLD(r_qa, qa_off0 + kb * 128, 0) : (v4i){0, 0, 0, 0};
-      g1 = ld_v1 ? BLD(r_qa, qa_off1 + kb * 128, 0) : (v4i){0, 0, 0, 0};
-      if (wm == 0 && lane < 32) {
-        gs = ld_vs ? __int_as_float(BLD1(r_sa, (sa_off0 + kb) * 4, 0)) : 0.f;
+    v4f acc_x = {}, acc_y = {};
+    if (TP == 4 && p.M <= 64) {
+      // Fetch four K chunks ahead. Each wave owns its M16/K16 partition
+      // throughout; activations are small enough to gather directly from L2.
+      const int row = m0 + wm * 16 + c;
+      const int qa_off = (row < p.M ? row : m0) * H + kg * 16;
+      const int sa_off = (row < p.M ? row : m0) * NCH;
+#pragma clang loop unroll(disable)
+      for (int k0 = kb_base; k0 < kb_base + 16; k0 += 4) {
+        v4i x0[4], x1[4], y0[4], y1[4], a0[4], a1[4];
+        const v4f scales = __builtin_bit_cast(v4f, BLD(r_sa, (sa_off + k0) * 4, 0));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int kb = k0 + i, off = kb * 2048 + lane * 16;
+          x0[i] = BLD(r_wq, off, 2); x1[i] = BLD(r_wq, off + 1024, 2);
+          y0[i] = BLD(r_wq2, off, 2); y1[i] = BLD(r_wq2, off + 1024, 2);
+          a0[i] = BLD(r_qa, qa_off + kb * 128, 0);
+          a1[i] = BLD(r_qa, qa_off + kb * 128 + 64, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          v4f px = {}, py = {};
+          px = mfma_fp8(lo64(a0[i]), lo64(x0[i]), px); py = mfma_fp8(lo64(a0[i]), lo64(y0[i]), py);
+          px = mfma_fp8(hi64(a0[i]), hi64(x0[i]), px); py = mfma_fp8(hi64(a0[i]), hi64(y0[i]), py);
+          px = mfma_fp8(lo64(a1[i]), lo64(x1[i]), px); py = mfma_fp8(lo64(a1[i]), lo64(y1[i]), py);
+          px = mfma_fp8(hi64(a1[i]), hi64(x1[i]), px); py = mfma_fp8(hi64(a1[i]), hi64(y1[i]), py);
+          const float sx = sq1_ptr[k0+i], sy = sq2_ptr[k0+i];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float sa = __shfl(scales[i], kg * 4 + j, 16);
+            acc_x[j] += px[j] * (sa * sx);
+            acc_y[j] += py[j] * (sa * sy);
+          }
+        }
       }
-    };
-    auto store_qa_wk = [&](int buf, const v4i& g0, const v4i& g1, float gs) {
-      *reinterpret_cast<v4i*>(&sm.st.qa[buf][wk][ld_r][ld_c16]) = g0;
-      *reinterpret_cast<v4i*>(&sm.st.qa[buf][wk][ld_r + 16][ld_c16]) = g1;
-      if (wm == 0 && lane < 32) sm.st.sa[buf][wk][lane] = gs;
-    };
+    } else {
+      const int ld_r = (wm * 64 + lane) >> 3;
+      const int ld_c16 = (lane & 7) * 16;
+      const bool ld_v0 = (ld_r < m_rem);
+      const bool ld_v1 = (ld_r + 16 < m_rem);
+      const bool ld_vs = (lane < m_rem);
+      const int qa_off0 = (m0 + ld_r) * H + ld_c16;
+      const int qa_off1 = (m0 + ld_r + 16) * H + ld_c16;
+      const int sa_off0 = (m0 + lane) * NCH;
+      auto issue_qa_wk = [&](int kb_local, v4i& g0, v4i& g1, float& gs) {
+        const int kb = kb_base + kb_local;
+        g0 = ld_v0 ? BLD(r_qa, qa_off0 + kb * 128, 0) : (v4i){0, 0, 0, 0};
+        g1 = ld_v1 ? BLD(r_qa, qa_off1 + kb * 128, 0) : (v4i){0, 0, 0, 0};
+        if (wm == 0 && lane < 32) {
+          gs = ld_vs ? __int_as_float(BLD1(r_sa, (sa_off0 + kb) * 4, 0)) : 0.f;
+        }
+      };
+      auto store_qa_wk = [&](int buf, const v4i& g0, const v4i& g1, float gs) {
+        *reinterpret_cast<v4i*>(&sm.st.qa[buf][wk][ld_r][ld_c16]) = g0;
+        *reinterpret_cast<v4i*>(&sm.st.qa[buf][wk][ld_r + 16][ld_c16]) = g1;
+        if (wm == 0 && lane < 32) sm.st.sa[buf][wk][lane] = gs;
+      };
 
-    v4i ga0, ga1;
-    float gsa = 0.f;
-    issue_qa_wk(0, ga0, ga1, gsa);
-    v4i wx0 = BLD(r_wq, kb_base * 2048 + lane * 16, 2);
-    v4i wx1 = BLD(r_wq, kb_base * 2048 + 1024 + lane * 16, 2);
-    v4i wy0 = BLD(r_wq2, kb_base * 2048 + lane * 16, 2);
-    v4i wy1 = BLD(r_wq2, kb_base * 2048 + 1024 + lane * 16, 2);
-    store_qa_wk(0, ga0, ga1, gsa);
-    bar();
+      v4i ga0, ga1;
+      float gsa = 0.f;
+      issue_qa_wk(0, ga0, ga1, gsa);
+      v4i wx0 = BLD(r_wq, kb_base * 2048 + lane * 16, 2);
+      v4i wx1 = BLD(r_wq, kb_base * 2048 + 1024 + lane * 16, 2);
+      v4i wy0 = BLD(r_wq2, kb_base * 2048 + lane * 16, 2);
+      v4i wy1 = BLD(r_wq2, kb_base * 2048 + 1024 + lane * 16, 2);
+      store_qa_wk(0, ga0, ga1, gsa);
+      bar();
 
-    v4f acc_x = {0.f, 0.f, 0.f, 0.f};
-    v4f acc_y = {0.f, 0.f, 0.f, 0.f};
-    const int rl_c = wm * 16 + c;
+      const int rl_c = wm * 16 + c;
 
-    auto do_step_32 = [&](int buf, int kbl, const v4i& cwx0, const v4i& cwx1, const v4i& cwy0, const v4i& cwy1,
-                          bool prefetch, v4i& nwx0, v4i& nwx1, v4i& nwy0, v4i& nwy1) {
-      const int kb = kb_base + kbl;
-      const float ws1 = sq1_ptr[kb];
-      const float ws2 = sq2_ptr[kb];
-      const v4i a0 = *reinterpret_cast<const v4i*>(&sm.st.qa[buf][wk][rl_c][kg * 16]);
-      const v4i a1 = *reinterpret_cast<const v4i*>(&sm.st.qa[buf][wk][rl_c][64 + kg * 16]);
-      const v4f sa_v = *reinterpret_cast<const v4f*>(&sm.st.sa[buf][wk][wm * 16 + kg * 4]);
+      auto do_step_32 = [&](int buf, int kbl, const v4i& cwx0, const v4i& cwx1, const v4i& cwy0, const v4i& cwy1,
+                            bool prefetch, v4i& nwx0, v4i& nwx1, v4i& nwy0, v4i& nwy1) {
+        const int kb = kb_base + kbl;
+        const float ws1 = sq1_ptr[kb];
+        const float ws2 = sq2_ptr[kb];
+        const v4i a0 = *reinterpret_cast<const v4i*>(&sm.st.qa[buf][wk][rl_c][kg * 16]);
+        const v4i a1 = *reinterpret_cast<const v4i*>(&sm.st.qa[buf][wk][rl_c][64 + kg * 16]);
+        const v4f sa_v = *reinterpret_cast<const v4f*>(&sm.st.sa[buf][wk][wm * 16 + kg * 4]);
 
-      v4i nga0, nga1;
-      float ngsa = 0.f;
-      if (prefetch) {
-        issue_qa_wk(kbl + 1, nga0, nga1, ngsa);
-        const int noff = (kb + 1) * 2048 + lane * 16;
-        nwx0 = BLD(r_wq, noff, 2);
-        nwx1 = BLD(r_wq, noff + 1024, 2);
-        nwy0 = BLD(r_wq2, noff, 2);
-        nwy1 = BLD(r_wq2, noff + 1024, 2);
-      }
+        v4i nga0, nga1;
+        float ngsa = 0.f;
+        if (prefetch) {
+          issue_qa_wk(kbl + 1, nga0, nga1, ngsa);
+          const int noff = (kb + 1) * 2048 + lane * 16;
+          nwx0 = BLD(r_wq, noff, 2);
+          nwx1 = BLD(r_wq, noff + 1024, 2);
+          nwy0 = BLD(r_wq2, noff, 2);
+          nwy1 = BLD(r_wq2, noff + 1024, 2);
+        }
 
-      const long a0_lo = lo64(a0), a0_hi = hi64(a0), a1_lo = lo64(a1), a1_hi = hi64(a1);
-      v4f px = {0.f, 0.f, 0.f, 0.f}, py = {0.f, 0.f, 0.f, 0.f};
-      px = mfma_fp8(a0_lo, lo64(cwx0), px); py = mfma_fp8(a0_lo, lo64(cwy0), py);
-      px = mfma_fp8(a0_hi, hi64(cwx0), px); py = mfma_fp8(a0_hi, hi64(cwy0), py);
-      px = mfma_fp8(a1_lo, lo64(cwx1), px); py = mfma_fp8(a1_lo, lo64(cwy1), py);
-      px = mfma_fp8(a1_hi, hi64(cwx1), px); py = mfma_fp8(a1_hi, hi64(cwy1), py);
+        const long a0_lo = lo64(a0), a0_hi = hi64(a0), a1_lo = lo64(a1), a1_hi = hi64(a1);
+        v4f px = {0.f, 0.f, 0.f, 0.f}, py = {0.f, 0.f, 0.f, 0.f};
+        px = mfma_fp8(a0_lo, lo64(cwx0), px); py = mfma_fp8(a0_lo, lo64(cwy0), py);
+        px = mfma_fp8(a0_hi, hi64(cwx0), px); py = mfma_fp8(a0_hi, hi64(cwy0), py);
+        px = mfma_fp8(a1_lo, lo64(cwx1), px); py = mfma_fp8(a1_lo, lo64(cwy1), py);
+        px = mfma_fp8(a1_hi, hi64(cwx1), px); py = mfma_fp8(a1_hi, hi64(cwy1), py);
 
 #pragma unroll
-      for (int r = 0; r < 4; r++) {
-        acc_x[r] += px[r] * (sa_v[r] * ws1);
-        acc_y[r] += py[r] * (sa_v[r] * ws2);
-      }
-      if (prefetch) {
-        store_qa_wk(buf ^ 1, nga0, nga1, ngsa);
-        bar();
-      }
-    };
+        for (int r = 0; r < 4; r++) {
+          acc_x[r] += px[r] * (sa_v[r] * ws1);
+          acc_y[r] += py[r] * (sa_v[r] * ws2);
+        }
+        if (prefetch) {
+          store_qa_wk(buf ^ 1, nga0, nga1, ngsa);
+          bar();
+        }
+      };
 
-    v4i bwx0, bwx1, bwy0, bwy1;
+      v4i bwx0, bwx1, bwy0, bwy1;
 #pragma clang loop unroll(disable)
-    for (int kbl = 0; kbl < 14; kbl += 2) {
-      do_step_32(0, kbl, wx0, wx1, wy0, wy1, true, bwx0, bwx1, bwy0, bwy1);
-      do_step_32(1, kbl + 1, bwx0, bwx1, bwy0, bwy1, true, wx0, wx1, wy0, wy1);
-    }
-    do_step_32(0, 14, wx0, wx1, wy0, wy1, true, bwx0, bwx1, bwy0, bwy1);
-    do_step_32(1, 15, bwx0, bwx1, bwy0, bwy1, false, wx0, wx1, wy0, wy1);
+      for (int kbl = 0; kbl < 14; kbl += 2) {
+        do_step_32(0, kbl, wx0, wx1, wy0, wy1, true, bwx0, bwx1, bwy0, bwy1);
+        do_step_32(1, kbl + 1, bwx0, bwx1, bwy0, bwy1, true, wx0, wx1, wy0, wy1);
+      }
+      do_step_32(0, 14, wx0, wx1, wy0, wy1, true, bwx0, bwx1, bwy0, bwy1);
+      do_step_32(1, 15, bwx0, bwx1, bwy0, bwy1, false, wx0, wx1, wy0, wy1);
 
-    bar();
+      bar();
+    }
     for (int r = 0; r < 4; r++) {
       sm.red[wk][wm][kg * 4 + r][c] = (v2f){acc_x[r], acc_y[r]};
     }

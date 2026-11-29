@@ -722,7 +722,7 @@ int AqlRuntime::gemm_lt_nt(
             // Empirically verified shapes where top-16 hipBLASLt beats heur[0] by >=5% on gfx942
             // (all other shapes already hit 1.00x at heur[0]; avoids multi-second stalls on dynamic M!):
             const bool high_gain_shape =
-                (bf16 && M <= 512 && (M % 64 == 0)) ||
+                (bf16 && M <= 512 && (M % 16 == 0)) ||
                 (!bf16 && M == 256 && (N == 13568 || K == 16384 || N == 152576)) ||
                 (!bf16 && (M == 4096 || M == 8192) && (N == 3392 || N == 8192));
             const bool tune = capture == hipStreamCaptureStatusNone &&

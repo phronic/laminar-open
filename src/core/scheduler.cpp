@@ -768,7 +768,7 @@ bool LaminarScheduler::step_once() {
                 // For high-batch (B >= 32), anchor the padded graph bucket ceiling `bucket_cap` on `batch_ema`
                 // (not the single loudest outlier out of 256 requests, which previously dragged W=4 -> W=6 = +50% cost!).
                 int bucket_cap = std::min(8, std::max(2, caps.max_spec_block));
-                if (B >= 32 && cfg_.spec_block_size == 0 && cfg_.adaptive_spec) {
+                if (B >= 3 && cfg_.spec_block_size == 0 && cfg_.adaptive_spec) {
                     int bw = select_per_request_spec_width(
                         B, cfg_.adaptive_spec, cfg_.spec_block_size,
                         batch_ema, batch_ema, 0.0f, bucket_cap);
@@ -805,7 +805,7 @@ bool LaminarScheduler::step_once() {
                 if (prefill_pending) return 1;
                 int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
                 const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(batch.size()) >= caps.dp_ep_min_bs);
-                int target = (batch.size() == 1 || is_dp4_b) ? max_b : std::min(max_b, 2);
+                int target = (batch.size() <= 16 || is_dp4_b) ? max_b : std::min(max_b, 2);
                 int min_rem = 1000000;
                 for (auto* r : batch) {
                     int rem = r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size());

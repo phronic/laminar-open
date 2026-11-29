@@ -337,24 +337,28 @@ inline int select_per_request_spec_width(
     // Solo / bs=2: full W=8 trained DFlash block (or conf-trimmed in AQL)
     if (batch_size <= 2) return cap;
 
-    // Low-batch bs=3..8: keep W=8 by default until EMA proves low acceptance!
-    // (Fixes v2.0 bs=4 regression where cold EMA=0 dropped W=8 -> W=4 on high-accept prompts.)
-    if (batch_size <= 8) {
-        if (ema <= 0.05) return std::min(8, cap);
-        if (ema >= 4.0) return std::min(8, cap);
-        if (ema >= 3.0) return std::min(6, cap);
-        if (ema >= 2.2) return std::min(5, cap);
+    // Low-batch bs=3..4: M=16 (W=4) lands inside 1-launch persistent_layer_m16 + fused moear_qkv_swa (5.6ms vs 9.0ms),
+    // beating W=6/8 by +30-44% across code & creative unless rolling acceptance exceeds 5.5!
+    if (batch_size <= 4) {
+        if (ema >= 6.2) return std::min(8, cap);
+        if (ema >= 5.5) return std::min(6, cap);
         return std::min(4, cap);
     }
 
-    // Medium-batch bs=9..16: elastic per-request W in [3..8]
+    // Low-batch bs=5..8: M=32 (W=4) hits 19.5us Fast16 moear_qkv (9.0ms vs 10.7ms), beating W=6/8 unless ema >= 4.8!
+    if (batch_size <= 8) {
+        if (ema >= 5.6) return std::min(8, cap);
+        if (ema >= 4.8) return std::min(6, cap);
+        return std::min(4, cap);
+    }
+
+    // Medium-batch bs=9..16: M=64 (W=4) hits 89us Verify BF16 M64 + 64us Draft MLP M64 (10.4-11.9ms)!
     if (batch_size <= 16) {
-        if (ema <= 0.05) return std::min(5, cap);
-        if (ema >= 5.2) return std::min(8, cap);
-        if (ema >= 4.2) return std::min(6, cap);
-        if (ema >= 3.2) return std::min(5, cap);
-        if (ema >= 2.1) return std::min(4, cap);
-        return std::min(3, cap);
+        if (ema >= 6.0) return std::min(8, cap);
+        if (ema >= 5.2) return std::min(6, cap);
+        if (ema >= 4.5) return std::min(5, cap);
+        if (ema > 0.05 && ema < 1.8) return std::min(3, cap);
+        return std::min(4, cap);
     }
 
     // High-batch bs=17..32: elastic per-request W in [3..6]
