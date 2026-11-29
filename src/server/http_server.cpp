@@ -336,7 +336,47 @@ std::string resolve_request_model_name(const Json& body, const std::string& fall
     return fallback;
 }
 
-/// Thread-safe bounded channel connecting scheduler worker thread to HTTP handler thread.
+constexpr auto kMinSseEmitInterval = std::chrono::milliseconds(10);  // 100 events/s max, 0 min
+
+Json make_usage_json(int prompt_tokens, int completion_tokens, int cached_tokens) {
+    Json pd = Json::object();
+    pd["cached_tokens"] = cached_tokens;
+    Json usage = Json::object();
+    usage["prompt_tokens"] = prompt_tokens;
+    usage["completion_tokens"] = completion_tokens;
+    usage["total_tokens"] = prompt_tokens + completion_tokens;
+    usage["prompt_tokens_details"] = std::move(pd);
+    return usage;
+}
+
+void merge_output_delta(EngineOutputDelta& dst, EngineOutputDelta&& src) {
+    if (dst.request_id.empty()) dst.request_id = std::move(src.request_id);
+    if (!src.new_token_ids.empty()) {
+        dst.new_token_ids.insert(dst.new_token_ids.end(), src.new_token_ids.begin(), src.new_token_ids.end());
+    }
+    if (!src.text.empty()) dst.text += src.text;
+    if (!src.reasoning_content.empty()) dst.reasoning_content += src.reasoning_content;
+    for (auto& tc : src.tool_calls) {
+        if (!dst.tool_calls.empty() && dst.tool_calls.back().index == tc.index) {
+            auto& back = dst.tool_calls.back();
+            if (back.id.empty() && !tc.id.empty()) back.id = std::move(tc.id);
+            if (!tc.name.empty()) back.name += tc.name;
+            if (!tc.arguments.empty()) back.arguments += tc.arguments;
+        } else {
+            dst.tool_calls.push_back(std::move(tc));
+        }
+    }
+    if (src.finish_reason != FinishReason::None) dst.finish_reason = src.finish_reason;
+    if (src.prompt_tokens > 0) dst.prompt_tokens = src.prompt_tokens;
+    if (src.completion_tokens > dst.completion_tokens) dst.completion_tokens = src.completion_tokens;
+    if (src.cached_tokens > 0) dst.cached_tokens = src.cached_tokens;
+    if (src.accepted_spec_tokens > dst.accepted_spec_tokens) dst.accepted_spec_tokens = src.accepted_spec_tokens;
+    if (src.spec_steps > dst.spec_steps) dst.spec_steps = src.spec_steps;
+    if (src.ttft_ms > 0.0) dst.ttft_ms = src.ttft_ms;
+    if (src.decode_ms > 0.0) dst.decode_ms = src.decode_ms;
+}
+
+/// Thread-safe channel connecting scheduler worker thread to HTTP handler thread, with delta coalescing.
 struct DeltaChannel {
     std::mutex mu;
     std::condition_variable cv;
@@ -352,18 +392,65 @@ struct DeltaChannel {
         cv.notify_one();
     }
 
-    /// Wait up to `timeout_ms` for an item. Returns: 1 = popped item, 0 = timed out, -1 = closed & empty.
-    int pop_for(EngineOutputDelta& out, bool& done, int timeout_ms) {
+    /// Drain and merge all currently queued items into `acc` without blocking.
+    bool drain_now(EngineOutputDelta& acc, bool& done) {
+        std::lock_guard<std::mutex> lk(mu);
+        bool got = false;
+        while (!q.empty()) {
+            auto item = std::move(q.front());
+            q.pop_front();
+            merge_output_delta(acc, std::move(item.first));
+            if (item.second) done = true;
+            got = true;
+        }
+        if (closed) done = true;
+        return got;
+    }
+
+    /// Wait up to `timeout_ms` for at least one item, then drain and merge ALL queued items into `acc`.
+    /// Returns: 1 = merged >=1 item, 0 = timed out, -1 = closed & empty.
+    int pop_merged_for(EngineOutputDelta& acc, bool& done, int timeout_ms) {
         std::unique_lock<std::mutex> lk(mu);
         if (!cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty() || closed; })) {
             return 0;
         }
-        if (q.empty()) return -1;
-        auto item = std::move(q.front());
-        q.pop_front();
-        out = std::move(item.first);
-        done = item.second;
+        if (q.empty()) {
+            done = true;
+            return -1;
+        }
+        while (!q.empty()) {
+            auto item = std::move(q.front());
+            q.pop_front();
+            merge_output_delta(acc, std::move(item.first));
+            if (item.second) done = true;
+        }
+        if (closed) done = true;
         return 1;
+    }
+
+    /// Coalesce incoming deltas until `deadline` or until the stream closes, merging all of them into `acc`.
+    void coalesce_until(EngineOutputDelta& acc, bool& done, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!done) {
+            while (!q.empty()) {
+                auto item = std::move(q.front());
+                q.pop_front();
+                merge_output_delta(acc, std::move(item.first));
+                if (item.second) done = true;
+            }
+            if (closed) {
+                done = true;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            cv.wait_until(lk, deadline, [&]() { return !q.empty() || closed; });
+        }
+    }
+
+    /// Wait up to `timeout_ms` for an item (non-streaming helper). Returns: 1 = popped, 0 = timeout, -1 = closed.
+    int pop_for(EngineOutputDelta& out, bool& done, int timeout_ms) {
+        out = EngineOutputDelta{};
+        return pop_merged_for(out, done, timeout_ms);
     }
 };
 
@@ -892,8 +979,6 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     }
     SamplingParams sp = parse_sampling_params(body);
     bool stream = body.contains("stream") && body.at("stream").is_bool() ? body.at("stream").as_bool(false) : false;
-    bool include_usage = body.contains("stream_options") && body.at("stream_options").is_object() &&
-                         body.at("stream_options").at("include_usage").as_bool(false);
     std::string model_name = resolve_request_model_name(body, cfg_.resolved_model_name());
 
     PreparedInputs prep = model_.prepare_chat_inputs(messages, tools, sp.enable_thinking, true);
@@ -932,12 +1017,15 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
             return;
         }
         bool first_chunk = true;
-        Json last_usage;
-        bool have_usage = false;
-        EngineOutputDelta d;
+        bool has_emitted = false;
+        auto last_emit = std::chrono::steady_clock::time_point{};
+        int last_prompt_tokens = greq->prompt_len();
+        int last_completion_tokens = 0;
+        int last_cached_tokens = greq->cached_prefix_len;
         bool done = false;
-        while (true) {
-            int prc = chan->pop_for(d, done, 250);
+        while (!done) {
+            EngineOutputDelta d;
+            int prc = chan->pop_merged_for(d, done, 250);
             if (prc == 0) {
                 if (stop_.load() || is_client_disconnected(fd)) {
                     scheduler_.abort(greq->request_id);
@@ -946,30 +1034,42 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
                 continue;
             }
             if (prc < 0) break;
-            Json delta = Json::object();
-            if (first_chunk) {
-                delta["role"] = "assistant";
-                first_chunk = false;
-            }
-            if (!d.reasoning_content.empty()) delta["reasoning_content"] = d.reasoning_content;
-            if (!d.text.empty()) delta["content"] = d.text;
-            if (!d.tool_calls.empty()) {
-                Json tcs = Json::array();
-                for (const auto& tc : d.tool_calls) {
-                    Json fn = Json::object();
-                    fn["name"] = tc.name;
-                    fn["arguments"] = tc.arguments;
-                    Json item = Json::object();
-                    item["index"] = tc.index;
-                    item["id"] = tc.id;
-                    item["type"] = "function";
-                    item["function"] = std::move(fn);
-                    tcs.push_back(std::move(item));
+            if (has_emitted && !done) {
+                const auto next_emit = last_emit + kMinSseEmitInterval;
+                if (std::chrono::steady_clock::now() < next_emit) {
+                    chan->coalesce_until(d, done, next_emit);
                 }
-                delta["tool_calls"] = std::move(tcs);
             }
-            bool has_fin = (d.finish_reason != FinishReason::None);
-            if (!delta.empty() || has_fin) {
+            chan->drain_now(d, done);
+            if (d.prompt_tokens > 0) last_prompt_tokens = d.prompt_tokens;
+            if (d.completion_tokens > last_completion_tokens) last_completion_tokens = d.completion_tokens;
+            if (d.cached_tokens > 0) last_cached_tokens = d.cached_tokens;
+
+            const bool has_content = !d.reasoning_content.empty() || !d.text.empty() || !d.tool_calls.empty();
+            const bool has_fin = (d.finish_reason != FinishReason::None);
+            if (has_content || has_fin) {
+                Json delta = Json::object();
+                if (first_chunk) {
+                    delta["role"] = "assistant";
+                    first_chunk = false;
+                }
+                if (!d.reasoning_content.empty()) delta["reasoning_content"] = d.reasoning_content;
+                if (!d.text.empty()) delta["content"] = d.text;
+                if (!d.tool_calls.empty()) {
+                    Json tcs = Json::array();
+                    for (const auto& tc : d.tool_calls) {
+                        Json fn = Json::object();
+                        fn["name"] = tc.name;
+                        fn["arguments"] = tc.arguments;
+                        Json item = Json::object();
+                        item["index"] = tc.index;
+                        item["id"] = tc.id;
+                        item["type"] = "function";
+                        item["function"] = std::move(fn);
+                        tcs.push_back(std::move(item));
+                    }
+                    delta["tool_calls"] = std::move(tcs);
+                }
                 Json ch = Json::object();
                 ch["index"] = 0;
                 ch["delta"] = std::move(delta);
@@ -982,31 +1082,23 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
                 ev["model"] = model_name;
                 ev["choices"] = Json::array();
                 ev["choices"].push_back(std::move(ch));
+                ev["usage"] = nullptr;
                 if (!send_sse_data(fd, ev.dump())) {
                     scheduler_.abort(greq->request_id);
                     return;
                 }
+                last_emit = std::chrono::steady_clock::now();
+                has_emitted = true;
             }
-            if (has_fin) {
-                Json pd = Json::object();
-                pd["cached_tokens"] = d.cached_tokens;
-                last_usage = Json::object();
-                last_usage["prompt_tokens"] = d.prompt_tokens;
-                last_usage["completion_tokens"] = d.completion_tokens;
-                last_usage["total_tokens"] = d.prompt_tokens + d.completion_tokens;
-                last_usage["prompt_tokens_details"] = std::move(pd);
-                have_usage = true;
-            }
-            if (done) break;
         }
-        if (include_usage && have_usage) {
+        {
             Json ev = Json::object();
             ev["id"] = cmpl_id;
             ev["object"] = "chat.completion.chunk";
             ev["created"] = created;
             ev["model"] = model_name;
             ev["choices"] = Json::array();
-            ev["usage"] = std::move(last_usage);
+            ev["usage"] = make_usage_json(last_prompt_tokens, last_completion_tokens, last_cached_tokens);
             (void)send_sse_data(fd, ev.dump());
         }
         finish_sse_response(fd);
@@ -1017,7 +1109,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     std::string content, reasoning;
     Json tool_calls = Json::array();
     FinishReason fin = FinishReason::Stop;
-    int p_toks = greq->prompt_len(), c_toks = 0, cached_toks = 0, spec_acc = 0, spec_steps = 0;
+    int p_toks = greq->prompt_len(), c_toks = 0, cached_toks = 0;
     EngineOutputDelta d;
     bool done = false;
     while (true) {
@@ -1048,8 +1140,6 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
             p_toks = d.prompt_tokens;
             c_toks = d.completion_tokens;
             cached_toks = d.cached_tokens;
-            spec_acc = d.accepted_spec_tokens;
-            spec_steps = d.spec_steps;
         }
         if (done) break;
     }
@@ -1067,18 +1157,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     ch["logprobs"] = nullptr;
     ch["finish_reason"] = finish_reason_str(fin);
 
-    Json pd = Json::object();
-    pd["cached_tokens"] = cached_toks;
-    Json lspec = Json::object();
-    lspec["accepted_tokens"] = spec_acc;
-    lspec["spec_steps"] = spec_steps;
-    Json usage = Json::object();
-    usage["prompt_tokens"] = p_toks;
-    usage["completion_tokens"] = c_toks;
-    usage["total_tokens"] = p_toks + c_toks;
-    usage["prompt_tokens_details"] = std::move(pd);
-    usage["laminar_spec"] = std::move(lspec);
-
+    Json usage = make_usage_json(p_toks, c_toks, cached_toks);
     Json resp = Json::object();
     resp["id"] = cmpl_id;
     resp["object"] = "chat.completion";
@@ -1136,8 +1215,6 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     }
 
     bool stream = body.contains("stream") && body.at("stream").is_bool() ? body.at("stream").as_bool(false) : false;
-    bool include_usage = body.contains("stream_options") && body.at("stream_options").is_object() &&
-                         body.at("stream_options").at("include_usage").as_bool(false);
     std::string model_name = resolve_request_model_name(body, cfg_.resolved_model_name());
     auto chan = std::make_shared<DeltaChannel>();
     auto greq = std::make_shared<GenerationRequest>();
@@ -1157,12 +1234,15 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             scheduler_.abort(greq->request_id);
             return;
         }
-        Json last_usage;
-        bool have_usage = false;
-        EngineOutputDelta d;
+        bool has_emitted = false;
+        auto last_emit = std::chrono::steady_clock::time_point{};
+        int last_prompt_tokens = greq->prompt_len();
+        int last_completion_tokens = 0;
+        int last_cached_tokens = greq->cached_prefix_len;
         bool done = false;
-        while (true) {
-            int prc = chan->pop_for(d, done, 250);
+        while (!done) {
+            EngineOutputDelta d;
+            int prc = chan->pop_merged_for(d, done, 250);
             if (prc == 0) {
                 if (stop_.load() || is_client_disconnected(fd)) {
                     scheduler_.abort(greq->request_id);
@@ -1171,6 +1251,17 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
                 continue;
             }
             if (prc < 0) break;
+            if (has_emitted && !done) {
+                const auto next_emit = last_emit + kMinSseEmitInterval;
+                if (std::chrono::steady_clock::now() < next_emit) {
+                    chan->coalesce_until(d, done, next_emit);
+                }
+            }
+            chan->drain_now(d, done);
+            if (d.prompt_tokens > 0) last_prompt_tokens = d.prompt_tokens;
+            if (d.completion_tokens > last_completion_tokens) last_completion_tokens = d.completion_tokens;
+            if (d.cached_tokens > 0) last_cached_tokens = d.cached_tokens;
+
             bool has_fin = (d.finish_reason != FinishReason::None);
             if (!d.text.empty() || has_fin) {
                 Json ch = Json::object();
@@ -1185,28 +1276,23 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
                 ev["model"] = model_name;
                 ev["choices"] = Json::array();
                 ev["choices"].push_back(std::move(ch));
+                ev["usage"] = nullptr;
                 if (!send_sse_data(fd, ev.dump())) {
                     scheduler_.abort(greq->request_id);
                     return;
                 }
+                last_emit = std::chrono::steady_clock::now();
+                has_emitted = true;
             }
-            if (has_fin) {
-                last_usage = Json::object();
-                last_usage["prompt_tokens"] = d.prompt_tokens;
-                last_usage["completion_tokens"] = d.completion_tokens;
-                last_usage["total_tokens"] = d.prompt_tokens + d.completion_tokens;
-                have_usage = true;
-            }
-            if (done) break;
         }
-        if (include_usage && have_usage) {
+        {
             Json ev = Json::object();
             ev["id"] = cmpl_id;
             ev["object"] = "text_completion";
             ev["created"] = created;
             ev["model"] = model_name;
             ev["choices"] = Json::array();
-            ev["usage"] = std::move(last_usage);
+            ev["usage"] = make_usage_json(last_prompt_tokens, last_completion_tokens, last_cached_tokens);
             (void)send_sse_data(fd, ev.dump());
         }
         finish_sse_response(fd);
@@ -1215,7 +1301,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
 
     std::string text;
     FinishReason fin = FinishReason::Stop;
-    int p_toks = greq->prompt_len(), c_toks = 0;
+    int p_toks = greq->prompt_len(), c_toks = 0, cached_toks = greq->cached_prefix_len;
     EngineOutputDelta d;
     bool done = false;
     while (true) {
@@ -1234,6 +1320,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             fin = d.finish_reason;
             p_toks = d.prompt_tokens;
             c_toks = d.completion_tokens;
+            cached_toks = d.cached_tokens;
         }
         if (done) break;
     }
@@ -1243,10 +1330,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     ch["index"] = 0;
     ch["logprobs"] = nullptr;
     ch["finish_reason"] = finish_reason_str(fin);
-    Json usage = Json::object();
-    usage["prompt_tokens"] = p_toks;
-    usage["completion_tokens"] = c_toks;
-    usage["total_tokens"] = p_toks + c_toks;
+    Json usage = make_usage_json(p_toks, c_toks, cached_toks);
     Json resp = Json::object();
     resp["id"] = cmpl_id;
     resp["object"] = "text_completion";

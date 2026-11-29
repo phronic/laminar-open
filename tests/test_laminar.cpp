@@ -700,16 +700,48 @@ void test_http_server_e2e() {
     assert(j.at("choices")[0].at("message").at("content").as_string() == "On it. ");
     assert(j.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").as_string() == "get_weather");
 
-    // 3. Streaming SSE /v1/chat/completions
-    std::string sbody = R"({"model":"mimo-cpp-test","messages":[{"role":"user","content":"Weather?"}],"stream":true,"stream_options":{"include_usage":true}})";
+    // 3. Streaming SSE /v1/chat/completions WITHOUT stream_options: must ALWAYS emit OpenAI usage chunk + merge rapid tokens (<=100Hz)!
+    std::string sbody = R"({"model":"mimo-cpp-test","messages":[{"role":"user","content":"Weather?"}],"stream":true})";
     std::string sreq = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                        std::to_string(sbody.size()) + "\r\n\r\n" + sbody;
     std::string sresp = http_request(port, sreq);
     assert(sresp.find("text/event-stream") != std::string::npos);
     assert(sresp.find("reasoning_content") != std::string::npos);
     assert(sresp.find("data: [DONE]") != std::string::npos);
-
-    // 4. /tokenize without tools + malformed JSON 400 validation
+    // Parse all SSE JSON events to verify merged content, standard OpenAI usage chunk, and <=100Hz coalescing:
+    {
+        std::vector<Json> evs;
+        size_t pos = 0;
+        while ((pos = sresp.find("data: ", pos)) != std::string::npos) {
+            pos += 6;
+            size_t eol = sresp.find('\n', pos);
+            std::string line = (eol == std::string::npos) ? sresp.substr(pos) : sresp.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == "[DONE]") break;
+            evs.push_back(Json::parse(line));
+        }
+        assert(evs.size() >= 2);
+        // ScriptedModel emits ~125 tokens in <5ms -> 100Hz coalescing MUST merge them into <=3 content chunks!
+        assert(evs.size() <= 5);
+        std::string merged_r, merged_c;
+        for (size_t i = 0; i + 1 < evs.size(); ++i) {
+            assert(evs[i].contains("usage") && evs[i].at("usage").is_null());
+            const auto& dlt = evs[i].at("choices")[0].at("delta");
+            if (dlt.contains("reasoning_content") && dlt.at("reasoning_content").is_string()) merged_r += dlt.at("reasoning_content").as_string();
+            if (dlt.contains("content") && dlt.at("content").is_string()) merged_c += dlt.at("content").as_string();
+        }
+        assert(merged_r == "Check Paris weather.");
+        assert(merged_c == "On it. ");
+        // Final event right before [DONE] MUST be standard OpenAI usage chunk (choices: [], usage: {...})
+        const auto& uev = evs.back();
+        assert(uev.at("choices").is_array() && uev.at("choices").empty());
+        assert(uev.at("usage").is_object());
+        assert(uev.at("usage").at("prompt_tokens").as_int() > 0);
+        assert(uev.at("usage").at("completion_tokens").as_int() > 0);
+        assert(uev.at("usage").at("total_tokens").as_int() ==
+               uev.at("usage").at("prompt_tokens").as_int() + uev.at("usage").at("completion_tokens").as_int());
+        assert(uev.at("usage").at("prompt_tokens_details").at("cached_tokens").as_int() >= 0);
+    }
     std::string tbody = R"({"messages":[{"role":"user","content":"hi"}]})";
     std::string treq = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                        std::to_string(tbody.size()) + "\r\n\r\n" + tbody;
