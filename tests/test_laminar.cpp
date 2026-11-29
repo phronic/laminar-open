@@ -12,9 +12,12 @@
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
 #include "laminar/server/http_server.hpp"
+#include "laminar/runtime/aql_runtime.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
 #include <arpa/inet.h>
+#include <cstddef>
+#include <dlfcn.h>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -628,6 +631,37 @@ void test_http_server_e2e() {
     std::printf("  [PASS] test_http_server_e2e (health, chat JSON, reasoning, tools, SSE, /tokenize, 400 validation, metrics)\n");
 }
 
+void test_fused_fp8_ar_and_v17_abi() {
+    // Verify C++ <-> HIP kernel struct ABI sizes and symbol availability for fused FP8-AR & V17 MoE!
+    static_assert(sizeof(rt::PrefillArParams) == 136);
+    static_assert(sizeof(rt::V17MoeParams) == 224);
+    static_assert(offsetof(rt::PrefillArParams, fused_op) == 108);
+    static_assert(offsetof(rt::PrefillArParams, in_is_f16_x4) == 112);
+    static_assert(offsetof(rt::PrefillArParams, out_fp8) == 120);
+    static_assert(offsetof(rt::PrefillArParams, out_fp8_s) == 128);
+    static_assert(offsetof(rt::V17MoeParams, skip_quant_x) == 216);
+    static_assert(offsetof(rt::V17MoeParams, force_m_blk) == 220);
+
+    namespace fs = std::filesystem;
+    fs::path kdir = fs::path("build") / "kernels";
+    if (fs::exists(kdir / "liblaminar_prefill_ar.so") && fs::exists(kdir / "liblaminar_tp4_moe.so")) {
+        void* h_ar = dlopen((kdir / "liblaminar_prefill_ar.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        assert(h_ar != nullptr);
+        auto fn_ar_sz = reinterpret_cast<int(*)()>(dlsym(h_ar, "mimo_prefill_ar_params_size"));
+        assert(fn_ar_sz != nullptr);
+        assert(fn_ar_sz() == static_cast<int>(sizeof(rt::PrefillArParams)));
+        dlclose(h_ar);
+
+        void* h_moe = dlopen((kdir / "liblaminar_tp4_moe.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        assert(h_moe != nullptr);
+        auto fn_moe_sz = reinterpret_cast<int(*)()>(dlsym(h_moe, "mimo_moe_v17_params_size"));
+        assert(fn_moe_sz != nullptr);
+        assert(fn_moe_sz() == static_cast<int>(sizeof(rt::V17MoeParams)));
+        dlclose(h_moe);
+    }
+    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (PrefillArParams=136B, V17MoeParams=224B exact ABI match)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -638,6 +672,7 @@ int main() {
     test_hybrid_cpu_kv_and_tandem_state_and_swa();
     test_tokenizer_and_media();
     test_http_server_e2e();
+    test_fused_fp8_ar_and_v17_abi();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

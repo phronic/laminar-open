@@ -74,8 +74,12 @@ struct Params {
   int grid_wgs;              // Launch grid size [1..MAX_TILES] (0 -> default TILE_WGS_DEFAULT)
   int hidden;                // Row hidden size H (must be > 0, H % 128 == 0, numel % H == 0 when fused_op != 0)
   float eps;                 // RMSNorm epsilon
-  int fused_op;              // 0 = plain AR, 1 = AR + add_residual, 2 = AR + add_residual + rmsnorm
-  int _pad;
+  int fused_op;              // 0 = plain AR, 1 = AR + add_residual, 2 = AR + add_residual + rmsnorm,
+                             // 3 = AR + (opt resid) + rmsnorm + per-row FP8 (opt BF16 out if out!=null),
+                             // 4 = AR + add_residual + rmsnorm + BF16 out + blk128 FP8-eo (out_fp8=xq_eo, out_fp8_s=xs_eo)
+  int in_is_f16_x4;          // 1 = input `x` is FP16 scaled by 0.25 (from V17 atomic_mode=4 acc_f16): decode *4.0f & zero in-place!
+  void* out_fp8;             // fused_op==3: uint8_t[M, H] per-row FP8; fused_op==4: uint32_t[M, H/128, 32] blk128 FP8-eo
+  float* out_fp8_s;          // fused_op==3: float[M] per-row scales;   fused_op==4: float[M, H/128] blk128 scales
 };
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
@@ -159,6 +163,16 @@ __device__ __forceinline__ float warp_sum64_f(float v) {
   v += __shfl_xor(v, 8);
   v += __shfl_xor(v, 16);
   v += __shfl_xor(v, 32);
+  return v;
+}
+
+__device__ __forceinline__ float warp_max64_f(float v) {
+  v = fmaxf(v, __shfl_xor(v, 1));
+  v = fmaxf(v, __shfl_xor(v, 2));
+  v = fmaxf(v, __shfl_xor(v, 4));
+  v = fmaxf(v, __shfl_xor(v, 8));
+  v = fmaxf(v, __shfl_xor(v, 16));
+  v = fmaxf(v, __shfl_xor(v, 32));
   return v;
 }
 
@@ -382,6 +396,8 @@ __device__ __forceinline__ void dequant_16(
   }
 }
 
+typedef _Float16 v2h __attribute__((ext_vector_type(2)));
+
 __device__ __forceinline__ void load_bf16_16(const uint16_t* base, size_t elem_off, float v[16]) {
   const v4i p0 = *reinterpret_cast<const v4i*>(base + elem_off);
   const v4i p1 = *reinterpret_cast<const v4i*>(base + elem_off + 8);
@@ -394,6 +410,33 @@ __device__ __forceinline__ void load_bf16_16(const uint16_t* base, size_t elem_o
   }
 }
 
+__device__ __forceinline__ void load_input_16(const uint16_t* base, size_t elem_off, float v[16], int is_f16_x4) {
+  const v4i p0 = *reinterpret_cast<const v4i*>(base + elem_off);
+  const v4i p1 = *reinterpret_cast<const v4i*>(base + elem_off + 8);
+  if (is_f16_x4) {
+    const v4i z = {0, 0, 0, 0};
+    uint16_t* mut_base = const_cast<uint16_t*>(base);
+    *reinterpret_cast<v4i*>(mut_base + elem_off) = z;
+    *reinterpret_cast<v4i*>(mut_base + elem_off + 8) = z;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const v2h h0 = __builtin_bit_cast(v2h, (uint32_t)p0[i]);
+      const v2h h1 = __builtin_bit_cast(v2h, (uint32_t)p1[i]);
+      v[2 * i]         = (float)h0[0] * 4.f;
+      v[2 * i + 1]     = (float)h0[1] * 4.f;
+      v[8 + 2 * i]     = (float)h1[0] * 4.f;
+      v[8 + 2 * i + 1] = (float)h1[1] * 4.f;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      v[2 * i]     = bf2f((uint32_t)p0[i] & 0xffffu);
+      v[2 * i + 1] = bf2f((uint32_t)p0[i] >> 16);
+      v[8 + 2 * i]     = bf2f((uint32_t)p1[i] & 0xffffu);
+      v[8 + 2 * i + 1] = bf2f((uint32_t)p1[i] >> 16);
+    }
+  }
+}
 __device__ __forceinline__ void store_bf16_16(uint16_t* base, size_t elem_off, const float v[16]) {
   v4i p0, p1;
 #pragma unroll
@@ -437,6 +480,7 @@ __device__ __forceinline__ void poll_peer_flag(
 // Apply fused residual add + RMSNorm on one row of length H == 4096.
 // `g0`/`g1` hold the thread's 16 BF16 gamma weights (8 VGPRs total, hoisted once per WG!).
 // Uses 1 LDS cross-wave reduction (4 floats) and writes both out_resid and out_norm in 1 pass.
+template <int FUSED>
 __device__ __forceinline__ void fused_rmsnorm_row_4096(
     float v[16],
     const uint16_t* __restrict__ resid,
@@ -444,33 +488,44 @@ __device__ __forceinline__ void fused_rmsnorm_row_4096(
     const v4i& g0,
     const v4i& g1,
     uint16_t* __restrict__ out_norm,
-    size_t row_base_elem,
+    void* __restrict__ out_fp8,
+    float* __restrict__ out_fp8_s,
+    size_t row_idx,
     int tid,
     float eps,
-    float* smem_slot) {
+    float* smem_slot,
+    float* smem_am_slot) {
+  const size_t row_base_elem = row_idx * 4096ull;
   const size_t elem_off = row_base_elem + (size_t)tid * 16ull;
-  const v4i r0 = *reinterpret_cast<const v4i*>(resid + elem_off);
-  const v4i r1 = *reinterpret_cast<const v4i*>(resid + elem_off + 8);
   float ss = 0.f;
   v4i o0, o1;
+  if (resid != nullptr) {
+    const v4i r0 = *reinterpret_cast<const v4i*>(resid + elem_off);
+    const v4i r1 = *reinterpret_cast<const v4i*>(resid + elem_off + 8);
 #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const float a0 = v[2 * i] + bf2f((uint32_t)r0[i] & 0xffffu);
-    const float a1 = v[2 * i + 1] + bf2f((uint32_t)r0[i] >> 16);
-    v[2 * i] = a0;
-    v[2 * i + 1] = a1;
-    ss += a0 * a0 + a1 * a1;
-    o0[i] = (int)(f2bf(a0) | (f2bf(a1) << 16));
+    for (int i = 0; i < 4; i++) {
+      const float a0 = v[2 * i] + bf2f((uint32_t)r0[i] & 0xffffu);
+      const float a1 = v[2 * i + 1] + bf2f((uint32_t)r0[i] >> 16);
+      v[2 * i] = a0;
+      v[2 * i + 1] = a1;
+      ss += a0 * a0 + a1 * a1;
+      o0[i] = (int)(f2bf(a0) | (f2bf(a1) << 16));
 
-    const float b0 = v[8 + 2 * i] + bf2f((uint32_t)r1[i] & 0xffffu);
-    const float b1 = v[8 + 2 * i + 1] + bf2f((uint32_t)r1[i] >> 16);
-    v[8 + 2 * i] = b0;
-    v[8 + 2 * i + 1] = b1;
-    ss += b0 * b0 + b1 * b1;
-    o1[i] = (int)(f2bf(b0) | (f2bf(b1) << 16));
+      const float b0 = v[8 + 2 * i] + bf2f((uint32_t)r1[i] & 0xffffu);
+      const float b1 = v[8 + 2 * i + 1] + bf2f((uint32_t)r1[i] >> 16);
+      v[8 + 2 * i] = b0;
+      v[8 + 2 * i + 1] = b1;
+      ss += b0 * b0 + b1 * b1;
+      o1[i] = (int)(f2bf(b0) | (f2bf(b1) << 16));
+    }
+    *reinterpret_cast<v4i*>(out_resid + elem_off) = o0;
+    *reinterpret_cast<v4i*>(out_resid + elem_off + 8) = o1;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+      ss += v[i] * v[i];
+    }
   }
-  *reinterpret_cast<v4i*>(out_resid + elem_off) = o0;
-  *reinterpret_cast<v4i*>(out_resid + elem_off + 8) = o1;
 
   ss = warp_sum64_f(ss);
   const int wave = tid >> 6;
@@ -480,18 +535,100 @@ __device__ __forceinline__ void fused_rmsnorm_row_4096(
   const float total_ss = smem_slot[0] + smem_slot[1] + smem_slot[2] + smem_slot[3];
   const float inv_rms = rsqrtf(total_ss * (1.f / 4096.f) + eps);
 
+  if constexpr (FUSED == 2) {
 #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const float y0 = v[2 * i] * inv_rms * bf2f((uint32_t)g0[i] & 0xffffu);
-    const float y1 = v[2 * i + 1] * inv_rms * bf2f((uint32_t)g0[i] >> 16);
-    o0[i] = (int)(f2bf(y0) | (f2bf(y1) << 16));
+    for (int i = 0; i < 4; i++) {
+      const float y0 = v[2 * i] * inv_rms * bf2f((uint32_t)g0[i] & 0xffffu);
+      const float y1 = v[2 * i + 1] * inv_rms * bf2f((uint32_t)g0[i] >> 16);
+      o0[i] = (int)(f2bf(y0) | (f2bf(y1) << 16));
 
-    const float z0 = v[8 + 2 * i] * inv_rms * bf2f((uint32_t)g1[i] & 0xffffu);
-    const float z1 = v[8 + 2 * i + 1] * inv_rms * bf2f((uint32_t)g1[i] >> 16);
-    o1[i] = (int)(f2bf(z0) | (f2bf(z1) << 16));
+      const float z0 = v[8 + 2 * i] * inv_rms * bf2f((uint32_t)g1[i] & 0xffffu);
+      const float z1 = v[8 + 2 * i + 1] * inv_rms * bf2f((uint32_t)g1[i] >> 16);
+      o1[i] = (int)(f2bf(z0) | (f2bf(z1) << 16));
+    }
+    *reinterpret_cast<v4i*>(out_norm + elem_off) = o0;
+    *reinterpret_cast<v4i*>(out_norm + elem_off + 8) = o1;
+  } else if constexpr (FUSED == 3) {
+    // Fused RMSNorm -> per-row FP8 E4M3FNUZ (+ optional BF16 out_norm when non-null)
+    float am = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const float y0 = v[2 * i] * inv_rms * bf2f((uint32_t)g0[i] & 0xffffu);
+      const float y1 = v[2 * i + 1] * inv_rms * bf2f((uint32_t)g0[i] >> 16);
+      v[2 * i] = y0;
+      v[2 * i + 1] = y1;
+      am = fmaxf(am, fmaxf(fabsf(y0), fabsf(y1)));
+      if (out_norm != nullptr) o0[i] = (int)(f2bf(y0) | (f2bf(y1) << 16));
+
+      const float z0 = v[8 + 2 * i] * inv_rms * bf2f((uint32_t)g1[i] & 0xffffu);
+      const float z1 = v[8 + 2 * i + 1] * inv_rms * bf2f((uint32_t)g1[i] >> 16);
+      v[8 + 2 * i] = z0;
+      v[8 + 2 * i + 1] = z1;
+      am = fmaxf(am, fmaxf(fabsf(z0), fabsf(z1)));
+      if (out_norm != nullptr) o1[i] = (int)(f2bf(z0) | (f2bf(z1) << 16));
+    }
+    if (out_norm != nullptr) {
+      *reinterpret_cast<v4i*>(out_norm + elem_off) = o0;
+      *reinterpret_cast<v4i*>(out_norm + elem_off + 8) = o1;
+    }
+    am = warp_max64_f(am);
+    if (lane == 0) smem_am_slot[wave] = am;
+    bar();
+    const float row_am = fmaxf(fmaxf(smem_am_slot[0], smem_am_slot[1]),
+                               fmaxf(smem_am_slot[2], smem_am_slot[3]));
+    const float am_safe = fmaxf(row_am, 1e-10f);
+    const float sc = am_safe * (1.f / 240.f);
+    const float inv = 240.f / am_safe;
+    if (tid == 0) out_fp8_s[row_idx] = sc;
+    v4i pk;
+    pk.x = pack4_fp8(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+    pk.y = pack4_fp8(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    pk.z = pack4_fp8(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv);
+    pk.w = pack4_fp8(v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+    *reinterpret_cast<v4i*>(reinterpret_cast<uint8_t*>(out_fp8) + elem_off) = pk;
+  } else if constexpr (FUSED == 4) {
+    // Fused RMSNorm -> BF16 out_norm (for MoE router) + blk128 FP8-eo (exact v17_quant_x_eo_kernel layout!)
+    float am = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const float y0 = v[2 * i] * inv_rms * bf2f((uint32_t)g0[i] & 0xffffu);
+      const float y1 = v[2 * i + 1] * inv_rms * bf2f((uint32_t)g0[i] >> 16);
+      v[2 * i] = y0;
+      v[2 * i + 1] = y1;
+      am = fmaxf(am, fmaxf(fabsf(y0), fabsf(y1)));
+      o0[i] = (int)(f2bf(y0) | (f2bf(y1) << 16));
+
+      const float z0 = v[8 + 2 * i] * inv_rms * bf2f((uint32_t)g1[i] & 0xffffu);
+      const float z1 = v[8 + 2 * i + 1] * inv_rms * bf2f((uint32_t)g1[i] >> 16);
+      v[8 + 2 * i] = z0;
+      v[8 + 2 * i + 1] = z1;
+      am = fmaxf(am, fmaxf(fabsf(z0), fabsf(z1)));
+      o1[i] = (int)(f2bf(z0) | (f2bf(z1) << 16));
+    }
+    *reinterpret_cast<v4i*>(out_norm + elem_off) = o0;
+    *reinterpret_cast<v4i*>(out_norm + elem_off + 8) = o1;
+
+    // Block-128 amax across 8 consecutive lanes (lane8 = tid & 7, b = tid >> 3)
+    const int b = tid >> 3;
+    const int lane8 = tid & 7;
+    am = dpp_max8_f(am);
+    const float sc = fmaxf(am, 1e-10f) * (1.f / 240.f);
+    const float inv = 1.f / sc;
+    if (lane8 == 0) out_fp8_s[row_idx * 32ull + (size_t)b] = sc;
+
+    // Pack even/odd FP8-eo matching v17_quant_x_eo_kernel:
+    //   lane8 * 16 = kb * 32 + (lane8 & 1) * 16; first 8 elems -> kg0, second 8 elems -> kg0 + 1
+    const int kb = lane8 >> 1;
+    const int kg0 = (lane8 & 1) << 1;
+    const int kg1 = kg0 + 1;
+    const uint32_t e0 = (uint32_t)pack4_fp8(v[0] * inv, v[2] * inv, v[4] * inv, v[6] * inv);
+    const uint32_t o0_eo = (uint32_t)pack4_fp8(v[1] * inv, v[3] * inv, v[5] * inv, v[7] * inv);
+    const uint32_t e1 = (uint32_t)pack4_fp8(v[8] * inv, v[10] * inv, v[12] * inv, v[14] * inv);
+    const uint32_t o1_eo = (uint32_t)pack4_fp8(v[9] * inv, v[11] * inv, v[13] * inv, v[15] * inv);
+    uint32_t* xq_blk = reinterpret_cast<uint32_t*>(out_fp8) + (row_idx * 32ull + (size_t)b) * 32ull;
+    *reinterpret_cast<v2i*>(xq_blk + (kg0 * 4 + kb) * 2) = (v2i){(int)e0, (int)o0_eo};
+    *reinterpret_cast<v2i*>(xq_blk + (kg1 * 4 + kb) * 2) = (v2i){(int)e1, (int)o1_eo};
   }
-  *reinterpret_cast<v4i*>(out_norm + elem_off) = o0;
-  *reinterpret_cast<v4i*>(out_norm + elem_off + 8) = o1;
 }
 
 // Apply residual add only (16 elements per thread).
@@ -535,6 +672,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
   const int lane8 = tid & 7;       // 0..7  (16 elements per lane -> 128 elements per block)
 
   __shared__ float smem_wave[8];
+  __shared__ float smem_am[8];
 
   const unsigned ep = __builtin_amdgcn_readfirstlane((unsigned)BLD1(rsrc(p.ctl), 0, A_SC1));
   const size_t bank_off = (size_t)(ep & 1u) * BANK_BYTES;
@@ -544,11 +682,10 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
   const int rank = p.rank;
   const int tp = p.tp;
 
-  // Row-aligned partitioning when FUSED == 2 (each row is owned by one rank & one WG).
-  const int blks_per_row = (FUSED == 2) ? (p.hidden >> 7) : 1;
-  const int total_units = (FUSED == 2) ? (total_blks / blks_per_row) : total_blks;
+  // Row-aligned partitioning when FUSED >= 2 (each row is owned by one rank & one WG).
+  const int blks_per_row = (FUSED >= 2) ? (p.hidden >> 7) : 1;
+  const int total_units = (FUSED >= 2) ? (total_blks / blks_per_row) : total_blks;
   uint16_t* const out_res = (p.out_resid != nullptr) ? p.out_resid : const_cast<uint16_t*>(p.resid);
-
   // --------------------------------------------------------------------------
   // STAGE 1A: Quantize & Push remote peers' slices (RS Scatter)
   // Interleave peers inside the block loop so ALL (tp-1) xGMI links stay
@@ -576,7 +713,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
         if (lb < b_end) {
           const size_t g_elem = (size_t)(s_start + lb) * 128ull + (size_t)lane8 * 16ull;
           float v[16];
-          load_bf16_16(p.x, g_elem, v);
+          load_input_16(p.x, g_elem, v, p.in_is_f16_x4);
           const auto r_dst = rsrc(p.ipc[peer] + rs_base + (size_t)rank * PEER_STRIDE);
           quant_and_store_16<MODE>(v, r_dst, lb, lane8);
         }
@@ -617,7 +754,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
 
     uint8_t* loc_rs_bank = p.ipc[rank] + rs_base;
 
-    if constexpr (FUSED == 2) {
+    if constexpr (FUSED >= 2) {
       if (p.hidden == 4096) {
         // Fast path: 1 row = 32 blk128 = 256 threads * 16 elems, all in registers!
         const v4i g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
@@ -627,7 +764,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
           const size_t row_base = (size_t)(my_u_start + ur) * 4096ull;
           const size_t g_elem = row_base + (size_t)tid * 16ull;
           float acc[16];
-          load_bf16_16(p.x, g_elem, acc);
+          load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 #pragma unroll 1
           for (int d = 1; d < tp; d++) {
             int src = rank + d;
@@ -654,7 +791,10 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
             }
           }
           // Fused residual add + RMSNorm on own slice row in registers!
-          fused_rmsnorm_row_4096(acc, p.resid, out_res, g0, g1, p.out, row_base, tid, p.eps, smem_wave + ((ur & 1) << 2));
+          fused_rmsnorm_row_4096<FUSED>(
+              acc, p.resid, out_res, g0, g1, p.out, p.out_fp8, p.out_fp8_s,
+              (size_t)(my_u_start + ur), tid, p.eps,
+              smem_wave + ((ur & 1) << 2), smem_am + ((ur & 1) << 2));
         }
       } else {
         // Generic H % 128 == 0 path: reduce + AG push + write resid+acc to out_res, then RMSNorm row.
@@ -725,7 +865,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
       for (int lb = b_beg + blk_in_wg; lb < b_end; lb += 32) {
         const size_t g_elem = (size_t)(my_start + lb) * 128ull + (size_t)lane8 * 16ull;
         float acc[16];
-        load_bf16_16(p.x, g_elem, acc);
+        load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 
 #pragma unroll 1
         for (int d = 1; d < tp; d++) {
@@ -782,7 +922,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
   {
     uint8_t* loc_ag_bank = p.ipc[rank] + ag_base;
     v4i g0 = {0, 0, 0, 0}, g1 = {0, 0, 0, 0};
-    if constexpr (FUSED == 2) {
+    if constexpr (FUSED >= 2) {
       if (p.hidden == 4096) {
         g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
         g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
@@ -802,14 +942,16 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
       }
       bar();
 
-      if constexpr (FUSED == 2) {
+      if constexpr (FUSED >= 2) {
         if (p.hidden == 4096) {
           for (int ur = u_beg; ur < u_end; ur++) {
             const int lb = ur * 32 + blk_in_wg;
-            const size_t row_base = (size_t)(su_start + ur) * 4096ull;
             float v[16];
             dequant_16<MODE, false>(v, r_src, lb, lane8);
-            fused_rmsnorm_row_4096(v, p.resid, out_res, g0, g1, p.out, row_base, tid, p.eps, smem_wave + ((ur & 1) << 2));
+            fused_rmsnorm_row_4096<FUSED>(
+                v, p.resid, out_res, g0, g1, p.out, p.out_fp8, p.out_fp8_s,
+                (size_t)(su_start + ur), tid, p.eps,
+                smem_wave + ((ur & 1) << 2), smem_am + ((ur & 1) << 2));
           }
         } else {
           const float inv_h = 1.f / (float)p.hidden;
@@ -894,8 +1036,8 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase1_rs_push_ker
   const int total_blks = p.numel >> 7;
   const int rank = p.rank, tp = p.tp;
 
-  const int blks_per_row = (FUSED == 2) ? (p.hidden >> 7) : 1;
-  const int total_units = (FUSED == 2) ? (total_blks / blks_per_row) : total_blks;
+  const int blks_per_row = (FUSED >= 2) ? (p.hidden >> 7) : 1;
+  const int total_units = (FUSED >= 2) ? (total_blks / blks_per_row) : total_blks;
 
   const int base_u = total_units / tp;
   const int rem_u = total_units - base_u * tp;
@@ -942,6 +1084,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
   const int tid = threadIdx.x, wg = blockIdx.x, n_wgs = gridDim.x;
   const int blk_in_wg = tid >> 3, lane8 = tid & 7;
   __shared__ float smem_wave[8];
+  __shared__ float smem_am[8];
   const unsigned ep = __builtin_amdgcn_readfirstlane((unsigned)BLD1(rsrc(p.ctl), 0, A_SC1));
   const size_t bank_off = (size_t)(ep & 1u) * BANK_BYTES;
   const size_t rs_base = bank_off;
@@ -949,8 +1092,8 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
   const int total_blks = p.numel >> 7;
   const int rank = p.rank, tp = p.tp;
 
-  const int blks_per_row = (FUSED == 2) ? (p.hidden >> 7) : 1;
-  const int total_units = (FUSED == 2) ? (total_blks / blks_per_row) : total_blks;
+  const int blks_per_row = (FUSED >= 2) ? (p.hidden >> 7) : 1;
+  const int total_units = (FUSED >= 2) ? (total_blks / blks_per_row) : total_blks;
   uint16_t* const out_res = (p.out_resid != nullptr) ? p.out_resid : const_cast<uint16_t*>(p.resid);
 
   int my_u_start, my_u_n, u_beg, u_end;
@@ -967,7 +1110,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
 
   uint8_t* loc_rs_bank = p.ipc[rank] + rs_base;
 
-  if constexpr (FUSED == 2) {
+  if constexpr (FUSED >= 2) {
     if (p.hidden == 4096) {
       const v4i g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
       const v4i g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
@@ -1001,7 +1144,10 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
             BST1(__float_as_int(sc), r_ag, (int)SC_OFF + lb * 4, A_SYS);
           }
         }
-        fused_rmsnorm_row_4096(acc, p.resid, out_res, g0, g1, p.out, row_base, tid, p.eps, smem_wave + ((ur & 1) << 2));
+        fused_rmsnorm_row_4096<FUSED>(
+            acc, p.resid, out_res, g0, g1, p.out, p.out_fp8, p.out_fp8_s,
+            (size_t)(my_u_start + ur), tid, p.eps,
+            smem_wave + ((ur & 1) << 2), smem_am + ((ur & 1) << 2));
       }
     } else {
       const float inv_h = 1.f / (float)p.hidden;
@@ -1122,18 +1268,19 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase3_ag_pull_ker
   const int tid = threadIdx.x, wg = blockIdx.x, n_wgs = gridDim.x;
   const int blk_in_wg = tid >> 3, lane8 = tid & 7;
   __shared__ float smem_wave[8];
+  __shared__ float smem_am[8];
   const unsigned ep = __builtin_amdgcn_readfirstlane((unsigned)BLD1(rsrc(p.ctl), 0, A_SC1));
   const size_t ag_base = (size_t)(ep & 1u) * BANK_BYTES + STAGE_BYTES;
   const int total_blks = p.numel >> 7;
   const int rank = p.rank, tp = p.tp;
 
-  const int blks_per_row = (FUSED == 2) ? (p.hidden >> 7) : 1;
-  const int total_units = (FUSED == 2) ? (total_blks / blks_per_row) : total_blks;
+  const int blks_per_row = (FUSED >= 2) ? (p.hidden >> 7) : 1;
+  const int total_units = (FUSED >= 2) ? (total_blks / blks_per_row) : total_blks;
   uint16_t* const out_res = (p.out_resid != nullptr) ? p.out_resid : const_cast<uint16_t*>(p.resid);
 
   uint8_t* loc_ag_bank = p.ipc[rank] + ag_base;
   v4i g0 = {0, 0, 0, 0}, g1 = {0, 0, 0, 0};
-  if constexpr (FUSED == 2) {
+  if constexpr (FUSED >= 2) {
     if (p.hidden == 4096) {
       g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
       g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
@@ -1151,14 +1298,16 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase3_ag_pull_ker
       poll_peer_flag(p, r_src, (int)FLG_OFF + wg * 64, ep, __LINE__);
     }
     bar();
-    if constexpr (FUSED == 2) {
+    if constexpr (FUSED >= 2) {
       if (p.hidden == 4096) {
         for (int ur = u_beg; ur < u_end; ur++) {
           const int lb = ur * 32 + blk_in_wg;
-          const size_t row_base = (size_t)(su_start + ur) * 4096ull;
           float v[16];
           dequant_16<MODE, false>(v, r_src, lb, lane8);
-          fused_rmsnorm_row_4096(v, p.resid, out_res, g0, g1, p.out, row_base, tid, p.eps, smem_wave + ((ur & 1) << 2));
+          fused_rmsnorm_row_4096<FUSED>(
+              v, p.resid, out_res, g0, g1, p.out, p.out_fp8, p.out_fp8_s,
+              (size_t)(su_start + ur), tid, p.eps,
+              smem_wave + ((ur & 1) << 2), smem_am + ((ur & 1) << 2));
         }
       } else {
         const float inv_h = 1.f / (float)p.hidden;
@@ -1242,48 +1391,44 @@ static inline int validate_params(const mimo_prefill_ar::Params& p) {
   if (p.numel <= 0 || p.numel > mimo_prefill_ar::MAX_ELEMS || (p.numel & 127) != 0) return -1;
   if (p.tp != mimo_prefill_ar::TP || p.rank < 0 || p.rank >= p.tp) return -2;
   if (p.mode < 0 || p.mode > 2) return -3;
-  if (p.fused_op < 0 || p.fused_op > 2) return -5;
-  if (p.fused_op >= 1 && p.resid == nullptr) return -6;
-  if (p.fused_op == 2) {
+  if (p.fused_op < 0 || p.fused_op > 4) return -5;
+  if ((p.fused_op == 1 || p.fused_op == 2 || p.fused_op == 4) && p.resid == nullptr) return -6;
+  if (p.fused_op >= 2) {
     if (p.gamma == nullptr) return -7;
     if (p.hidden <= 0 || (p.hidden & 127) != 0 || (p.numel % p.hidden) != 0) return -8;
+  }
+  if (p.fused_op >= 3) {
+    if (p.hidden != 4096 || p.out_fp8 == nullptr || p.out_fp8_s == nullptr) return -9;
+    if (p.fused_op == 4 && p.out == nullptr) return -10;
   }
   return 0;
 }
 
+#define DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, FUSED_C, WGS, STREAM, P)                  \
+  do {                                                                                       \
+    if ((MODE_V) == 0)                                                                       \
+      hipLaunchKernelGGL((KERNEL_FN<0, FUSED_C>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), \
+                         0, (hipStream_t)(STREAM), (P));                                     \
+    else if ((MODE_V) == 1)                                                                  \
+      hipLaunchKernelGGL((KERNEL_FN<1, FUSED_C>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), \
+                         0, (hipStream_t)(STREAM), (P));                                     \
+    else                                                                                     \
+      hipLaunchKernelGGL((KERNEL_FN<2, FUSED_C>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), \
+                         0, (hipStream_t)(STREAM), (P));                                     \
+  } while (0)
+
 #define DISPATCH_MODE_FUSED(KERNEL_FN, MODE_V, FUSED_V, WGS, STREAM, P)                      \
   do {                                                                                       \
-    if ((FUSED_V) == 0) {                                                                    \
-      if ((MODE_V) == 0)                                                                     \
-        hipLaunchKernelGGL((KERNEL_FN<0, 0>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-      else if ((MODE_V) == 1)                                                                \
-        hipLaunchKernelGGL((KERNEL_FN<1, 0>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-      else                                                                                   \
-        hipLaunchKernelGGL((KERNEL_FN<2, 0>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-    } else if ((FUSED_V) == 1) {                                                             \
-      if ((MODE_V) == 0)                                                                     \
-        hipLaunchKernelGGL((KERNEL_FN<0, 1>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-      else if ((MODE_V) == 1)                                                                \
-        hipLaunchKernelGGL((KERNEL_FN<1, 1>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-      else                                                                                   \
-        hipLaunchKernelGGL((KERNEL_FN<2, 1>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-    } else {                                                                                 \
-      if ((MODE_V) == 0)                                                                     \
-        hipLaunchKernelGGL((KERNEL_FN<0, 2>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-      else if ((MODE_V) == 1)                                                                \
-        hipLaunchKernelGGL((KERNEL_FN<1, 2>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-      else                                                                                   \
-        hipLaunchKernelGGL((KERNEL_FN<2, 2>), dim3(WGS), dim3(mimo_prefill_ar::THREADS), 0,  \
-                           (hipStream_t)(STREAM), (P));                                      \
-    }                                                                                        \
+    if ((FUSED_V) == 0)                                                                      \
+      DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, 0, WGS, STREAM, P);                         \
+    else if ((FUSED_V) == 1)                                                                 \
+      DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, 1, WGS, STREAM, P);                         \
+    else if ((FUSED_V) == 2)                                                                 \
+      DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, 2, WGS, STREAM, P);                         \
+    else if ((FUSED_V) == 3)                                                                 \
+      DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, 3, WGS, STREAM, P);                         \
+    else                                                                                     \
+      DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, 4, WGS, STREAM, P);                         \
   } while (0)
 
 extern "C" int mimo_prefill_ar_launch(const void* params_ptr, void* stream) {

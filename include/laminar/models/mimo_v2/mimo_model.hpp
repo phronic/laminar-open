@@ -203,6 +203,8 @@ private:
         int32_t* moe_num_grps = nullptr;
         uint32_t* moe_xq_v17 = nullptr;
         float* moe_xs_v17 = nullptr;
+        uint32_t* moe_xq_v17_b = nullptr;  // second microbatch blk128 FP8-eo buffer for 2-MB overlap
+        float* moe_xs_v17_b = nullptr;
         uint32_t* moe_inter_q_v17 = nullptr;
         float* moe_inter_s_v17 = nullptr;
         int32_t* moe_v17_sorted_slots = nullptr;
@@ -212,7 +214,8 @@ private:
         int32_t* moe_v17_exp_cnt = nullptr;
         int32_t* moe_v17_exp_off = nullptr;
         int32_t* moe_v17_num_tiles = nullptr;
-        float* moe_v17_acc_f32 = nullptr;  // [8192, 4096] FP16/FP32 atomic accumulator for V17 M>1024!
+        float* moe_v17_acc_f32 = nullptr;   // [8192, 4096] FP16/FP32 atomic accumulator (MB-A / full-M)
+        float* moe_v17_acc_f32_b = nullptr; // [8192, 4096] second FP16 atomic accumulator for 2-MB overlap
         uint32_t* pflags = nullptr;
 
         // Model weights
@@ -340,8 +343,12 @@ private:
         int32_t* step_cnt = nullptr;
         uint16_t* ar_scratch = nullptr;
         // High-throughput 16K Prefill 2-microbatch overlap buffers (zero per-layer alloc!)
-        uint8_t* pf_x_fp8 = nullptr;         // [16384, 4096] dynamic FP8 activation buffer
+        uint8_t* pf_x_fp8 = nullptr;         // [16384, 5120] dynamic FP8 activation buffer (also fits DFlash fc K=5120!)
         float* pf_x_fp8_s = nullptr;         // [16384] per-token FP8 scales
+        uint8_t* pf_norm0_fp8 = nullptr;     // [16384, 4096] ping-pong fused FP8 input norm 0
+        float* pf_norm0_fp8_s = nullptr;     // [16384]
+        uint8_t* pf_norm1_fp8 = nullptr;     // [16384, 4096] ping-pong fused FP8 input norm 1
+        float* pf_norm1_fp8_s = nullptr;     // [16384]
         uint16_t* pf_qkv = nullptr;          // [16384, 3712] BF16 QKV output
         uint16_t* pf_o_tmp = nullptr;        // [16384, 4096] BF16 o_proj partial
         uint16_t* pf_res0 = nullptr;         // [16384, 4096] ping-pong residual 0
