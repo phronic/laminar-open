@@ -29,6 +29,8 @@ struct LaminarConfig {
     int prefill_slice_layers = 8;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
     int spec_burst_steps = 4;
     bool enable_dflash = true;
+    bool enable_dp4_ep4 = true;           // Dual-Topology Hot-Switch: TP4 (bs < min_bs) <-> DP4+EP4 (bs >= min_bs)
+    int dp4_ep4_min_bs = 8;               // Batch size threshold to hot-switch into Attention-DP4 + MoE-EP4
     bool enable_multimodal = true;
     bool enable_vision = true;
     bool enable_audio = true;

@@ -9,6 +9,7 @@
 #include "laminar/runtime/aql_runtime.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -16,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+namespace laminar { class SafetensorsFile; }
 namespace laminar::mimo {
 
 /// Renders MiMo-V2.6 chat prompts matching `models/MiMo-V2.6-Flash-RL/chat_template.jinja` verbatim.
@@ -82,9 +84,9 @@ public:
         const std::vector<GenerationRequest*>& reqs) override;
 
     StepOutput spec_decode_step(GenerationRequest& req, int burst_steps = 1) override;
+    void on_request_finished(GenerationRequest& req) override;
 
     Json runtime_info() const override;
-
 private:
     struct LayerWeights {
         bool is_dense = false;
@@ -118,8 +120,22 @@ private:
         float* router_b = nullptr;
         uint8_t* w13_v14 = nullptr;
         uint8_t* w2_v14 = nullptr;
+        // Dual-Topology DP4+EP4 weights (loaded when dp4_ep4_ready_ is enabled):
+        // - Replicated full-head QKV/O/Sink/Dense-L0 weights (reconstructed on GPU from TP4 shards or loaded once)
+        // - EP4 I=2048 64-expert MXFP4 weights (rank r owns experts [r*64, (r+1)*64))
+        uint8_t* dp_wq_fp8 = nullptr;   // [n_qkv_full, 4096] per-row FP8 (Q_all, K_all, V_all)
+        float* dp_wq_fp8_s = nullptr;   // [n_qkv_full] FP32
+        int n_qkv_full = 0;
+        uint8_t* dp_wo_fp8 = nullptr;   // [4096, 8192] per-row FP8
+        float* dp_wo_fp8_s = nullptr;   // [4096] FP32
+        uint16_t* dp_sink = nullptr;    // [64] BF16 (SWA layers)
+        uint8_t* dp_gu_fp8 = nullptr;   // [32768, 4096] per-row FP8 (Dense L0: gate[16384] + up[16384])
+        float* dp_gu_fp8_s = nullptr;   // [32768] FP32
+        uint8_t* dp_dn_fp8 = nullptr;   // [4096, 16384] per-row FP8 (Dense L0)
+        float* dp_dn_fp8_s = nullptr;   // [4096] FP32
+        uint8_t* ep4_w13_v14 = nullptr; // [64, 2*2048, 2048+128] V14/V16-pair preshuffled EP4 experts
+        uint8_t* ep4_w2_v14 = nullptr;  // [64, 4096, 1024+64] V16-pair preshuffled EP4 experts
     };
-
     struct DraftLayerWeights {
         uint16_t* in_norm = nullptr;
         uint16_t* post_norm = nullptr;
@@ -141,8 +157,17 @@ private:
         uint16_t* s2 = nullptr;
         uint8_t* dn_fp8 = nullptr;   // [4096, 4096] per-row FP8 for M=129..512 (bs=17..64!)
         float* dn_fp8_s = nullptr;   // [4096]
+        // DP4 full-head DFlash draft layer weights (zero TP4 AR!)
+        uint8_t* dp_qkv_fp8 = nullptr;  // [10240, 4096] per-row FP8 (Q=8192, K=1024, V=1024*0.612)
+        float* dp_qkv_fp8_s = nullptr;  // [10240]
+        uint8_t* dp_o_fp8 = nullptr;    // [4096, 8192] per-row FP8
+        float* dp_o_fp8_s = nullptr;    // [4096]
+        uint16_t* dp_sink = nullptr;    // [64] BF16
+        uint8_t* dp_gu_fp8 = nullptr;   // [32768, 4096] per-row FP8
+        float* dp_gu_fp8_s = nullptr;   // [32768]
+        uint8_t* dp_dn_fp8 = nullptr;   // [4096, 16384] per-row FP8
+        float* dp_dn_fp8_s = nullptr;   // [4096]
     };
-
     struct GpuState {
         int rank = 0;
         std::vector<void*> allocs;
@@ -369,8 +394,51 @@ private:
         int64_t* batch_df_pos = nullptr;       // [512]
         int64_t* batch_df_loc = nullptr;       // [512]
         int32_t* batch_df_loc_i32 = nullptr;   // [512]
-    };
 
+        // Dual-Topology DP4+EP4 replicated LM-Head, DFlash ctx, KV slabs, and EP4 workspaces
+        uint16_t* dp_lm_bf16 = nullptr;        // [vocab_size, 4096] full replicated BF16 LM-head (exact verify!)
+        uint8_t* dp_lm_fp8 = nullptr;          // [vocab_size, 4096] full replicated per-row FP8 LM-head (fast draft!)
+        float* dp_lm_fp8_s = nullptr;          // [vocab_size]
+        uint16_t* dp_df_fc_bf16 = nullptr;     // [4096, 20480] full DFlash fc weight
+        uint8_t* dp_df_flat_kv_fp8 = nullptr;  // [10240, 4096] full 5L x (K=1024 + V=1024)
+        float* dp_df_flat_kv_fp8_s = nullptr;  // [10240]
+
+        // DP4 full-head KV slabs (per-rank KV for requests owned by this DP rank, nkv=4 full / 8 swa / 8 dflash)
+        uint16_t* dp_k_full[9]{};
+        uint16_t* dp_v_full[9]{};
+        uint16_t* dp_k_swa[39]{};
+        uint16_t* dp_v_swa[39]{};
+        uint16_t* dp_df_k[5]{};
+        uint16_t* dp_df_v[5]{};
+
+        // DP4+EP4 activation & EP4 MoE buffers (supports up to B_local=64 -> M_local=512 -> M_global=2048!)
+        uint16_t* dp_qkv = nullptr;            // [512, 14848] BF16
+        uint16_t* dp_q = nullptr;              // [512, 64 * 192] BF16
+        uint16_t* dp_attn_out = nullptr;       // [512, 64 * 128] BF16
+        uint16_t* dp_o_out = nullptr;          // [512, 4096] BF16
+        uint16_t* dp_dense_gu = nullptr;       // [512, 32768] BF16
+        uint16_t* dp_dense_act = nullptr;      // [512, 16384] BF16
+        uint8_t* dp_x_fp8 = nullptr;           // [512, 16384] FP8 dynamic quant scratch (handles K up to 16384!)
+        float* dp_x_fp8_s = nullptr;           // [512]
+        float* dp_va_part_o = nullptr;         // [608 * 16 * 64 * 128] FP32 (608 splits x 64 heads!)
+        float* dp_va_part_ml = nullptr;        // [608 * 16 * 64 * 2] FP32
+        uint16_t* dp_df_flat_kv = nullptr;     // [512, 10240] BF16
+        uint16_t* dp_df_qkv_tmp = nullptr;     // [512, 10240] BF16
+        uint16_t* dp_df_q = nullptr;           // [512, 64 * 128] BF16
+        uint16_t* dp_df_attn = nullptr;        // [512, 64 * 128] BF16
+        float* dp_lm_logits_f32 = nullptr;     // [512, vocab_size] FP32 (for exact DP4 local verify!)
+        uint16_t* dp_lm_logits_bf16 = nullptr; // [512, vocab_size] BF16 (for fast FP8 DP4 local draft!)
+        int32_t* dp_sync_slots = nullptr;      // [max_pos_] int32 scratch for P2P KV gather/scatter
+        // EP4 MoE I=2048 buffers (M_global up to 2048 = 4 * 512)
+        uint16_t* ep4_x_in = nullptr;          // [2048, 4096] BF16
+        int32_t* ep4_ids = nullptr;            // [2048, 8] int32 (masked to [0..63] else -1)
+        float* ep4_tw = nullptr;               // [2048, 8] FP32
+        uint16_t* ep4_y_out = nullptr;         // [2048, 4096] BF16
+        uint16_t* ep4_local_out = nullptr;     // [512, 4096] BF16 (combined output for this DP rank)
+        uint32_t* ep4_inter_q = nullptr;       // [2048 * 8 * (2048 / 4)] uint32
+        float* ep4_inter_s = nullptr;          // [2048 * 8 * (2048 / 32)] float
+        uint16_t* ep4_down = nullptr;          // [1024 * 8 * 4096] BF16 (used when M_global <= 1024; M>1024 uses atomic_mode=3!)
+    };
     void load_all_48_layers_and_dflash();
     void build_express_aql_program();
     void run_layers_fused(
@@ -402,9 +470,26 @@ private:
         const std::vector<int32_t>& bonus_tokens,
         const std::vector<int>& new_prefix_lens,
         std::vector<std::vector<int32_t>>& out_drafts);
+    // Dual-Topology DP4+EP4 throughput plane methods
+    void init_dp4_ep4_weights_and_buffers(
+        const SafetensorsFile& shard0,
+        const SafetensorsFile* df_sf);
+    void ensure_kv_on_dp4(const std::vector<GenerationRequest*>& reqs);
+    void ensure_kv_on_tp4(GenerationRequest& req);
+    void ensure_kv_on_tp4_batch(const std::vector<GenerationRequest*>& reqs);
+    void capture_or_launch_dp4_verify_graph(int B_local_pad, int head_mode);
+    void capture_or_launch_dp4_draft_graph(int B_local_pad);
+    void materialize_dp4_dflash_ctx_kv(int M_local, bool sync_after = true);
+    void run_dp4_dflash_draft_batch(
+        const std::array<std::vector<GenerationRequest*>, 4>& rank_reqs,
+        const std::array<std::vector<int32_t>, 4>& rank_bonus,
+        const std::array<std::vector<int>, 4>& rank_new_prefs,
+        int B_local_pad,
+        std::array<std::vector<std::vector<int32_t>>, 4>& out_drafts);
+    std::unordered_map<std::string, StepOutput> spec_decode_batch_dp4_ep4(
+        const std::vector<GenerationRequest*>& reqs);
     std::vector<float> compute_tp4_logits(int B, int row_offset);
     void reset_general_ipc_state();
-
     // Active Mode 2 layer-sliced prefill state (tracks which request's checkpoint is in bulk_*_save)
     std::string bulk_active_rid_;
     bool bulk_pending_dense_ = false;
@@ -449,9 +534,19 @@ private:
     };
     std::unordered_map<int, BatchGraphSlot> verify_graphs_;
     std::unordered_map<int, BatchGraphSlot> draft_graphs_;
+    std::unordered_map<int, BatchGraphSlot> dp4_verify_graphs_;
+    std::unordered_map<int, BatchGraphSlot> dp4_draft_graphs_;
     int max_pos_ = 32768;
     bool has_dflash_ = false;
     bool express_ready_ = false;
+    bool dp4_ep4_ready_ = false;
+    double dp4_ep4_init_s_ = 0.0;
+    size_t vram_used_bytes_gpu0_ = 0;
+    size_t vram_total_bytes_gpu0_ = 0;
+    int64_t dp4_ep4_steps_total_ = 0;
+    int64_t tp4_batch_steps_total_ = 0;
+    int64_t kv_hotswitch_tp4_to_dp4_ = 0;
+    int64_t kv_hotswitch_dp4_to_tp4_ = 0;
     bool loaded_ = false;
 };
 

@@ -227,13 +227,13 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
         st.cache_restore_pending = false;
     }
     if (reason != FinishReason::Aborted && req.multimodal.empty()) {
+        model_.on_request_finished(req);
         std::vector<int32_t> committed = req.prompt_token_ids;
         committed.insert(committed.end(), req.output_token_ids.begin(), req.output_token_ids.end());
         kv_.release_request(rid, &committed, true);
     } else {
         kv_.release_request(rid, nullptr, false);
     }
-
     if (reason == FinishReason::Aborted) requests_aborted_ += 1;
     else requests_completed_ += 1;
 
@@ -479,7 +479,7 @@ bool LaminarScheduler::step_once() {
                 last_decode_step_ms_ = out.step_ms;
             }
             handle_new_tokens(req->request_id, out);
-        } else if (model_.supports_dflash() && reqs_raw.size() <= 64) {
+        } else if (model_.supports_dflash() && reqs_raw.size() <= 256) {
             auto outputs = model_.spec_decode_batch(reqs_raw);
             for (const auto& [rid, out] : outputs) {
                 {
@@ -530,7 +530,8 @@ bool LaminarScheduler::step_once() {
                     !pr.multimodal.empty() || rem <= 0 || rem > 512) {
                     break;
                 }
-                if (static_cast<int>(batch_raw.size()) >= 64 || sum_toks + rem > 4096) break;
+                int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, 256);
+                if (static_cast<int>(batch_raw.size()) >= max_pf_batch || sum_toks + rem > 16384) break;
                 batch_sp.push_back(it->second.req);
                 batch_raw.push_back(it->second.req.get());
                 batch_rids.push_back(prid);

@@ -168,6 +168,9 @@ struct GenerationRequest {
     int prefill_layer_cursor = 0;       // Mode 2 layer-sliced prefill resumption cursor (0..num_layers)
     int prefill_slice_chunk_start = 0;
     int prefill_slice_chunk_end = 0;
+    int dp_rank = -1;                   // Assigned DP rank (0..3) when active in DP4+EP4 mode (-1 = unassigned)
+    int tp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in TP4 KV slabs across GPUs 0..3
+    int dp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in DP4 KV slab on GPU `dp_rank`
     std::vector<int32_t> output_token_ids;
     std::vector<int32_t> pending_draft_tokens;
     FinishReason finish_reason = FinishReason::None;

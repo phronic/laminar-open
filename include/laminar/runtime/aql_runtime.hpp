@@ -551,6 +551,7 @@ public:
     double profile_ms() const { return profile_ms_; }
     const Ep4IpcBuf* ep4_ipcs() const { return ep4_ipcs_; }
     const int* xcc_peer_map(int gpu) const { return xcc_maps_[gpu]; }
+    bool ep4_aid_routing_valid() const { return ep4_aid_routing_valid_; }
     hipStream_t stream(int gpu) const { return streams_[gpu]; }
     hipStream_t comm_stream(int gpu) const { return comm_streams_[gpu]; }
     rocblas_handle blas(int gpu) const { return blas_[gpu]; }
@@ -605,10 +606,18 @@ public:
     int launch_draft_head(const DraftHeadParams& p, hipStream_t s) const;
     int launch_dense_mlp(const DenseMlpParams& p, hipStream_t s) const;
     int launch_moe_v17(const V17MoeParams& p, hipStream_t s) const;
+    int launch_moe_router_only(const V17MoeParams& p, hipStream_t s) const;
+    int launch_ep4_moe_v17(const V17MoeParams& p, hipStream_t s) const;
     int preshuffle_moe_v16_pair(
         const void* w13, const void* s13, void* w13_v14,
         const void* w2, const void* s2, void* w2_v14, int E_cnt, hipStream_t s) const;
+    int preshuffle_ep4_moe_v16_pair(
+        const void* w13, const void* s13, void* w13_v14,
+        const void* w2, const void* s2, void* w2_v14, int E_cnt, hipStream_t s) const;
     int preshuffle_moe_router(const void* rw, void* rwp, hipStream_t s) const;
+    int launch_ep4_dispatch_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const;
+    int launch_ep4_combine_bf16(const Ep4Params& p, int grid_wgs, hipStream_t s) const;
+    int launch_ep4_combine_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const;
     int launch_prefill_ar(const PrefillArParams& p, hipStream_t s) const;
     int launch_rope_kv(
         const void* qkv, const void* positions, const void* cos_sin_cache, const void* locations,
@@ -639,6 +648,8 @@ private:
     void* h_dh_ = nullptr;
     void* h_dfm_ = nullptr;
     void* h_moe_ = nullptr;
+    void* h_ep4_moe_ = nullptr;
+    void* h_xgmi_ = nullptr;
     void* h_pfar_ = nullptr;
     void* h_rkv_ = nullptr;
     void* h_pl_ = nullptr;
@@ -678,9 +689,14 @@ private:
     size_t (*fn_dh_part_)() = nullptr;
     size_t (*fn_tv_ipc_)() = nullptr;
     int (*fn_moe_v17_launch_)(const void*, void*) = nullptr;
+    int (*fn_moe_router_only_launch_)(const void*, void*) = nullptr;
     int (*fn_moe_preshuffle_v16_)(const void*, const void*, void*, const void*, const void*, void*, int, void*) = nullptr;
     int (*fn_moe_preshuffle_router_)(const void*, void*, void*) = nullptr;
-
+    int (*fn_ep4_moe_v17_launch_)(const void*, void*) = nullptr;
+    int (*fn_ep4_moe_preshuffle_v16_)(const void*, const void*, void*, const void*, const void*, void*, int, void*) = nullptr;
+    int (*fn_ep4_disp_fp8_launch_)(const void*, int, void*) = nullptr;
+    int (*fn_ep4_comb_bf16_launch_)(const void*, int, void*) = nullptr;
+    int (*fn_ep4_comb_fp8_launch_)(const void*, int, void*) = nullptr;
     size_t (*fn_pfar_ipc_)() = nullptr;
     int (*fn_pfar_launch_)(const void*, void*) = nullptr;
     int (*fn_rkv_launch_)(
@@ -689,6 +705,7 @@ private:
     double profile_ms_ = 0.0;
     Ep4IpcBuf ep4_ipcs_[4]{};
     int xcc_maps_[4][8]{};
+    bool ep4_aid_routing_valid_ = false;
     hipStream_t streams_[4]{};
     hipStream_t comm_streams_[4]{};
     rocblas_handle blas_[4]{};

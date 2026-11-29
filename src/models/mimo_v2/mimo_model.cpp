@@ -27,11 +27,18 @@ constexpr int NUM_LAYERS = 48;
 constexpr int NUM_EXPERTS = 256;
 constexpr int TOPK = 8;
 constexpr int MOE_INTER_TP4 = 512;
+constexpr int MOE_INTER_EP4 = 2048;
+constexpr int EP4_EXPERTS_PER_RANK = NUM_EXPERTS / 4;  // 64
 constexpr int HEAD_DIM = 192;
 constexpr int V_HEAD_DIM = 128;
 constexpr int NQ_TP4 = 16;
+constexpr int NQ_DP4 = 64;
 constexpr int NKV_FULL_TP4 = 1;
 constexpr int NKV_SWA_TP4 = 2;
+constexpr int NKV_FULL_DP4 = 4;
+constexpr int NKV_SWA_DP4 = 8;
+constexpr int DP4_MAX_LOCAL_B = 64;     // 4 x 64 = 256 max concurrent requests in DP4+EP4!
+constexpr int DP4_MAX_LOCAL_M = 512;    // 64 x 8 = 512 local tokens/GPU -> M_global = 2048
 constexpr float EPS = 1e-6f;
 constexpr float DFLASH_V_SCALE = 0.612f;
 constexpr float SM_SCALE_TARGET = 0.07216878364870322f;  // 1 / sqrt(192)
@@ -644,6 +651,20 @@ MiMoV2ModelPackage::~MiMoV2ModelPackage() {
             if (slot.graph[r]) (void)hipGraphDestroy(slot.graph[r]);
         }
     }
+    for (auto& [k, slot] : dp4_verify_graphs_) {
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (slot.exec[r]) (void)hipGraphExecDestroy(slot.exec[r]);
+            if (slot.graph[r]) (void)hipGraphDestroy(slot.graph[r]);
+        }
+    }
+    for (auto& [k, slot] : dp4_draft_graphs_) {
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (slot.exec[r]) (void)hipGraphExecDestroy(slot.exec[r]);
+            if (slot.graph[r]) (void)hipGraphDestroy(slot.graph[r]);
+        }
+    }
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
         auto& g = gpus_[r];
@@ -751,13 +772,25 @@ void MiMoV2ModelPackage::load() {
             rs, csts, hybrid_pattern_, full_layer_map_, swa_layer_map_, has_dflash_);
     }
     loaded_ = true;
+    (void)hipSetDevice(0);
+    size_t vfree = 0, vtot = 0;
+    if (hipMemGetInfo(&vfree, &vtot) == hipSuccess) {
+        vram_total_bytes_gpu0_ = vtot;
+        vram_used_bytes_gpu0_ = vtot - vfree;
+    }
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[laminar] MiMo-V2.6-Flash-RL C++20/HIP engine ready in %.2fs (48L TP4 + KV=%d + DFlash=%s + Vision=%s + Audio=%s)\n",
-                 sec, cfg_.kv_pool_tokens,
+    std::fprintf(stderr,
+                 "[laminar] MiMo-V2.6-Flash-RL C++20/HIP engine ready in %.2fs "
+                 "(48L TP4%s + KV=%d + DFlash=%s + Vision=%s + Audio=%s + VRAM=%.1f/%.1f GB/GPU)\n",
+                 sec,
+                 dp4_ep4_ready_ ? " + DP4+EP4 Hot-Switch" : "",
+                 cfg_.kv_pool_tokens,
                  has_dflash_ ? "true" : "false",
                  supports_vision() ? "true" : "false",
-                 supports_audio() ? "true" : "false");
+                 supports_audio() ? "true" : "false",
+                 static_cast<double>(vram_used_bytes_gpu0_) / (1024.0 * 1024.0 * 1024.0),
+                 static_cast<double>(vram_total_bytes_gpu0_) / (1024.0 * 1024.0 * 1024.0));
 }
 
 void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
@@ -804,11 +837,16 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
     size_t pfar_ipc_b = aql_->prefill_ar_ipc_bytes();
 
     // 1. Allocate IPC rings, workspaces, KV caches, embed/LM-head, non-expert layers, and DFlash across 4 GPUs
-    // Staging raw MXFP4 buffers for parallel shard streaming
+    // Staging raw MXFP4 buffers for parallel shard streaming (TP4 I=512x256E + optional EP4 I=2048x64E!)
+    const bool want_dp4_ep4 = cfg_.enable_dp4_ep4;
     uint8_t* raw_w13[4][NUM_LAYERS - 1]{};
     uint8_t* raw_s13[4][NUM_LAYERS - 1]{};
     uint8_t* raw_w2[4][NUM_LAYERS - 1]{};
     uint8_t* raw_s2[4][NUM_LAYERS - 1]{};
+    uint8_t* raw_ep4_w13[4][NUM_LAYERS - 1]{};
+    uint8_t* raw_ep4_s13[4][NUM_LAYERS - 1]{};
+    uint8_t* raw_ep4_w2[4][NUM_LAYERS - 1]{};
+    uint8_t* raw_ep4_s2[4][NUM_LAYERS - 1]{};
 
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
@@ -1095,6 +1133,12 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
                 (void)hipMalloc(&raw_s13[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * 128);
                 (void)hipMalloc(&raw_w2[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * H_DIM * (MOE_INTER_TP4 / 2));
                 (void)hipMalloc(&raw_s2[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * H_DIM * (MOE_INTER_TP4 / 32));
+                if (want_dp4_ep4) {
+                    (void)hipMalloc(&raw_ep4_w13[r][lid - 1], static_cast<size_t>(EP4_EXPERTS_PER_RANK) * 2 * MOE_INTER_EP4 * 2048);
+                    (void)hipMalloc(&raw_ep4_s13[r][lid - 1], static_cast<size_t>(EP4_EXPERTS_PER_RANK) * 2 * MOE_INTER_EP4 * 128);
+                    (void)hipMalloc(&raw_ep4_w2[r][lid - 1], static_cast<size_t>(EP4_EXPERTS_PER_RANK) * H_DIM * (MOE_INTER_EP4 / 2));
+                    (void)hipMalloc(&raw_ep4_s2[r][lid - 1], static_cast<size_t>(EP4_EXPERTS_PER_RANK) * H_DIM * (MOE_INTER_EP4 / 32));
+                }
             }
         }
 
@@ -1253,10 +1297,10 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.dyn_pos = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_kv_slots = g_alloc<int32_t>(static_cast<size_t>(cfg_.max_seq_len) * 64, g.allocs);
-        g.dyn_kv_offsets = g_alloc<int32_t>(128, g.allocs);
-        g.dyn_q_offsets = g_alloc<int32_t>(128, g.allocs);
+        g.dyn_kv_offsets = g_alloc<int32_t>(260, g.allocs);
+        g.dyn_q_offsets = g_alloc<int32_t>(260, g.allocs);
         g.dyn_swa_slots = g_alloc<int32_t>(static_cast<size_t>(64) * 256, g.allocs);
-        g.dyn_swa_offsets = g_alloc<int32_t>(128, g.allocs);
+        g.dyn_swa_offsets = g_alloc<int32_t>(260, g.allocs);
         g.dyn_loc_i32 = g_alloc<int32_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.lm_logits_shard = g_alloc<float>(static_cast<size_t>(512) * shard_rows, g.allocs);
 
@@ -1381,6 +1425,25 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
                             (void)hipMemcpy(raw_s2[r][li] + static_cast<size_t>(e) * H_DIM * 16,
                                             tmp_s2.data(), tmp_s2.size(), hipMemcpyHostToDevice);
                         }
+                        if (want_dp4_ep4) {
+                            const int owner = e / EP4_EXPERTS_PER_RANK;
+                            const int local_e = e - owner * EP4_EXPERTS_PER_RANK;
+                            (void)hipSetDevice(owner);
+                            size_t ep_w13_off = static_cast<size_t>(local_e) * (2 * MOE_INTER_EP4) * 2048;
+                            size_t ep_s13_off = static_cast<size_t>(local_e) * (2 * MOE_INTER_EP4) * 128;
+                            (void)hipMemcpy(raw_ep4_w13[owner][li] + ep_w13_off,
+                                            gw, static_cast<size_t>(MOE_INTER_EP4) * 2048, hipMemcpyHostToDevice);
+                            (void)hipMemcpy(raw_ep4_w13[owner][li] + ep_w13_off + static_cast<size_t>(MOE_INTER_EP4) * 2048,
+                                            uw, static_cast<size_t>(MOE_INTER_EP4) * 2048, hipMemcpyHostToDevice);
+                            (void)hipMemcpy(raw_ep4_s13[owner][li] + ep_s13_off,
+                                            gs, static_cast<size_t>(MOE_INTER_EP4) * 128, hipMemcpyHostToDevice);
+                            (void)hipMemcpy(raw_ep4_s13[owner][li] + ep_s13_off + static_cast<size_t>(MOE_INTER_EP4) * 128,
+                                            us, static_cast<size_t>(MOE_INTER_EP4) * 128, hipMemcpyHostToDevice);
+                            (void)hipMemcpy(raw_ep4_w2[owner][li] + static_cast<size_t>(local_e) * H_DIM * (MOE_INTER_EP4 / 2),
+                                            dw, static_cast<size_t>(H_DIM) * (MOE_INTER_EP4 / 2), hipMemcpyHostToDevice);
+                            (void)hipMemcpy(raw_ep4_s2[owner][li] + static_cast<size_t>(local_e) * H_DIM * (MOE_INTER_EP4 / 32),
+                                            ds, static_cast<size_t>(H_DIM) * (MOE_INTER_EP4 / 32), hipMemcpyHostToDevice);
+                        }
                     }
                 }
             }
@@ -1419,18 +1482,465 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
                     " lid=" + std::to_string(lid) + " rc=" + std::to_string(rc) +
                     " (" + std::string(hipGetErrorString(static_cast<hipError_t>(rc))) + ")");
             }
+            if (want_dp4_ep4) {
+                const size_t ep4_w13_bytes = static_cast<size_t>(EP4_EXPERTS_PER_RANK) * 2 * MOE_INTER_EP4 * (2048 + 128);
+                const size_t ep4_w2_bytes = static_cast<size_t>(EP4_EXPERTS_PER_RANK) * H_DIM * (MOE_INTER_EP4 / 2 + MOE_INTER_EP4 / 32);
+                lw.ep4_w13_v14 = g_alloc<uint8_t>(ep4_w13_bytes, g.allocs);
+                lw.ep4_w2_v14 = g_alloc<uint8_t>(ep4_w2_bytes, g.allocs);
+                rc = aql_->preshuffle_ep4_moe_v16_pair(
+                    raw_ep4_w13[r][li], raw_ep4_s13[r][li], lw.ep4_w13_v14,
+                    raw_ep4_w2[r][li], raw_ep4_s2[r][li], lw.ep4_w2_v14, EP4_EXPERTS_PER_RANK, st);
+                if (rc != 0) {
+                    throw std::runtime_error(
+                        "preshuffle_ep4_moe_v16_pair failed on gpu=" + std::to_string(r) +
+                        " lid=" + std::to_string(lid) + " rc=" + std::to_string(rc));
+                }
+            }
             (void)hipStreamSynchronize(st);
             (void)hipFree(raw_w13[r][li]);
             (void)hipFree(raw_s13[r][li]);
             (void)hipFree(raw_w2[r][li]);
             (void)hipFree(raw_s2[r][li]);
+            if (want_dp4_ep4) {
+                (void)hipFree(raw_ep4_w13[r][li]);
+                (void)hipFree(raw_ep4_s13[r][li]);
+                (void)hipFree(raw_ep4_w2[r][li]);
+                (void)hipFree(raw_ep4_s2[r][li]);
+            }
         }
     }
     (void)hipSetDevice(0);
     double shuf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_shuf0).count();
     std::fprintf(stderr, "[laminar] Streamed 47 MXFP4 layers in %.2fs + V16-pair preshuffle in %.2fs\n", exp_s, shuf_s);
+
+    if (want_dp4_ep4) {
+        init_dp4_ep4_weights_and_buffers(shard0, df_sf.get());
+    }
 }
 
+void MiMoV2ModelPackage::init_dp4_ep4_weights_and_buffers(
+    const SafetensorsFile& shard0,
+    const SafetensorsFile* df_sf) {
+    auto t0 = std::chrono::steady_clock::now();
+    const int kv_cap = cfg_.kv_pool_tokens;
+    const int sr = gpus_[0].shard_rows;
+
+    // 1. Replicate & assemble full-head DP4 weights on all 4 GPUs directly from TP4 shards (xGMI P2P) + shard0/df_sf!
+    //    - Full LM-Head (BF16 + FP8): assembled via 4-way xGMI P2P copy from already-loaded TP4 shards (0 disk I/O!)
+    //    - Full QKV (per-row FP8): assembled via 4-way xGMI P2P copy from TP4 wq_fp8 shards, reordering
+    //      rank-interleaved [Q_r, K_r, V_r] into contiguous [Q_0..3, K_0..3, V_0..3] for standard nq=64 rope_kv!
+    //    - Full O-proj / Dense-L0 / DFlash weights: uploaded & FP8-quantized cleanly on GPU 0, then xGMI P2P broadcast to GPUs 1..3!
+    //    - Dedicated DP4 full-head KV slabs (nkv=4 full, 8 swa, 8 dflash) + EP4 I=2048 workspaces (up to B_local=64 -> B=256!)
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        auto& g = gpus_[r];
+        hipStream_t st = aql_->stream(r);
+
+        // Replicated full LM-head [vocab_size, 4096] BF16 + FP8 via P2P from TP4 shards
+        g.dp_lm_bf16 = g_alloc<uint16_t>(static_cast<size_t>(vocab_size_) * H_DIM, g.allocs);
+        g.dp_lm_fp8 = g_alloc<uint8_t>(static_cast<size_t>(vocab_size_) * H_DIM, g.allocs);
+        g.dp_lm_fp8_s = g_alloc<float>(vocab_size_, g.allocs);
+        for (int p = 0; p < 4; ++p) {
+            (void)hipMemcpyPeerAsync(
+                g.dp_lm_bf16 + static_cast<size_t>(p) * sr * H_DIM, r,
+                gpus_[p].lm_bf16, p, static_cast<size_t>(sr) * H_DIM * sizeof(uint16_t), st);
+            (void)hipMemcpyPeerAsync(
+                g.dp_lm_fp8 + static_cast<size_t>(p) * sr * H_DIM, r,
+                gpus_[p].lm_fp8, p, static_cast<size_t>(sr) * H_DIM, st);
+            (void)hipMemcpyPeerAsync(
+                g.dp_lm_fp8_s + static_cast<size_t>(p) * sr, r,
+                gpus_[p].lm_fp8_s, p, static_cast<size_t>(sr) * sizeof(float), st);
+        }
+
+        // Per-layer full QKV [Q_0..3, K_0..3, V_0..3] + SWA sink via P2P from TP4 shards (0 disk I/O!)
+        for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+            auto& lw = g.layers[lid];
+            const int nkv_tp = lw.is_swa ? NKV_SWA_TP4 : NKV_FULL_TP4;
+            const int q_tp = NQ_TP4 * HEAD_DIM;      // 3072
+            const int k_tp = nkv_tp * HEAD_DIM;      // 192 or 384
+            const int v_tp = nkv_tp * V_HEAD_DIM;    // 128 or 256
+            const int q_full = 4 * q_tp;             // 12288
+            const int k_full = 4 * k_tp;             // 768 or 1536
+            const int n_full = 4 * lw.n_qkv_loc;     // 13568 or 14848
+            lw.n_qkv_full = n_full;
+            lw.dp_wq_fp8 = g_alloc<uint8_t>(static_cast<size_t>(n_full) * H_DIM, g.allocs);
+            lw.dp_wq_fp8_s = g_alloc<float>(n_full, g.allocs);
+            for (int p = 0; p < 4; ++p) {
+                const auto& plw = gpus_[p].layers[lid];
+                // Q slice
+                (void)hipMemcpyPeerAsync(
+                    lw.dp_wq_fp8 + static_cast<size_t>(p * q_tp) * H_DIM, r,
+                    plw.wq_fp8, p, static_cast<size_t>(q_tp) * H_DIM, st);
+                (void)hipMemcpyPeerAsync(
+                    lw.dp_wq_fp8_s + p * q_tp, r,
+                    plw.wq_fp8_s, p, static_cast<size_t>(q_tp) * sizeof(float), st);
+                // K slice
+                (void)hipMemcpyPeerAsync(
+                    lw.dp_wq_fp8 + static_cast<size_t>(q_full + p * k_tp) * H_DIM, r,
+                    plw.wq_fp8 + static_cast<size_t>(q_tp) * H_DIM, p, static_cast<size_t>(k_tp) * H_DIM, st);
+                (void)hipMemcpyPeerAsync(
+                    lw.dp_wq_fp8_s + q_full + p * k_tp, r,
+                    plw.wq_fp8_s + q_tp, p, static_cast<size_t>(k_tp) * sizeof(float), st);
+                // V slice
+                (void)hipMemcpyPeerAsync(
+                    lw.dp_wq_fp8 + static_cast<size_t>(q_full + k_full + p * v_tp) * H_DIM, r,
+                    plw.wq_fp8 + static_cast<size_t>(q_tp + k_tp) * H_DIM, p, static_cast<size_t>(v_tp) * H_DIM, st);
+                (void)hipMemcpyPeerAsync(
+                    lw.dp_wq_fp8_s + q_full + k_full + p * v_tp, r,
+                    plw.wq_fp8_s + q_tp + k_tp, p, static_cast<size_t>(v_tp) * sizeof(float), st);
+            }
+            if (lw.is_swa) {
+                lw.dp_sink = g_alloc<uint16_t>(NQ_DP4, g.allocs);
+                for (int p = 0; p < 4; ++p) {
+                    (void)hipMemcpyPeerAsync(
+                        lw.dp_sink + p * NQ_TP4, r,
+                        gpus_[p].layers[lid].sink, p, static_cast<size_t>(NQ_TP4) * sizeof(uint16_t), st);
+                }
+            }
+            lw.dp_wo_fp8 = g_alloc<uint8_t>(static_cast<size_t>(H_DIM) * 8192, g.allocs);
+            lw.dp_wo_fp8_s = g_alloc<float>(H_DIM, g.allocs);
+            if (lw.is_dense) {
+                lw.dp_gu_fp8 = g_alloc<uint8_t>(static_cast<size_t>(32768) * H_DIM, g.allocs);
+                lw.dp_gu_fp8_s = g_alloc<float>(32768, g.allocs);
+                lw.dp_dn_fp8 = g_alloc<uint8_t>(static_cast<size_t>(H_DIM) * 16384, g.allocs);
+                lw.dp_dn_fp8_s = g_alloc<float>(H_DIM, g.allocs);
+            }
+        }
+
+        // DP4 full-head KV slabs (nkv=4 full, 8 swa, 8 dflash)
+        for (int i = 0; i < 9; ++i) {
+            g.dp_k_full[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_FULL_DP4 * HEAD_DIM, g.allocs, true);
+            g.dp_v_full[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_FULL_DP4 * V_HEAD_DIM, g.allocs, true);
+        }
+        for (int i = 0; i < 39; ++i) {
+            g.dp_k_swa[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_SWA_DP4 * HEAD_DIM, g.allocs, true);
+            g.dp_v_swa[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_SWA_DP4 * V_HEAD_DIM, g.allocs, true);
+        }
+        if (has_dflash_) {
+            for (int i = 0; i < 5; ++i) {
+                g.dp_df_k[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * 8 * 128, g.allocs, true);
+                g.dp_df_v[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * 8 * 128, g.allocs, true);
+            }
+            g.dp_df_fc_bf16 = g_alloc<uint16_t>(static_cast<size_t>(H_DIM) * 20480, g.allocs);
+            g.dp_df_flat_kv_fp8 = g_alloc<uint8_t>(static_cast<size_t>(10240) * H_DIM, g.allocs);
+            g.dp_df_flat_kv_fp8_s = g_alloc<float>(10240, g.allocs);
+            for (int di = 0; di < 5; ++di) {
+                auto& dl = g.df_layers[di];
+                dl.dp_qkv_fp8 = g_alloc<uint8_t>(static_cast<size_t>(10240) * H_DIM, g.allocs);
+                dl.dp_qkv_fp8_s = g_alloc<float>(10240, g.allocs);
+                dl.dp_o_fp8 = g_alloc<uint8_t>(static_cast<size_t>(H_DIM) * 8192, g.allocs);
+                dl.dp_o_fp8_s = g_alloc<float>(H_DIM, g.allocs);
+                dl.dp_sink = g_alloc<uint16_t>(NQ_DP4, g.allocs);
+                dl.dp_gu_fp8 = g_alloc<uint8_t>(static_cast<size_t>(32768) * H_DIM, g.allocs);
+                dl.dp_gu_fp8_s = g_alloc<float>(32768, g.allocs);
+                dl.dp_dn_fp8 = g_alloc<uint8_t>(static_cast<size_t>(H_DIM) * 16384, g.allocs);
+                dl.dp_dn_fp8_s = g_alloc<float>(H_DIM, g.allocs);
+                for (int p = 0; p < 4; ++p) {
+                    (void)hipMemcpyPeerAsync(
+                        dl.dp_sink + p * 16, r,
+                        gpus_[p].df_layers[di].sink, p, 16 * sizeof(uint16_t), st);
+                }
+            }
+        }
+
+        // DP4+EP4 activation & EP4 MoE buffers (sized for B_local=64 -> M_local=512 -> M_global=2048!)
+        g.dp_qkv = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 14848, g.allocs);
+        g.dp_q = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * NQ_DP4 * HEAD_DIM, g.allocs);
+        g.dp_attn_out = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * NQ_DP4 * V_HEAD_DIM, g.allocs);
+        g.dp_o_out = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * H_DIM, g.allocs);
+        g.dp_dense_gu = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 32768, g.allocs);
+        g.dp_dense_act = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 16384, g.allocs);
+        g.dp_x_fp8 = g_alloc<uint8_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 16384, g.allocs);
+        g.dp_x_fp8_s = g_alloc<float>(DP4_MAX_LOCAL_M, g.allocs);
+        g.dp_va_part_o = g_alloc<float>(static_cast<size_t>(MAX_BS_X_SPLITS) * 16 * NQ_DP4 * 128, g.allocs);
+        g.dp_va_part_ml = g_alloc<float>(static_cast<size_t>(MAX_BS_X_SPLITS) * 16 * NQ_DP4 * 2, g.allocs);
+        g.dp_df_flat_kv = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 10240, g.allocs);
+        g.dp_df_qkv_tmp = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 10240, g.allocs);
+        g.dp_df_q = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * NQ_DP4 * 128, g.allocs);
+        g.dp_df_attn = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * NQ_DP4 * 128, g.allocs);
+        g.dp_lm_logits_f32 = g_alloc<float>(static_cast<size_t>(DP4_MAX_LOCAL_M) * vocab_size_, g.allocs);
+        g.dp_lm_logits_bf16 = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * vocab_size_, g.allocs);
+        g.dp_sync_slots = g_alloc<int32_t>(max_pos_, g.allocs);
+
+        constexpr int EP4_MAX_GLOB_M = 4 * DP4_MAX_LOCAL_M;  // 2048
+        g.ep4_x_in = g_alloc<uint16_t>(static_cast<size_t>(EP4_MAX_GLOB_M) * H_DIM, g.allocs);
+        g.ep4_ids = g_alloc<int32_t>(static_cast<size_t>(EP4_MAX_GLOB_M) * TOPK, g.allocs);
+        g.ep4_tw = g_alloc<float>(static_cast<size_t>(EP4_MAX_GLOB_M) * TOPK, g.allocs);
+        g.ep4_y_out = g_alloc<uint16_t>(static_cast<size_t>(EP4_MAX_GLOB_M) * H_DIM, g.allocs);
+        g.ep4_local_out = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * H_DIM, g.allocs);
+        g.ep4_inter_q = g_alloc<uint32_t>(static_cast<size_t>(EP4_MAX_GLOB_M) * TOPK * (MOE_INTER_EP4 / 4), g.allocs);
+        g.ep4_inter_s = g_alloc<float>(static_cast<size_t>(EP4_MAX_GLOB_M) * TOPK * (MOE_INTER_EP4 / 32), g.allocs);
+        g.ep4_down = g_alloc<uint16_t>(static_cast<size_t>(1024) * TOPK * H_DIM, g.allocs);
+    }
+
+    // 2. Quantize full-width O-proj (all 48L), Dense-L0 (gate/up/down), and 5L DFlash weights ONCE on GPU 0,
+    //    then broadcast over high-BW xGMI P2P to GPUs 1..3 (zero redundant PCIe H2D or quantization!)
+    (void)hipSetDevice(0);
+    hipStream_t st0 = aql_->stream(0);
+    uint16_t* tmp_bf16 = nullptr;
+    uint8_t* tmp_u8 = nullptr;
+    uint8_t* tmp_fnuz = nullptr;
+    float* tmp_s = nullptr;
+    (void)hipMalloc(&tmp_bf16, static_cast<size_t>(32768) * H_DIM * sizeof(uint16_t));
+    (void)hipMalloc(&tmp_u8, static_cast<size_t>(32768) * H_DIM);
+    (void)hipMalloc(&tmp_fnuz, static_cast<size_t>(32768) * H_DIM);
+    (void)hipMalloc(&tmp_s, static_cast<size_t>(256) * 128 * sizeof(float));
+
+    for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+        std::string lp = "model.layers." + std::to_string(lid) + ".";
+        auto& lw0 = gpus_[0].layers[lid];
+        // Full o_proj [4096, 8192] BF16 -> per-row FP8 on GPU 0 -> broadcast to GPUs 1..3
+        (void)hipMemcpyAsync(tmp_bf16, shard0.data(lp + "self_attn.o_proj.weight"),
+                             static_cast<size_t>(H_DIM) * 8192 * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+        gpu::quant_per_token_fp8_fnuz(tmp_bf16, lw0.dp_wo_fp8, lw0.dp_wo_fp8_s, H_DIM, 8192, st0);
+        for (int r = 1; r < 4; ++r) {
+            (void)hipMemcpyPeerAsync(gpus_[r].layers[lid].dp_wo_fp8, r, lw0.dp_wo_fp8, 0,
+                                     static_cast<size_t>(H_DIM) * 8192, st0);
+            (void)hipMemcpyPeerAsync(gpus_[r].layers[lid].dp_wo_fp8_s, r, lw0.dp_wo_fp8_s, 0,
+                                     static_cast<size_t>(H_DIM) * sizeof(float), st0);
+        }
+        if (lw0.is_dense) {
+            // Dense L0 gate_up: concat [gate 16384, up 16384] -> [32768, 4096] per-row FP8
+            (void)hipMemcpyAsync(tmp_u8, shard0.data(lp + "mlp.gate_proj.weight"),
+                                 static_cast<size_t>(16384) * H_DIM, hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_u8 + static_cast<size_t>(16384) * H_DIM, shard0.data(lp + "mlp.up_proj.weight"),
+                                 static_cast<size_t>(16384) * H_DIM, hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_s, shard0.data(lp + "mlp.gate_proj.weight_scale_inv"),
+                                 static_cast<size_t>(128) * 32 * sizeof(float), hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_s + static_cast<size_t>(128) * 32, shard0.data(lp + "mlp.up_proj.weight_scale_inv"),
+                                 static_cast<size_t>(128) * 32 * sizeof(float), hipMemcpyHostToDevice, st0);
+            gpu::convert_e4m3fn_to_fnuz(tmp_u8, tmp_fnuz, static_cast<size_t>(32768) * H_DIM, st0);
+            gpu::scale_f32(tmp_s, tmp_s, 2.0f, static_cast<size_t>(256) * 32, st0);
+            gpu::requant_fp8_blk128_to_per_row(tmp_fnuz, tmp_s, lw0.dp_gu_fp8, lw0.dp_gu_fp8_s, 32768, H_DIM, st0);
+
+            // Dense L0 down_proj [4096, 16384] per-row FP8
+            (void)hipMemcpyAsync(tmp_u8, shard0.data(lp + "mlp.down_proj.weight"),
+                                 static_cast<size_t>(H_DIM) * 16384, hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_s, shard0.data(lp + "mlp.down_proj.weight_scale_inv"),
+                                 static_cast<size_t>(32) * 128 * sizeof(float), hipMemcpyHostToDevice, st0);
+            gpu::convert_e4m3fn_to_fnuz(tmp_u8, tmp_fnuz, static_cast<size_t>(H_DIM) * 16384, st0);
+            gpu::scale_f32(tmp_s, tmp_s, 2.0f, static_cast<size_t>(32) * 128, st0);
+            gpu::requant_fp8_blk128_to_per_row(tmp_fnuz, tmp_s, lw0.dp_dn_fp8, lw0.dp_dn_fp8_s, H_DIM, 16384, st0);
+
+            for (int r = 1; r < 4; ++r) {
+                (void)hipMemcpyPeerAsync(gpus_[r].layers[lid].dp_gu_fp8, r, lw0.dp_gu_fp8, 0,
+                                         static_cast<size_t>(32768) * H_DIM, st0);
+                (void)hipMemcpyPeerAsync(gpus_[r].layers[lid].dp_gu_fp8_s, r, lw0.dp_gu_fp8_s, 0,
+                                         static_cast<size_t>(32768) * sizeof(float), st0);
+                (void)hipMemcpyPeerAsync(gpus_[r].layers[lid].dp_dn_fp8, r, lw0.dp_dn_fp8, 0,
+                                         static_cast<size_t>(H_DIM) * 16384, st0);
+                (void)hipMemcpyPeerAsync(gpus_[r].layers[lid].dp_dn_fp8_s, r, lw0.dp_dn_fp8_s, 0,
+                                         static_cast<size_t>(H_DIM) * sizeof(float), st0);
+            }
+        }
+    }
+
+    if (has_dflash_ && df_sf) {
+        // Full fc.weight [4096, 20480] BF16 -> GPU 0 -> broadcast to GPUs 1..3
+        (void)hipMemcpyAsync(gpus_[0].dp_df_fc_bf16, df_sf->data("fc.weight"),
+                             static_cast<size_t>(H_DIM) * 20480 * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+        for (int r = 1; r < 4; ++r) {
+            (void)hipMemcpyPeerAsync(gpus_[r].dp_df_fc_bf16, r, gpus_[0].dp_df_fc_bf16, 0,
+                                     static_cast<size_t>(H_DIM) * 20480 * sizeof(uint16_t), st0);
+        }
+
+        // Full 5L DFlash flat_kv [5 x (K=1024, V=1024), 4096] + per-layer QKV/O/GU/DN
+        std::vector<uint16_t> h_flat_kv_full(static_cast<size_t>(10240) * H_DIM);
+        size_t fk_off = 0;
+        for (int di = 0; di < 5; ++di) {
+            auto& dl0 = gpus_[0].df_layers[di];
+            std::string dp = "layers." + std::to_string(di) + ".";
+            const uint16_t* qw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.q_proj.weight"));
+            const uint16_t* kw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.k_proj.weight"));
+            const uint16_t* vw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.v_proj.weight"));
+            std::memcpy(h_flat_kv_full.data() + fk_off, kw, static_cast<size_t>(1024) * H_DIM * sizeof(uint16_t));
+            fk_off += static_cast<size_t>(1024) * H_DIM;
+            std::memcpy(h_flat_kv_full.data() + fk_off, vw, static_cast<size_t>(1024) * H_DIM * sizeof(uint16_t));
+            fk_off += static_cast<size_t>(1024) * H_DIM;
+
+            // QKV [10240, 4096] with V pre-scaled by DFLASH_V_SCALE
+            (void)hipMemcpyAsync(tmp_bf16, qw, static_cast<size_t>(8192) * H_DIM * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_bf16 + static_cast<size_t>(8192) * H_DIM, kw,
+                                 static_cast<size_t>(1024) * H_DIM * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_bf16 + static_cast<size_t>(9216) * H_DIM, vw,
+                                 static_cast<size_t>(1024) * H_DIM * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            gpu::scale_bf16_inplace(tmp_bf16 + static_cast<size_t>(9216) * H_DIM, DFLASH_V_SCALE,
+                                    static_cast<size_t>(1024) * H_DIM, st0);
+            gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl0.dp_qkv_fp8, dl0.dp_qkv_fp8_s, 10240, H_DIM, st0);
+
+            // O-proj [4096, 8192]
+            (void)hipMemcpyAsync(tmp_bf16, df_sf->data(dp + "self_attn.o_proj.weight"),
+                                 static_cast<size_t>(H_DIM) * 8192 * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl0.dp_o_fp8, dl0.dp_o_fp8_s, H_DIM, 8192, st0);
+
+            // MLP gate_up [32768, 4096]
+            (void)hipMemcpyAsync(tmp_bf16, df_sf->data(dp + "mlp.gate_proj.weight"),
+                                 static_cast<size_t>(16384) * H_DIM * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            (void)hipMemcpyAsync(tmp_bf16 + static_cast<size_t>(16384) * H_DIM, df_sf->data(dp + "mlp.up_proj.weight"),
+                                 static_cast<size_t>(16384) * H_DIM * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl0.dp_gu_fp8, dl0.dp_gu_fp8_s, 32768, H_DIM, st0);
+
+            // MLP down [4096, 16384]
+            (void)hipMemcpyAsync(tmp_bf16, df_sf->data(dp + "mlp.down_proj.weight"),
+                                 static_cast<size_t>(H_DIM) * 16384 * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+            gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl0.dp_dn_fp8, dl0.dp_dn_fp8_s, H_DIM, 16384, st0);
+
+            for (int r = 1; r < 4; ++r) {
+                auto& dlr = gpus_[r].df_layers[di];
+                (void)hipMemcpyPeerAsync(dlr.dp_qkv_fp8, r, dl0.dp_qkv_fp8, 0, static_cast<size_t>(10240) * H_DIM, st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_qkv_fp8_s, r, dl0.dp_qkv_fp8_s, 0, static_cast<size_t>(10240) * sizeof(float), st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_o_fp8, r, dl0.dp_o_fp8, 0, static_cast<size_t>(H_DIM) * 8192, st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_o_fp8_s, r, dl0.dp_o_fp8_s, 0, static_cast<size_t>(H_DIM) * sizeof(float), st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_gu_fp8, r, dl0.dp_gu_fp8, 0, static_cast<size_t>(32768) * H_DIM, st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_gu_fp8_s, r, dl0.dp_gu_fp8_s, 0, static_cast<size_t>(32768) * sizeof(float), st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_dn_fp8, r, dl0.dp_dn_fp8, 0, static_cast<size_t>(H_DIM) * 16384, st0);
+                (void)hipMemcpyPeerAsync(dlr.dp_dn_fp8_s, r, dl0.dp_dn_fp8_s, 0, static_cast<size_t>(H_DIM) * sizeof(float), st0);
+            }
+        }
+        (void)hipMemcpyAsync(tmp_bf16, h_flat_kv_full.data(),
+                             h_flat_kv_full.size() * sizeof(uint16_t), hipMemcpyHostToDevice, st0);
+        gpu::quant_per_token_fp8_fnuz(tmp_bf16, gpus_[0].dp_df_flat_kv_fp8, gpus_[0].dp_df_flat_kv_fp8_s, 10240, H_DIM, st0);
+        for (int r = 1; r < 4; ++r) {
+            (void)hipMemcpyPeerAsync(gpus_[r].dp_df_flat_kv_fp8, r, gpus_[0].dp_df_flat_kv_fp8, 0,
+                                     static_cast<size_t>(10240) * H_DIM, st0);
+            (void)hipMemcpyPeerAsync(gpus_[r].dp_df_flat_kv_fp8_s, r, gpus_[0].dp_df_flat_kv_fp8_s, 0,
+                                     static_cast<size_t>(10240) * sizeof(float), st0);
+        }
+    }
+
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipStreamSynchronize(aql_->stream(r));
+    }
+    (void)hipSetDevice(0);
+    (void)hipFree(tmp_bf16);
+    (void)hipFree(tmp_u8);
+    (void)hipFree(tmp_fnuz);
+    (void)hipFree(tmp_s);
+
+    dp4_ep4_ready_ = true;
+    dp4_ep4_init_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[laminar] Dual-Topology DP4+EP4 throughput plane ready in %.2fs (min_bs=%d, max_bs=256, AID-XCC=%s)\n",
+                 dp4_ep4_init_s_, cfg_.dp4_ep4_min_bs, aql_->ep4_aid_routing_valid() ? "on" : "uniform");
+}
+
+void MiMoV2ModelPackage::ensure_kv_on_dp4(const std::vector<GenerationRequest*>& reqs) {
+    if (!dp4_ep4_ready_) return;
+    std::array<std::vector<int32_t>, 4> slots_by_rank;
+    int synced_reqs = 0;
+    for (auto* req : reqs) {
+        int r = req->dp_rank;
+        if (r < 0 || r >= 4) continue;
+        const int need_len = req->total_len() - 1;
+        if (req->dp4_kv_valid_len < need_len && req->tp4_kv_valid_len >= need_len) {
+            int beg = std::max(0, req->dp4_kv_valid_len);
+            for (int p = beg; p < need_len; ++p) {
+                slots_by_rank[r].push_back(req->kv_slot_ids[p]);
+            }
+            req->dp4_kv_valid_len = need_len;
+            ++synced_reqs;
+        }
+    }
+    if (synced_reqs == 0) return;
+    kv_hotswitch_tp4_to_dp4_ += synced_reqs;
+    for (int r = 0; r < 4; ++r) {
+        const auto& sl = slots_by_rank[r];
+        if (sl.empty()) continue;
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        const int tot = static_cast<int>(sl.size());
+        for (int off = 0; off < tot; off += max_pos_) {
+            const int cnt = std::min(max_pos_, tot - off);
+            (void)hipMemcpyAsync(g.dp_sync_slots, sl.data() + off, cnt * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            for (int i = 0; i < 9; ++i) {
+                const uint16_t* kp[4] = {gpus_[0].k_full[i], gpus_[1].k_full[i], gpus_[2].k_full[i], gpus_[3].k_full[i]};
+                const uint16_t* vp[4] = {gpus_[0].v_full[i], gpus_[1].v_full[i], gpus_[2].v_full[i], gpus_[3].v_full[i]};
+                gpu::gather_kv_tp4_to_dp4_bf16(kp, g.dp_k_full[i], g.dp_sync_slots, cnt, NKV_FULL_TP4, HEAD_DIM, st);
+                gpu::gather_kv_tp4_to_dp4_bf16(vp, g.dp_v_full[i], g.dp_sync_slots, cnt, NKV_FULL_TP4, V_HEAD_DIM, st);
+            }
+            for (int i = 0; i < 39; ++i) {
+                const uint16_t* kp[4] = {gpus_[0].k_swa[i], gpus_[1].k_swa[i], gpus_[2].k_swa[i], gpus_[3].k_swa[i]};
+                const uint16_t* vp[4] = {gpus_[0].v_swa[i], gpus_[1].v_swa[i], gpus_[2].v_swa[i], gpus_[3].v_swa[i]};
+                gpu::gather_kv_tp4_to_dp4_bf16(kp, g.dp_k_swa[i], g.dp_sync_slots, cnt, NKV_SWA_TP4, HEAD_DIM, st);
+                gpu::gather_kv_tp4_to_dp4_bf16(vp, g.dp_v_swa[i], g.dp_sync_slots, cnt, NKV_SWA_TP4, V_HEAD_DIM, st);
+            }
+            if (has_dflash_) {
+                for (int i = 0; i < 5; ++i) {
+                    const uint16_t* kp[4] = {gpus_[0].df_k[i], gpus_[1].df_k[i], gpus_[2].df_k[i], gpus_[3].df_k[i]};
+                    const uint16_t* vp[4] = {gpus_[0].df_v[i], gpus_[1].df_v[i], gpus_[2].df_v[i], gpus_[3].df_v[i]};
+                    gpu::gather_kv_tp4_to_dp4_bf16(kp, g.dp_df_k[i], g.dp_sync_slots, cnt, 2, 128, st);
+                    gpu::gather_kv_tp4_to_dp4_bf16(vp, g.dp_df_v[i], g.dp_sync_slots, cnt, 2, 128, st);
+                }
+            }
+        }
+    }
+}
+
+void MiMoV2ModelPackage::ensure_kv_on_tp4_batch(const std::vector<GenerationRequest*>& reqs) {
+    if (!dp4_ep4_ready_) return;
+    std::array<std::vector<int32_t>, 4> owner_slots;
+    int synced_reqs = 0;
+    for (auto* req : reqs) {
+        int owner = req->dp_rank;
+        if (owner < 0 || owner >= 4) continue;
+        const int need_len = std::min(req->dp4_kv_valid_len, static_cast<int>(req->kv_slot_ids.size()));
+        if (req->tp4_kv_valid_len < need_len) {
+            int beg = std::max(0, req->tp4_kv_valid_len);
+            for (int p = beg; p < need_len; ++p) {
+                owner_slots[owner].push_back(req->kv_slot_ids[p]);
+            }
+            req->tp4_kv_valid_len = need_len;
+            ++synced_reqs;
+        }
+    }
+    if (synced_reqs == 0) return;
+    kv_hotswitch_dp4_to_tp4_ += synced_reqs;
+    for (int owner = 0; owner < 4; ++owner) {
+        const auto& sl = owner_slots[owner];
+        if (sl.empty()) continue;
+        const int tot = static_cast<int>(sl.size());
+        for (int off = 0; off < tot; off += max_pos_) {
+            const int cnt = std::min(max_pos_, tot - off);
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                hipStream_t st = aql_->stream(r);
+                auto& g = gpus_[r];
+                const auto& go = gpus_[owner];
+                (void)hipMemcpyAsync(g.dp_sync_slots, sl.data() + off, cnt * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                for (int i = 0; i < 9; ++i) {
+                    gpu::scatter_kv_dp4_to_tp4_bf16(go.dp_k_full[i], g.k_full[i], g.dp_sync_slots, cnt, r, NKV_FULL_TP4, HEAD_DIM, st);
+                    gpu::scatter_kv_dp4_to_tp4_bf16(go.dp_v_full[i], g.v_full[i], g.dp_sync_slots, cnt, r, NKV_FULL_TP4, V_HEAD_DIM, st);
+                }
+                for (int i = 0; i < 39; ++i) {
+                    gpu::scatter_kv_dp4_to_tp4_bf16(go.dp_k_swa[i], g.k_swa[i], g.dp_sync_slots, cnt, r, NKV_SWA_TP4, HEAD_DIM, st);
+                    gpu::scatter_kv_dp4_to_tp4_bf16(go.dp_v_swa[i], g.v_swa[i], g.dp_sync_slots, cnt, r, NKV_SWA_TP4, V_HEAD_DIM, st);
+                }
+                if (has_dflash_) {
+                    for (int i = 0; i < 5; ++i) {
+                        gpu::scatter_kv_dp4_to_tp4_bf16(go.dp_df_k[i], g.df_k[i], g.dp_sync_slots, cnt, r, 2, 128, st);
+                        gpu::scatter_kv_dp4_to_tp4_bf16(go.dp_df_v[i], g.df_v[i], g.dp_sync_slots, cnt, r, 2, 128, st);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void MiMoV2ModelPackage::ensure_kv_on_tp4(GenerationRequest& req) {
+    std::vector<GenerationRequest*> one = {&req};
+    ensure_kv_on_tp4_batch(one);
+}
+
+void MiMoV2ModelPackage::on_request_finished(GenerationRequest& req) {
+    if (dp4_ep4_ready_ && req.dp_rank >= 0 && req.tp4_kv_valid_len < req.dp4_kv_valid_len) {
+        ensure_kv_on_tp4(req);
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipStreamSynchronize(aql_->stream(r));
+        }
+    }
+}
 void MiMoV2ModelPackage::build_express_aql_program() {
     aql_->reset_programs();
     for (int r = 0; r < 4; ++r) {
@@ -2634,11 +3144,11 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
             (void)hipStreamSynchronize(aql_->stream(r));
         }
     }
+    req.tp4_kv_valid_len = std::max(req.tp4_kv_valid_len, chunk_end);
 
     StepOutput out;
     out.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!is_last_chunk) return {true, out};
-
     auto logits = compute_tp4_logits(1, M - 1);
     int32_t tok = sample_next_token(logits.data(), vocab_size_, req.sampling, &req.prompt_token_ids);
     out.next_token_ids = {tok};
@@ -2759,6 +3269,22 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
             first_toks[b] = static_cast<int32_t>(h_preds[b]);
             new_prefs[b] = reqs[b]->prompt_len();
         }
+    } else if (all_greedy && dp4_ep4_ready_ && B <= DP4_MAX_LOCAL_M) {
+        // Fast batched greedy LM-head for B=65..256 on GPU 0 (1 batched GEMM + GPU argmax, <2ms vs 500ms serial!)
+        (void)hipSetDevice(0);
+        hipStream_t st = aql_->stream(0);
+        auto& g0 = gpus_[0];
+        for (int b = 0; b < B; ++b) {
+            (void)hipMemcpyAsync(g0.dp_o_out + static_cast<size_t>(b) * H_DIM,
+                                 g0.resid_a + static_cast<size_t>(last_row_idx[b]) * H_DIM,
+                                 H_DIM * sizeof(uint16_t), hipMemcpyDeviceToDevice, st);
+        }
+        gpu::rmsnorm_bf16(g0.dp_o_out, g0.final_norm, g0.norm_buf, B, H_DIM, EPS, st);
+        gpu::gemm_bf16_to_f32_nt(aql_->blas(0), B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_f32);
+        gpu::shard_argmax_f32(g0.dp_lm_logits_f32, 0, vocab_size_, B, g0.argmax_vals, g0.argmax_ids, st);
+        (void)hipMemcpyAsync(first_toks.data(), g0.argmax_ids, B * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        (void)hipStreamSynchronize(st);
+        for (int b = 0; b < B; ++b) new_prefs[b] = reqs[b]->prompt_len();
     } else {
         for (int b = 0; b < B; ++b) {
             auto logits = compute_tp4_logits(1, last_row_idx[b]);
@@ -2766,10 +3292,20 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
             new_prefs[b] = reqs[b]->prompt_len();
         }
     }
-
     std::vector<std::vector<int32_t>> drafts;
+    for (int b = 0; b < B; ++b) {
+        reqs[b]->tp4_kv_valid_len = std::max(reqs[b]->tp4_kv_valid_len, reqs[b]->prompt_len());
+    }
     if (has_dflash_) {
-        run_dflash_draft_batch(reqs, first_toks, new_prefs, drafts);
+        for (int b0 = 0; b0 < B; b0 += 64) {
+            int b1 = std::min(B, b0 + 64);
+            std::vector<GenerationRequest*> sub_reqs(reqs.begin() + b0, reqs.begin() + b1);
+            std::vector<int32_t> sub_toks(first_toks.begin() + b0, first_toks.begin() + b1);
+            std::vector<int> sub_prefs(new_prefs.begin() + b0, new_prefs.begin() + b1);
+            std::vector<std::vector<int32_t>> sub_drafts;
+            run_dflash_draft_batch(sub_reqs, sub_toks, sub_prefs, sub_drafts);
+            for (auto& d : sub_drafts) drafts.push_back(std::move(d));
+        }
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (int b = 0; b < B; ++b) {
@@ -3355,16 +3891,869 @@ void MiMoV2ModelPackage::run_dflash_draft_batch(
     }
 }
 
+// ============================================================================
+// Dual-Topology Throughput Plane: Attention-DP4 + MoE-EP4 (bs >= min_bs .. 256)
+// ============================================================================
+void MiMoV2ModelPackage::capture_or_launch_dp4_verify_graph(int B_local_pad, int head_mode) {
+    const int M_local = B_local_pad * 8;
+    const int M_global = 4 * M_local;
+    const int key = B_local_pad * 4 + head_mode;
+    auto& slot = dp4_verify_graphs_[key];
+    const int rmode = aql_->ep4_aid_routing_valid() ? 1 : 0;
+    const int disp_grid = (M_local <= 32) ? 64 : 128;
+    const int ep_ns = M_global * TOPK;
+    const bool use_ep4_m64 = (M_global >= 512);
+    const int ep_m_blk = (M_global <= 256) ? 16 : (use_ep4_m64 ? 64 : 32);
+    const int ep_max_t = std::min(ep_ns, EP4_EXPERTS_PER_RANK + ep_ns / ep_m_blk + 1);
+    auto emit_body = [&](int r_only) {
+        const int r0 = (r_only >= 0) ? r_only : 0;
+        const int r1 = (r_only >= 0) ? (r_only + 1) : 4;
+        for (int r = r0; r < r1; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            auto& g = gpus_[r];
+
+            // 0) Local embed lookup [M_local, 4096]
+            gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.resid_a, M_local, H_DIM, st);
+
+            for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+                const bool is_dense = (lid == 0);
+                const bool is_swa = (hybrid_pattern_[lid] == 1);
+                const int nkv = is_swa ? NKV_SWA_DP4 : NKV_FULL_DP4;
+                const int prev_aux = (lid > 0) ? aux_slot_for_layer(lid - 1) : -1;
+                const auto& lw = g.layers[lid];
+                uint16_t* kc = is_swa ? g.dp_k_swa[swa_layer_map_[lid]] : g.dp_k_full[full_layer_map_[lid]];
+                uint16_t* vc = is_swa ? g.dp_v_swa[swa_layer_map_[lid]] : g.dp_v_full[full_layer_map_[lid]];
+
+                // 1) Fused [prev MLP residual add] + Input RMSNorm + Per-Token FP8 Quant (eliminates 2 kernels/layer!)
+                if (lid == 0) {
+                    gpu::rmsnorm_quant_fp8_fnuz(g.resid_a, lw.in_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
+                } else {
+                    const uint16_t* prev_mlp = (lid == 1) ? g.dp_o_out : g.ep4_local_out;
+                    gpu::add_rmsnorm_quant_fp8_fnuz(prev_mlp, g.resid_a, lw.in_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
+                    if (prev_aux >= 0) {
+                        gpu::capture_aux_slot(g.resid_a, g.aux_cat, prev_aux, M_local, H_DIM, st);
+                    }
+                }
+
+                // 2) Local full-head QKV GEMM (FP8 hipBLASLt, N=13568 full / 14848 SWA) + RoPE + DP4 KV store
+                if (aql_->gemm_fp8_scaled_nt(r, M_local, lw.n_qkv_full, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
+                                             lw.dp_wq_fp8, lw.dp_wq_fp8_s, g.dp_qkv, st) != 0) {
+                    throw std::runtime_error("dp4 graph qkv fp8 failed");
+                }
+                if (aql_->launch_rope_kv(
+                        g.dp_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full, g.dyn_loc,
+                        g.dp_q, kc, vc, M_local, NQ_DP4, nkv, 64,
+                        static_cast<int64_t>(nkv) * HEAD_DIM, static_cast<int64_t>(nkv) * V_HEAD_DIM,
+                        v_scale_, 1, st) != 0) {
+                    throw std::runtime_error("dp4 graph rope_kv failed");
+                }
+
+                // 3) Local full-head Attention (nq=64, nkv=4 full / 8 SWA, B_local_pad sequences!)
+                rt::VerifyAttnParams va{};
+                va.q = g.dp_q; va.k_cache = kc; va.v_cache = vc;
+                va.qo_indptr = g.dyn_q_offsets;
+                va.kv_indptr = is_swa ? g.dyn_swa_offsets : g.dyn_kv_offsets;
+                va.kv_indices = is_swa ? g.dyn_swa_slots : g.dyn_kv_slots;
+                va.cache_loc = g.dyn_loc_i32;
+                va.sinks = is_swa ? lw.dp_sink : nullptr;
+                va.out = g.dp_attn_out;
+                va.part_o = g.dp_va_part_o; va.part_ml = g.dp_va_part_ml;
+                va.k_stride0 = static_cast<int64_t>(nkv) * HEAD_DIM;
+                va.v_stride0 = static_cast<int64_t>(nkv) * V_HEAD_DIM;
+                va.bs = B_local_pad; va.max_q_len = 8; va.nq = NQ_DP4; va.nkv = nkv;
+                va.sliding_window = is_swa ? sliding_window_ : -1;
+                va.num_splits = is_swa ? 1 : 304;
+                va.sink_bf16 = 1; va.append_extend_kv = 0; va.d_qk = HEAD_DIM; va.is_causal = 1;
+                va.sm_scale = SM_SCALE_TARGET; va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
+                va.done_cnt = nullptr;  // Always 2-stage split-KV for nq=64 (never collides with TP4 done_cnt!)
+                if (aql_->launch_verify_attn(va, st) != 0) throw std::runtime_error("dp4 graph verify_attn failed");
+
+                // 4) Local full O-proj [M_local, 8192] x [4096, 8192]^T + Fused Residual Add + Post-Attn RMSNorm (ZERO AR!)
+                gpu::quant_per_token_fp8_fnuz(g.dp_attn_out, g.dp_x_fp8, g.dp_x_fp8_s, M_local, 8192, st);
+                if (aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 8192, g.dp_x_fp8, g.dp_x_fp8_s,
+                                             lw.dp_wo_fp8, lw.dp_wo_fp8_s, g.dp_o_out, st) != 0) {
+                    throw std::runtime_error("dp4 graph o_proj fp8 failed");
+                }
+                gpu::add_rmsnorm_bf16(g.dp_o_out, g.resid_a, lw.post_norm, g.norm_buf, M_local, H_DIM, EPS, st);
+
+                // 5) Dense MLP (L0, 100% local — ZERO AR!) OR EP4 MoE (L1..47: router -> xGMI FP8 disp -> EP4 I=2048 -> xGMI comb)
+                if (is_dense) {
+                    gpu::quant_per_token_fp8_fnuz(g.norm_buf, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M_local, 32768, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
+                                                 lw.dp_gu_fp8, lw.dp_gu_fp8_s, g.dp_dense_gu, st) != 0) {
+                        throw std::runtime_error("dp4 graph dense gu fp8 failed");
+                    }
+                    gpu::silu_mul_bf16(g.dp_dense_gu, g.dp_dense_act, M_local, 16384, st);
+                    gpu::quant_per_token_fp8_fnuz(g.dp_dense_act, g.dp_x_fp8, g.dp_x_fp8_s, M_local, 16384, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 16384, g.dp_x_fp8, g.dp_x_fp8_s,
+                                                 lw.dp_dn_fp8, lw.dp_dn_fp8_s, g.dp_o_out, st) != 0) {
+                        throw std::runtime_error("dp4 graph dense dn fp8 failed");
+                    }
+                    // Leave dense output in g.dp_o_out -> fused into layer 1 add_rmsnorm_quant_fp8_fnuz!
+                } else {
+                    // 5a) Local MFMA router -> global expert IDs [0..255] + normalized top-8 weights for M_local rows
+                    rt::V17MoeParams rp{};
+                    rp.x = g.norm_buf; rp.router_w = lw.router_w; rp.router_bias = lw.router_b;
+                    rp.ids = g.moe_ids; rp.tw = g.moe_tw; rp.router_part = g.moe_router_part;
+                    rp.M = M_local; rp.with_router = 1; rp.ep_start = 0; rp.ep_end = 0;
+                    if (aql_->launch_moe_router_only(rp, st) != 0) throw std::runtime_error("dp4 graph router failed");
+
+                    // 5b) 4-GPU AID-localized 1-hop xGMI FP8 EP4 dispatch (auto-epoch=0 via local_bar[100]!)
+                    rt::Ep4Params ep_d{};
+                    ep_d.rank = r; ep_d.M_local = M_local; ep_d.epoch = 0u;
+                    ep_d.routing_mode = rmode;
+                    for (int q = 0; q < 4; ++q) ep_d.ipc[q] = aql_->ep4_ipcs()[q];
+                    for (int x = 0; x < 8; ++x) ep_d.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                    ep_d.x_local = g.norm_buf;
+                    ep_d.ids_local = g.moe_ids;
+                    ep_d.tw_local = g.moe_tw;
+                    ep_d.ep_x_out = g.ep4_x_in;
+                    ep_d.ep_ids_out = g.ep4_ids;
+                    ep_d.ep_tw_out = g.ep4_tw;
+                    if (aql_->launch_ep4_dispatch_fp8(ep_d, disp_grid, st) != 0) {
+                        throw std::runtime_error("dp4 graph ep4_dispatch_fp8 failed");
+                    }
+
+                    // 5c) Local EP4 I=2048 64-expert MXFP4 V17 MoE on M_global = 4 * M_local tokens!
+                    rt::V17MoeParams v17{};
+                    v17.x = g.ep4_x_in;
+                    v17.ids = g.ep4_ids; v17.tw = g.ep4_tw;
+                    v17.xq_eo = g.moe_xq_v17; v17.xs_eo = g.moe_xs_v17;
+                    v17.w13_p = lw.ep4_w13_v14; v17.w2_p = lw.ep4_w2_v14;
+                    v17.inter_q = g.ep4_inter_q; v17.inter_s = g.ep4_inter_s;
+                    v17.down = g.ep4_down; v17.out = g.ep4_y_out;
+                    v17.sorted_slots = g.moe_v17_sorted_slots; v17.tile_exp = g.moe_v17_tile_exp;
+                    v17.tile_beg = g.moe_v17_tile_beg; v17.tile_cnt = g.moe_v17_tile_cnt;
+                    v17.exp_cnt = g.moe_v17_exp_cnt; v17.exp_off = g.moe_v17_exp_off; v17.num_tiles = g.moe_v17_num_tiles;
+                    v17.M = M_global; v17.with_router = 0; v17.v16_pair = 1; v17.max_tiles = ep_max_t;
+                    v17.ep_start = 0; v17.ep_end = 0;
+                    v17.atomic_mode = use_ep4_m64 ? 3 : 0;
+                    v17.acc_f32 = g.moe_v17_acc_f32;
+                    if (aql_->launch_ep4_moe_v17(v17, st) != 0) throw std::runtime_error("dp4 graph ep4_moe_v17 failed");
+
+                    // 5d) 4-GPU AID-localized 1-hop xGMI FP8 blk128 EP4 combine (auto-epoch=0 via local_bar[101]!)
+                    rt::Ep4Params ep_c{};
+                    ep_c.rank = r; ep_c.M_local = M_local; ep_c.epoch = 0u;
+                    ep_c.routing_mode = rmode;
+                    for (int q = 0; q < 4; ++q) ep_c.ipc[q] = aql_->ep4_ipcs()[q];
+                    for (int x = 0; x < 8; ++x) ep_c.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                    ep_c.ep_y_in = g.ep4_y_out;
+                    ep_c.y_local_out = g.ep4_local_out;
+                    if (aql_->launch_ep4_combine_fp8(ep_c, disp_grid, st) != 0) {
+                        throw std::runtime_error("dp4 graph ep4_combine_fp8 failed");
+                    }
+                    // Leave EP4 combine output in g.ep4_local_out -> fused into next layer's add_rmsnorm_quant_fp8_fnuz!
+                }
+            }
+
+            // 6) Final L47 residual add + Final RMSNorm + aux capture + 100% LOCAL Full-Vocab LM-Head (ZERO TP4 AR!)
+            gpu::add_rmsnorm_bf16(g.ep4_local_out, g.resid_a, g.final_norm, g.norm_buf, M_local, H_DIM, EPS, st);
+            const int final_aux = aux_slot_for_layer(NUM_LAYERS - 1);
+            if (final_aux >= 0) {
+                gpu::capture_aux_slot(g.resid_a, g.aux_cat, final_aux, M_local, H_DIM, st);
+            }
+            if (head_mode == 1) {
+                // Exact BF16->BF16 full-vocab GEMM (FP32 accumulate, 2x less logit HBM bandwidth than FP32!) + GPU argmax
+                gpu::gemm_bf16_nt(aql_->blas(r), M_local, vocab_size_, H_DIM,
+                                  g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16);
+                gpu::shard_argmax_bf16(g.dp_lm_logits_bf16, 0, vocab_size_, M_local,
+                                       g.argmax_vals, g.argmax_ids, st);
+            } else if (head_mode == 2) {
+                // Exact BF16->FP32 full-vocab GEMM + single-GPU top-64 + full-vocab LSE!
+                gpu::gemm_bf16_to_f32_nt(aql_->blas(r), M_local, vocab_size_, H_DIM,
+                                         g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_f32);
+                gpu::shard_topk64_lse_f32(
+                    g.dp_lm_logits_f32, g.stoch_inv_t, g.stoch_draft_toks,
+                    0, vocab_size_, M_local,
+                    g.stoch_top_vals, g.stoch_top_ids, g.stoch_stats, st);
+            } else {
+                gpu::gemm_bf16_to_f32_nt(aql_->blas(r), M_local, vocab_size_, H_DIM,
+                                         g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_f32);
+            }
+        }
+    };
+
+    if (!slot.captured) {
+        // Warmup hipBLASLt & rocBLAS heuristics outside graph capture
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            auto& g = gpus_[r];
+            const auto& l0 = g.layers[0];
+            const auto& l1 = g.layers[1];
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, l0.n_qkv_full, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, l0.dp_wq_fp8, l0.dp_wq_fp8_s, g.dp_qkv, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, l1.n_qkv_full, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, l1.dp_wq_fp8, l1.dp_wq_fp8_s, g.dp_qkv, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 8192, g.dp_x_fp8, g.dp_x_fp8_s, l0.dp_wo_fp8, l0.dp_wo_fp8_s, g.dp_o_out, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, 32768, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, l0.dp_gu_fp8, l0.dp_gu_fp8_s, g.dp_dense_gu, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 16384, g.dp_x_fp8, g.dp_x_fp8_s, l0.dp_dn_fp8, l0.dp_dn_fp8_s, g.dp_o_out, st);
+            if (head_mode == 1) {
+                gpu::gemm_bf16_nt(aql_->blas(r), M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16);
+            } else {
+                gpu::gemm_bf16_to_f32_nt(aql_->blas(r), M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_f32);
+            }
+            (void)hipStreamSynchronize(st);
+        }
+        bool ok = true;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            (void)hipStreamSynchronize(st);
+            if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) { ok = false; break; }
+            emit_body(r);
+            if (hipStreamEndCapture(st, &slot.graph[r]) != hipSuccess || !slot.graph[r] ||
+                hipGraphInstantiate(&slot.exec[r], slot.graph[r], nullptr, nullptr, 0) != hipSuccess) {
+                ok = false; break;
+            }
+        }
+        if (ok) {
+            slot.captured = true;
+        } else {
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                if (slot.exec[r]) { (void)hipGraphExecDestroy(slot.exec[r]); slot.exec[r] = nullptr; }
+                if (slot.graph[r]) { (void)hipGraphDestroy(slot.graph[r]); slot.graph[r] = nullptr; }
+            }
+            emit_body(-1);
+            return;
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipGraphLaunch(slot.exec[r], aql_->stream(r));
+    }
+}
+
+void MiMoV2ModelPackage::materialize_dp4_dflash_ctx_kv(int M_local, bool sync_after) {
+    if (!has_dflash_ || M_local <= 0) return;
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        // 100% LOCAL fc [M_local, 20480] x [4096, 20480]^T -> hidden_norm -> flat_kv [M_local, 10240] (ZERO AR!)
+        gpu::gemm_bf16_nt(aql_->blas(r), M_local, H_DIM, 5 * H_DIM, g.aux_cat, g.dp_df_fc_bf16, g.dp_o_out);
+        gpu::rmsnorm_bf16(g.dp_o_out, g.df_hnorm, g.df_ctx_h, M_local, H_DIM, EPS, st);
+        gpu::quant_per_token_fp8_fnuz(g.df_ctx_h, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, st);
+        if (aql_->gemm_fp8_scaled_nt(r, M_local, 10240, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
+                                     g.dp_df_flat_kv_fp8, g.dp_df_flat_kv_fp8_s, g.dp_df_flat_kv, st) != 0) {
+            throw std::runtime_error("dp4 materialize_dp4_dflash_ctx_kv fp8 failed");
+        }
+        const uint16_t* kn5[5];
+        uint16_t* kc5[5];
+        uint16_t* vc5[5];
+        for (int i = 0; i < 5; ++i) {
+            kn5[i] = g.df_layers[i].k_norm;
+            kc5[i] = g.dp_df_k[i];
+            vc5[i] = g.dp_df_v[i];
+        }
+        gpu::dflash_ctx_kv_scatter(
+            g.dp_df_flat_kv, kn5, g.cs_swa, g.dyn_pos, g.dyn_loc, kc5, vc5,
+            8 * 128, 8 * 128, M_local, EPS, DFLASH_V_SCALE, st, /*nkv=*/8);
+    }
+    if (sync_after) {
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipStreamSynchronize(aql_->stream(r));
+        }
+    }
+}
+
+void MiMoV2ModelPackage::capture_or_launch_dp4_draft_graph(int B_local_pad) {
+    const int M_local = B_local_pad * 8;
+    auto& slot = dp4_draft_graphs_[B_local_pad];
+    auto emit_body = [&](int r_only) {
+        const int r0 = (r_only >= 0) ? r_only : 0;
+        const int r1 = (r_only >= 0) ? (r_only + 1) : 4;
+        for (int r = r0; r < r1; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            auto& g = gpus_[r];
+            gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.df_emb, M_local, H_DIM, st);
+            gpu::rmsnorm_quant_fp8_fnuz(g.df_emb, g.df_layers[0].in_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
+            // All 5 DFlash layers + LM-head run 100% LOCALLY per DP rank — ZERO cross-GPU communication!
+            for (int di = 0; di < 5; ++di) {
+                const auto& dl = g.df_layers[di];
+                if (aql_->gemm_fp8_scaled_nt(r, M_local, 10240, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
+                                             dl.dp_qkv_fp8, dl.dp_qkv_fp8_s, g.dp_df_qkv_tmp, st) != 0) {
+                    throw std::runtime_error("dp4 draft qkv fp8 failed");
+                }
+                gpu::dflash_qkv_norm_rope_kv(
+                    g.dp_df_qkv_tmp, dl.q_norm, dl.k_norm, g.cs_swa,
+                    g.batch_df_pos, g.batch_df_loc, g.dp_df_q, g.dp_df_k[di], g.dp_df_v[di],
+                    M_local, NQ_DP4, 8, EPS, 1.0f, st);
+
+                rt::VerifyAttnParams dva{};
+                dva.q = g.dp_df_q; dva.k_cache = g.dp_df_k[di]; dva.v_cache = g.dp_df_v[di];
+                dva.qo_indptr = g.dyn_q_offsets; dva.kv_indptr = g.dyn_kv_offsets; dva.kv_indices = g.dyn_kv_slots;
+                dva.cache_loc = g.batch_df_loc_i32; dva.sinks = dl.dp_sink; dva.out = g.dp_df_attn;
+                dva.part_o = g.dp_va_part_o; dva.part_ml = g.dp_va_part_ml;
+                dva.k_stride0 = 8 * 128; dva.v_stride0 = 8 * 128;
+                dva.bs = B_local_pad; dva.max_q_len = 8; dva.nq = NQ_DP4; dva.nkv = 8; dva.sliding_window = -1;
+                dva.num_splits = (B_local_pad == 1) ? 33 : (B_local_pad <= 4 ? B_local_pad * 17 : (B_local_pad <= 8 ? B_local_pad * 9 : 304));
+                dva.sink_bf16 = 1; dva.append_extend_kv = 1; dva.d_qk = 128; dva.is_causal = 0;
+                dva.sm_scale = SM_SCALE_DFLASH; dva.k_scale_val = 1.0f; dva.v_scale_val = 1.0f;
+                dva.done_cnt = nullptr;
+                if (aql_->launch_verify_attn(dva, st) != 0) throw std::runtime_error("dp4 draft verify_attn failed");
+
+                gpu::quant_per_token_fp8_fnuz(g.dp_df_attn, g.dp_x_fp8, g.dp_x_fp8_s, M_local, 8192, st);
+                if (aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 8192, g.dp_x_fp8, g.dp_x_fp8_s,
+                                             dl.dp_o_fp8, dl.dp_o_fp8_s, g.dp_o_out, st) != 0) {
+                    throw std::runtime_error("dp4 draft o_proj fp8 failed");
+                }
+                gpu::add_rmsnorm_quant_fp8_fnuz(g.dp_o_out, g.df_emb, dl.post_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
+                if (aql_->gemm_fp8_scaled_nt(r, M_local, 32768, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
+                                             dl.dp_gu_fp8, dl.dp_gu_fp8_s, g.dp_dense_gu, st) != 0) {
+                    throw std::runtime_error("dp4 draft gu fp8 failed");
+                }
+                gpu::silu_mul_bf16(g.dp_dense_gu, g.dp_dense_act, M_local, 16384, st);
+                gpu::quant_per_token_fp8_fnuz(g.dp_dense_act, g.dp_x_fp8, g.dp_x_fp8_s, M_local, 16384, st);
+                if (aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 16384, g.dp_x_fp8, g.dp_x_fp8_s,
+                                             dl.dp_dn_fp8, dl.dp_dn_fp8_s, g.dp_o_out, st) != 0) {
+                    throw std::runtime_error("dp4 draft dn fp8 failed");
+                }
+                const uint16_t* next_norm = (di < 4) ? g.df_layers[di + 1].in_norm : g.df_norm;
+                gpu::add_rmsnorm_quant_fp8_fnuz(g.dp_o_out, g.df_emb, next_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
+            }
+            // Local full-vocab FP8 LM-head + local argmax (ZERO TP4 AR!)
+            if (aql_->gemm_fp8_scaled_nt(r, M_local, vocab_size_, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
+                                         g.dp_lm_fp8, g.dp_lm_fp8_s, g.dp_lm_logits_bf16, st) != 0) {
+                throw std::runtime_error("dp4 draft lm_head fp8 failed");
+            }
+            gpu::shard_argmax_bf16(g.dp_lm_logits_bf16, 0, vocab_size_, M_local,
+                                   g.argmax_vals, g.argmax_ids, st);
+        }
+    };
+
+    if (!slot.captured) {
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            auto& g = gpus_[r];
+            const auto& dl = g.df_layers[0];
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, 10240, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, dl.dp_qkv_fp8, dl.dp_qkv_fp8_s, g.dp_df_qkv_tmp, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 8192, g.dp_x_fp8, g.dp_x_fp8_s, dl.dp_o_fp8, dl.dp_o_fp8_s, g.dp_o_out, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, 32768, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, dl.dp_gu_fp8, dl.dp_gu_fp8_s, g.dp_dense_gu, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 16384, g.dp_x_fp8, g.dp_x_fp8_s, dl.dp_dn_fp8, dl.dp_dn_fp8_s, g.dp_o_out, st);
+            (void)aql_->gemm_fp8_scaled_nt(r, M_local, vocab_size_, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, g.dp_lm_fp8, g.dp_lm_fp8_s, g.dp_lm_logits_bf16, st);
+            (void)hipStreamSynchronize(st);
+        }
+        bool ok = true;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            (void)hipStreamSynchronize(st);
+            if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) { ok = false; break; }
+            emit_body(r);
+            if (hipStreamEndCapture(st, &slot.graph[r]) != hipSuccess || !slot.graph[r] ||
+                hipGraphInstantiate(&slot.exec[r], slot.graph[r], nullptr, nullptr, 0) != hipSuccess) {
+                ok = false; break;
+            }
+        }
+        if (ok) {
+            slot.captured = true;
+        } else {
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                if (slot.exec[r]) { (void)hipGraphExecDestroy(slot.exec[r]); slot.exec[r] = nullptr; }
+                if (slot.graph[r]) { (void)hipGraphDestroy(slot.graph[r]); slot.graph[r] = nullptr; }
+            }
+            emit_body(-1);
+            return;
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipGraphLaunch(slot.exec[r], aql_->stream(r));
+    }
+}
+
+void MiMoV2ModelPackage::run_dp4_dflash_draft_batch(
+    const std::array<std::vector<GenerationRequest*>, 4>& rank_reqs,
+    const std::array<std::vector<int32_t>, 4>& rank_bonus,
+    const std::array<std::vector<int>, 4>& rank_new_prefs,
+    int B_local_pad,
+    std::array<std::vector<std::vector<int32_t>>, 4>& out_drafts) {
+    const int M_local = B_local_pad * 8;
+    for (int r = 0; r < 4; ++r) {
+        const int Br = static_cast<int>(rank_reqs[r].size());
+        out_drafts[r].assign(static_cast<size_t>(Br), {});
+        std::vector<int64_t> h_tids(M_local, MASK_TOKEN_ID), h_pos(M_local, 0), h_loc(M_local, 0);
+        std::vector<int32_t> h_loc32(M_local, 0), h_q_offs(B_local_pad + 1, 0), h_kv_offs(B_local_pad + 1, 0), h_kv_slots;
+        for (int b = 0; b < Br; ++b) {
+            auto* req = rank_reqs[r][b];
+            const int pref = rank_new_prefs[r][b];
+            h_kv_slots.insert(h_kv_slots.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + pref);
+            h_kv_offs[b + 1] = static_cast<int32_t>(h_kv_slots.size());
+            h_q_offs[b + 1] = (b + 1) * 8;
+            h_tids[b * 8 + 0] = rank_bonus[r][b];
+            for (int j = 1; j < 8; ++j) h_tids[b * 8 + j] = MASK_TOKEN_ID;
+            for (int j = 0; j < 8; ++j) {
+                h_pos[b * 8 + j] = pref + j;
+                h_loc[b * 8 + j] = req->kv_slot_ids[pref + j];
+                h_loc32[b * 8 + j] = req->kv_slot_ids[pref + j];
+            }
+        }
+        for (int b = Br; b < B_local_pad; ++b) {
+            h_kv_offs[b + 1] = h_kv_offs[b];
+            h_q_offs[b + 1] = (b + 1) * 8;
+        }
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        (void)hipMemcpyAsync(g.dyn_tok_ids, h_tids.data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.batch_df_pos, h_pos.data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.batch_df_loc, h_loc.data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.batch_df_loc_i32, h_loc32.data(), M_local * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_q_offsets, h_q_offs.data(), (B_local_pad + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_kv_offsets, h_kv_offs.data(), (B_local_pad + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        if (!h_kv_slots.empty()) {
+            (void)hipMemcpyAsync(g.dyn_kv_slots, h_kv_slots.data(), h_kv_slots.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        }
+    }
+
+    capture_or_launch_dp4_draft_graph(B_local_pad);
+
+    std::array<std::vector<int32_t>, 4> ai;
+    for (int r = 0; r < 4; ++r) {
+        const int Br = static_cast<int>(rank_reqs[r].size());
+        if (Br <= 0) continue;
+        ai[r].resize(Br * 8);
+        (void)hipSetDevice(r);
+        (void)hipMemcpyAsync(ai[r].data(), gpus_[r].argmax_ids, Br * 8 * sizeof(int32_t),
+                             hipMemcpyDeviceToHost, aql_->stream(r));
+    }
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipStreamSynchronize(aql_->stream(r));
+        const int Br = static_cast<int>(rank_reqs[r].size());
+        for (int b = 0; b < Br; ++b) {
+            out_drafts[r][b].resize(7);
+            for (int j = 0; j < 7; ++j) out_drafts[r][b][j] = ai[r][b * 8 + j + 1];
+        }
+    }
+}
+
+std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batch_dp4_ep4(
+    const std::vector<GenerationRequest*>& reqs) {
+    auto t0 = std::chrono::steady_clock::now();
+    const int B = static_cast<int>(reqs.size());
+    ++dp4_ep4_steps_total_;
+
+    // 1. Sticky balanced DP rank assignment: keep already-assigned requests on their DP rank;
+    //    assign newly entering requests to the least-loaded DP rank (max DP4_MAX_LOCAL_B per rank!).
+    std::array<std::vector<GenerationRequest*>, 4> rank_reqs;
+    std::vector<GenerationRequest*> unassigned;
+    for (auto* req : reqs) {
+        if (req->dp_rank >= 0 && req->dp_rank < 4 &&
+            static_cast<int>(rank_reqs[req->dp_rank].size()) < DP4_MAX_LOCAL_B) {
+            rank_reqs[req->dp_rank].push_back(req);
+        } else {
+            // If a rank overflowed (rare edge case) or unassigned, re-assign cleanly
+            if (req->dp_rank >= 0) {
+                ensure_kv_on_tp4(*req);
+                req->dp_rank = -1;
+                req->dp4_kv_valid_len = 0;
+            }
+            unassigned.push_back(req);
+        }
+    }
+    for (auto* req : unassigned) {
+        int best_r = 0;
+        for (int r = 1; r < 4; ++r) {
+            if (rank_reqs[r].size() < rank_reqs[best_r].size()) best_r = r;
+        }
+        req->dp_rank = best_r;
+        req->dp4_kv_valid_len = 0;
+        rank_reqs[best_r].push_back(req);
+    }
+
+    // 2. Seamless TP4 -> DP4 KV hot-switch (P2P xGMI head gather for any newly entering requests!)
+    ensure_kv_on_dp4(reqs);
+
+    int max_br = 1;
+    for (int r = 0; r < 4; ++r) max_br = std::max(max_br, static_cast<int>(rank_reqs[r].size()));
+    const int B_local_pad = pick_graph_bucket(max_br);
+    const int M_local = B_local_pad * 8;
+
+    bool all_greedy_no_pen = true;
+    bool any_penalties = false;
+    for (auto* req : reqs) {
+        const bool has_pen = (req->sampling.repetition_penalty != 1.0f ||
+                              req->sampling.presence_penalty != 0.0f ||
+                              req->sampling.frequency_penalty != 0.0f);
+        if (has_pen) any_penalties = true;
+        if (!req->sampling.is_greedy() || has_pen) all_greedy_no_pen = false;
+    }
+    const int head_mode = all_greedy_no_pen ? 1 : (!any_penalties ? 2 : 0);
+
+    std::array<std::vector<std::array<int32_t, 7>>, 4> rank_draft_cands;
+    for (int r = 0; r < 4; ++r) {
+        const int Br = static_cast<int>(rank_reqs[r].size());
+        rank_draft_cands[r].resize(Br);
+        std::vector<int64_t> h_tids(M_local, MASK_TOKEN_ID), h_pos(M_local, 0), h_loc(M_local, 0);
+        std::vector<int32_t> h_loc32(M_local, 0);
+        std::vector<int32_t> kv_slots_flat, swa_slots_flat;
+        std::vector<int32_t> kv_offs(B_local_pad + 1, 0), swa_offs(B_local_pad + 1, 0), q_offs(B_local_pad + 1, 0);
+        std::vector<float> h_inv_t;
+        std::vector<int32_t> h_dtoks;
+        if (head_mode == 2) {
+            h_inv_t.assign(M_local, 1.0f);
+            h_dtoks.assign(M_local, -1);
+        }
+        for (int b = 0; b < Br; ++b) {
+            auto* req = rank_reqs[r][b];
+            const int pref = req->total_len() - 1;
+            const bool hd = (req->pending_draft_tokens.size() == 7);
+            h_tids[b * 8 + 0] = req->output_token_ids.back();
+            for (int j = 0; j < 7; ++j) {
+                int32_t dt = hd ? req->pending_draft_tokens[j] : static_cast<int32_t>(MASK_TOKEN_ID);
+                rank_draft_cands[r][b][j] = dt;
+                h_tids[b * 8 + 1 + j] = dt;
+            }
+            for (int j = 0; j < 8; ++j) {
+                h_pos[b * 8 + j] = pref + j;
+                h_loc[b * 8 + j] = req->kv_slot_ids[pref + j];
+                h_loc32[b * 8 + j] = req->kv_slot_ids[pref + j];
+            }
+            int total_kv_b = pref + 8;
+            kv_slots_flat.insert(kv_slots_flat.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + total_kv_b);
+            kv_offs[b + 1] = static_cast<int32_t>(kv_slots_flat.size());
+            int swa_start = std::max(0, pref - sliding_window_);
+            swa_slots_flat.insert(swa_slots_flat.end(),
+                                  req->kv_slot_ids.begin() + swa_start,
+                                  req->kv_slot_ids.begin() + total_kv_b);
+            swa_offs[b + 1] = static_cast<int32_t>(swa_slots_flat.size());
+            q_offs[b + 1] = (b + 1) * 8;
+            if (head_mode == 2) {
+                float it = req->sampling.is_greedy() ? 1.0f : (1.0f / std::max(req->sampling.temperature, 1e-5f));
+                for (int j = 0; j < 8; ++j) {
+                    h_inv_t[b * 8 + j] = it;
+                    h_dtoks[b * 8 + j] = (hd && j < 7) ? rank_draft_cands[r][b][j] : -1;
+                }
+            }
+        }
+        // Dummy pad requests [Br..B_local_pad) safely reference reserved slot 0
+        for (int b = Br; b < B_local_pad; ++b) {
+            for (int j = 0; j < 8; ++j) {
+                kv_slots_flat.push_back(0);
+                swa_slots_flat.push_back(0);
+            }
+            kv_offs[b + 1] = static_cast<int32_t>(kv_slots_flat.size());
+            swa_offs[b + 1] = static_cast<int32_t>(swa_slots_flat.size());
+            q_offs[b + 1] = (b + 1) * 8;
+        }
+
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        (void)hipMemcpyAsync(g.dyn_tok_ids, h_tids.data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_pos, h_pos.data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_loc, h_loc.data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_loc_i32, h_loc32.data(), M_local * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        if (!kv_slots_flat.empty()) {
+            (void)hipMemcpyAsync(g.dyn_kv_slots, kv_slots_flat.data(), kv_slots_flat.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        }
+        (void)hipMemcpyAsync(g.dyn_kv_offsets, kv_offs.data(), (B_local_pad + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_q_offsets, q_offs.data(), (B_local_pad + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        if (!swa_slots_flat.empty()) {
+            (void)hipMemcpyAsync(g.dyn_swa_slots, swa_slots_flat.data(), swa_slots_flat.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        }
+        (void)hipMemcpyAsync(g.dyn_swa_offsets, swa_offs.data(), (B_local_pad + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        if (head_mode == 2) {
+            (void)hipMemcpyAsync(g.stoch_inv_t, h_inv_t.data(), M_local * sizeof(float), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.stoch_draft_toks, h_dtoks.data(), M_local * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        }
+    }
+
+    // 3. Fire 4-GPU HIP-Graph Replay of Attention-DP4 + MoE-EP4 (48 layers + local LM-Head)!
+    auto t_ver0 = std::chrono::steady_clock::now();
+    capture_or_launch_dp4_verify_graph(B_local_pad, head_mode);
+    std::array<std::vector<std::vector<int32_t>>, 4> rank_accepted;
+    std::array<std::vector<int32_t>, 4> rank_bonus;
+    std::array<std::vector<int>, 4> rank_new_prefs;
+    std::array<std::vector<int64_t>, 4> rank_ctx_pos, rank_ctx_loc;
+    for (int r = 0; r < 4; ++r) {
+        const int Br = static_cast<int>(rank_reqs[r].size());
+        rank_accepted[r].resize(Br);
+        rank_bonus[r].assign(Br, 0);
+        rank_new_prefs[r].assign(Br, 0);
+        rank_ctx_pos[r].assign(M_local, 0);
+        rank_ctx_loc[r].assign(M_local, -1);
+    }
+
+    if (head_mode == 1) {
+        std::array<std::vector<int32_t>, 4> preds;
+        for (int r = 0; r < 4; ++r) {
+            const int Br = static_cast<int>(rank_reqs[r].size());
+            if (Br <= 0) continue;
+            preds[r].resize(Br * 8);
+            (void)hipSetDevice(r);
+            (void)hipMemcpyAsync(preds[r].data(), gpus_[r].argmax_ids, Br * 8 * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, aql_->stream(r));
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipStreamSynchronize(aql_->stream(r));
+            const int Br = static_cast<int>(rank_reqs[r].size());
+            for (int b = 0; b < Br; ++b) {
+                auto* req = rank_reqs[r][b];
+                std::vector<int32_t> acc;
+                acc.reserve(8);
+                const bool hd = (req->pending_draft_tokens.size() == 7);
+                for (int j = 0; j < 7; ++j) {
+                    int32_t pred = preds[r][b * 8 + j];
+                    acc.push_back(pred);
+                    if (!hd || pred != rank_draft_cands[r][b][j]) break;
+                    if (j == 6) acc.push_back(preds[r][b * 8 + 7]);
+                }
+                int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
+                int pref = req->total_len() - 1;
+                rank_bonus[r][b] = acc.back();
+                rank_new_prefs[r][b] = pref + al;
+                req->dp4_kv_valid_len = pref + al;
+                for (int j = 0; j < al; ++j) {
+                    rank_ctx_pos[r][b * 8 + j] = pref + j;
+                    rank_ctx_loc[r][b * 8 + j] = req->kv_slot_ids[pref + j];
+                }
+                rank_accepted[r][b] = std::move(acc);
+            }
+        }
+    } else if (head_mode == 2) {
+        std::array<std::vector<float>, 4> s_vals, s_stats;
+        std::array<std::vector<int32_t>, 4> s_ids;
+        for (int r = 0; r < 4; ++r) {
+            const int Br = static_cast<int>(rank_reqs[r].size());
+            if (Br <= 0) continue;
+            s_vals[r].resize(static_cast<size_t>(Br * 8) * 64);
+            s_ids[r].resize(static_cast<size_t>(Br * 8) * 64);
+            s_stats[r].resize(static_cast<size_t>(Br * 8) * 4);
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            (void)hipMemcpyAsync(s_vals[r].data(), gpus_[r].stoch_top_vals, s_vals[r].size() * sizeof(float), hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(s_ids[r].data(), gpus_[r].stoch_top_ids, s_ids[r].size() * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(s_stats[r].data(), gpus_[r].stoch_stats, s_stats[r].size() * sizeof(float), hipMemcpyDeviceToHost, st);
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipStreamSynchronize(aql_->stream(r));
+        }
+        thread_local std::mt19937_64 rng(std::random_device{}());
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        auto sample_local_row = [&](int r, int row, const SamplingParams& sp, int32_t dtok, bool do_reject, bool& accepted_draft) -> int32_t {
+            accepted_draft = false;
+            float gmax = s_stats[r][row * 4 + 0];
+            if (sp.is_greedy()) {
+                int32_t bi = s_ids[r][row * 64];
+                if (do_reject && dtok >= 0 && bi == dtok) accepted_draft = true;
+                return bi;
+            }
+            double total_z = static_cast<double>(s_stats[r][row * 4 + 1]);
+            float dtok_val = s_stats[r][row * 4 + 2];
+            bool has_dtok_val = (s_stats[r][row * 4 + 3] > 0.5f);
+            std::pair<float, int32_t> cand[65];
+            int nc = 0;
+            bool dtok_in_cand = false;
+            const float* vp = s_vals[r].data() + static_cast<size_t>(row) * 64;
+            const int32_t* ip = s_ids[r].data() + static_cast<size_t>(row) * 64;
+            for (int k = 0; k < 64; ++k) {
+                if (ip[k] < 0) break;
+                cand[nc++] = {vp[k], ip[k]};
+                if (ip[k] == dtok) dtok_in_cand = true;
+            }
+            if (do_reject && dtok >= 0 && has_dtok_val && !dtok_in_cand) {
+                cand[nc++] = {dtok_val, dtok};
+            }
+            if (nc == 0) return 0;
+            std::sort(cand, cand + nc, [](const auto& a, const auto& b) {
+                return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+            });
+            int k_lim = (sp.top_k > 0 && sp.top_k < nc) ? sp.top_k : nc;
+            double probs[65];
+            double top_z = 0.0;
+            for (int i = 0; i < k_lim; ++i) {
+                double p = std::exp(static_cast<double>(cand[i].first - gmax));
+                probs[i] = p;
+                top_z += p;
+            }
+            double denom = (sp.top_k > 0 && sp.top_k < nc) ? top_z : std::max(total_z, top_z);
+            for (int i = 0; i < k_lim; ++i) probs[i] /= denom;
+            int keep = k_lim;
+            if (sp.min_p > 0.0f) {
+                double thr = probs[0] * static_cast<double>(sp.min_p);
+                int c = 0;
+                while (c < keep && probs[c] >= thr) ++c;
+                keep = std::max(1, c);
+            }
+            if (sp.top_p < 1.0f) {
+                double cum = 0.0;
+                int c = 0;
+                for (; c < keep; ++c) {
+                    cum += probs[c];
+                    if (cum >= static_cast<double>(sp.top_p)) { ++c; break; }
+                }
+                keep = std::max(1, c);
+            }
+            double renorm = 0.0;
+            for (int i = 0; i < keep; ++i) renorm += probs[i];
+            if (renorm > 0.0) {
+                for (int i = 0; i < keep; ++i) probs[i] /= renorm;
+            }
+            if (do_reject && dtok >= 0) {
+                int didx = -1;
+                double pd = 0.0;
+                for (int i = 0; i < keep; ++i) {
+                    if (cand[i].second == dtok) { didx = i; pd = probs[i]; break; }
+                }
+                if (didx >= 0 && u01(rng) < pd) {
+                    accepted_draft = true;
+                    return dtok;
+                }
+                if (didx >= 0 && keep > 1) {
+                    probs[didx] = 0.0;
+                    double rem = 0.0;
+                    for (int i = 0; i < keep; ++i) rem += probs[i];
+                    if (rem <= 1e-12) probs[didx] = 1.0;
+                }
+            }
+            double tot = 0.0;
+            for (int i = 0; i < keep; ++i) tot += probs[i];
+            double u = u01(rng) * tot;
+            double acc_p = 0.0;
+            for (int i = 0; i < keep; ++i) {
+                acc_p += probs[i];
+                if (u <= acc_p) return cand[i].second;
+            }
+            return cand[keep - 1].second;
+        };
+
+        for (int r = 0; r < 4; ++r) {
+            const int Br = static_cast<int>(rank_reqs[r].size());
+            for (int b = 0; b < Br; ++b) {
+                auto* req = rank_reqs[r][b];
+                const bool hd = (req->pending_draft_tokens.size() == 7);
+                std::vector<int32_t> acc;
+                acc.reserve(8);
+                bool all_acc = true;
+                for (int j = 0; j < 7; ++j) {
+                    bool hit = false;
+                    int32_t tok = sample_local_row(r, b * 8 + j, req->sampling, hd ? rank_draft_cands[r][b][j] : -1, hd, hit);
+                    acc.push_back(tok);
+                    if (!hd || !hit) { all_acc = false; break; }
+                }
+                if (all_acc) {
+                    bool dummy = false;
+                    acc.push_back(sample_local_row(r, b * 8 + 7, req->sampling, -1, false, dummy));
+                }
+                int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
+                int pref = req->total_len() - 1;
+                rank_bonus[r][b] = acc.back();
+                rank_new_prefs[r][b] = pref + al;
+                req->dp4_kv_valid_len = pref + al;
+                for (int j = 0; j < al; ++j) {
+                    rank_ctx_pos[r][b * 8 + j] = pref + j;
+                    rank_ctx_loc[r][b * 8 + j] = req->kv_slot_ids[pref + j];
+                }
+                rank_accepted[r][b] = std::move(acc);
+            }
+        }
+    } else {
+        // Full logits path when penalties are requested
+        for (int r = 0; r < 4; ++r) {
+            const int Br = static_cast<int>(rank_reqs[r].size());
+            if (Br <= 0) continue;
+            std::vector<float> logits(static_cast<size_t>(Br * 8) * vocab_size_);
+            (void)hipSetDevice(r);
+            (void)hipMemcpyAsync(logits.data(), gpus_[r].dp_lm_logits_f32, logits.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, aql_->stream(r));
+            (void)hipStreamSynchronize(aql_->stream(r));
+            for (int b = 0; b < Br; ++b) {
+                auto* req = rank_reqs[r][b];
+                std::vector<int32_t> past = req->prompt_token_ids;
+                past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
+                const float* block_logits = logits.data() + static_cast<size_t>(b * 8) * vocab_size_;
+                auto acc = verify_and_sample_spec_block(
+                    block_logits, 8, vocab_size_,
+                    (req->pending_draft_tokens.size() == 7) ? rank_draft_cands[r][b].data() : nullptr,
+                    req->sampling, &past);
+                int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
+                int pref = req->total_len() - 1;
+                rank_bonus[r][b] = acc.back();
+                rank_new_prefs[r][b] = pref + al;
+                req->dp4_kv_valid_len = pref + al;
+                for (int j = 0; j < al; ++j) {
+                    rank_ctx_pos[r][b * 8 + j] = pref + j;
+                    rank_ctx_loc[r][b * 8 + j] = req->kv_slot_ids[pref + j];
+                }
+                rank_accepted[r][b] = std::move(acc);
+            }
+        }
+    }
+
+    auto t_ver1 = std::chrono::steady_clock::now();
+    // 4. Scatter ONLY accepted positions' DP4 DFlash context KV (100% local per GPU!)
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        (void)hipMemcpyAsync(g.dyn_pos, rank_ctx_pos[r].data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_loc, rank_ctx_loc[r].data(), M_local * sizeof(int64_t), hipMemcpyHostToDevice, st);
+    }
+    materialize_dp4_dflash_ctx_kv(M_local, /*sync_after=*/!dp4_draft_graphs_[B_local_pad].captured);
+    auto t_ctx1 = std::chrono::steady_clock::now();
+
+    // 5. Local 5-Layer DP4 DFlash draft proposal on each GPU (ZERO TP4 AR!)
+    std::array<std::vector<std::vector<int32_t>>, 4> next_drafts;
+    run_dp4_dflash_draft_batch(rank_reqs, rank_bonus, rank_new_prefs, B_local_pad, next_drafts);
+    auto t_end = std::chrono::steady_clock::now();
+
+    double ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+    static const bool prof_dp4 = (std::getenv("LAMINAR_DP4_PROF") != nullptr);
+    if (prof_dp4 && (dp4_ep4_steps_total_ <= 15 || (dp4_ep4_steps_total_ % 25 == 0))) {
+        double prep_ms = std::chrono::duration<double, std::milli>(t_ver0 - t0).count();
+        double ver_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
+        double ctx_ms = std::chrono::duration<double, std::milli>(t_ctx1 - t_ver1).count();
+        double df_ms = std::chrono::duration<double, std::milli>(t_end - t_ctx1).count();
+        std::fprintf(stderr, "[DP4 PROF] step=%lld B=%d Blp=%d hm=%d tot=%.2fms (prep=%.2f ver=%.2f ctx=%.2f df=%.2f)\n",
+                     static_cast<long long>(dp4_ep4_steps_total_), B, B_local_pad, head_mode,
+                     ms, prep_ms, ver_ms, ctx_ms, df_ms);
+    }
+    std::unordered_map<std::string, StepOutput> results;
+    results.reserve(static_cast<size_t>(B));
+    for (int r = 0; r < 4; ++r) {
+        const int Br = static_cast<int>(rank_reqs[r].size());
+        for (int b = 0; b < Br; ++b) {
+            StepOutput so;
+            so.next_token_ids = std::move(rank_accepted[r][b]);
+            so.accepted_count = static_cast<int>(so.next_token_ids.size());
+            so.spec_steps_executed = 1;
+            so.draft_next_tokens = std::move(next_drafts[r][b]);
+            so.step_ms = ms;
+            so.used_aql_switch = true;
+            results.emplace(rank_reqs[r][b]->request_id, std::move(so));
+        }
+    }
+    return results;
+}
+
 std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batch(
     const std::vector<GenerationRequest*>& reqs) {
     const int B = static_cast<int>(reqs.size());
-    if (!has_dflash_ || B <= 0 || B > 64) return decode_step(reqs);
+    if (!has_dflash_ || B <= 0) return decode_step(reqs);
+    const bool can_dp4 = (dp4_ep4_ready_ && B >= cfg_.dp4_ep4_min_bs && B <= 4 * DP4_MAX_LOCAL_B);
+    if (!can_dp4 && B > 64) return decode_step(reqs);
     for (auto* req : reqs) {
         int pref = req->total_len() - 1;
         if (static_cast<int>(req->kv_slot_ids.size()) < pref + 16) {
             return decode_step(reqs);
         }
     }
+    if (can_dp4) {
+        return spec_decode_batch_dp4_ep4(reqs);
+    }
+    // TP4 latency plane (bs < dp4_ep4_min_bs): seamlessly sync back any request that previously decoded in DP4!
+    ensure_kv_on_tp4_batch(reqs);
+    ++tp4_batch_steps_total_;
 
     auto t0 = std::chrono::steady_clock::now();
     const int B_pad = pick_graph_bucket(B);
@@ -3714,6 +5103,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::unordered_map<std::string, StepOutput> results;
     for (int b = 0; b < B; ++b) {
+        reqs[b]->tp4_kv_valid_len = std::max(reqs[b]->tp4_kv_valid_len, new_prefix_lens[b]);
         StepOutput so;
         so.next_token_ids = std::move(all_accepted[b]);
         so.accepted_count = static_cast<int>(so.next_token_ids.size());
@@ -3728,9 +5118,9 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
 
 std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
     const std::vector<GenerationRequest*>& reqs) {
+    ensure_kv_on_tp4_batch(reqs);
     auto t0 = std::chrono::steady_clock::now();
     int B = static_cast<int>(reqs.size());
-
     std::vector<int64_t> h_tids(B), h_pos(B), h_loc(B);
     std::vector<int32_t> h_loc32(B);
     std::vector<int32_t> kv_slots_flat, swa_slots_flat;
@@ -3780,6 +5170,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
     std::unordered_map<std::string, StepOutput> results;
     for (int i = 0; i < B; ++i) {
         auto* req = reqs[i];
+        req->tp4_kv_valid_len = std::max(req->tp4_kv_valid_len, req->total_len());
         std::vector<int32_t> past = req->prompt_token_ids;
         past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
         int32_t tok = sample_next_token(logits_all.data() + static_cast<size_t>(i) * vocab_size_,
@@ -3794,6 +5185,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
 }
 
 StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burst_steps) {
+    ensure_kv_on_tp4(req);
     int cur_len = req.total_len();
     int prefix_len = cur_len - 1;
     int needed_slots = prefix_len + 8 * (burst_steps + 1);
@@ -3801,7 +5193,6 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
         std::vector<GenerationRequest*> one = {&req};
         return decode_step(one).at(req.request_id);
     }
-
     int64_t cands[8];
     cands[0] = req.output_token_ids.back();
     if (req.pending_draft_tokens.size() == 7) {
@@ -3895,18 +5286,28 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
             out.next_token_ids.push_back(static_cast<int32_t>(out_hist[s * 8 + j]));
         }
     }
+    req.tp4_kv_valid_len = std::max(req.tp4_kv_valid_len, prefix_len + out.accepted_count);
     out.draft_next_tokens.reserve(7);
     for (int i = 0; i < 7; ++i) out.draft_next_tokens.push_back(static_cast<int32_t>(next_draft[i]));
     return out;
 }
-
 Json MiMoV2ModelPackage::runtime_info() const {
     Json j = ModelPackage::runtime_info();
     j["num_layers"] = NUM_LAYERS;
     j["tp_size"] = 4;
     j["express_aql_program_ready"] = express_ready_;
+    j["dp4_ep4_ready"] = dp4_ep4_ready_;
+    j["dp4_ep4_min_bs"] = cfg_.dp4_ep4_min_bs;
+    j["dp4_ep4_init_s"] = dp4_ep4_init_s_;
+    j["dp4_ep4_steps_total"] = dp4_ep4_steps_total_;
+    j["tp4_batch_steps_total"] = tp4_batch_steps_total_;
+    j["kv_hotswitch_tp4_to_dp4"] = kv_hotswitch_tp4_to_dp4_;
+    j["kv_hotswitch_dp4_to_tp4"] = kv_hotswitch_dp4_to_tp4_;
+    j["vram_used_gb_gpu0"] = static_cast<double>(vram_used_bytes_gpu0_) / (1024.0 * 1024.0 * 1024.0);
+    j["vram_total_gb_gpu0"] = static_cast<double>(vram_total_bytes_gpu0_) / (1024.0 * 1024.0 * 1024.0);
     if (aql_) {
         j["aql_profile_ms"] = aql_->profile_ms();
+        j["ep4_aid_routing_valid"] = aql_->ep4_aid_routing_valid();
         Json maps = Json::array();
         for (int g = 0; g < 4; ++g) {
             Json row = Json::array();
@@ -3917,7 +5318,6 @@ Json MiMoV2ModelPackage::runtime_info() const {
     }
     return j;
 }
-
 }  // namespace laminar::mimo
 
 namespace laminar {

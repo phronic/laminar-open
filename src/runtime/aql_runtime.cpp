@@ -76,6 +76,8 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     h_dh_ = must_dlopen(so("draft_head"));
     h_dfm_ = must_dlopen(so("draft_mlp"));
     h_moe_ = must_dlopen(so("tp4_moe"));
+    h_ep4_moe_ = must_dlopen(so("ep4_moe"));
+    h_xgmi_ = must_dlopen(so("xgmi"));
     h_pfar_ = must_dlopen(so("prefill_ar"));
     h_rkv_ = must_dlopen(so("rope_kv"));
     h_pl_ = must_dlopen(so("persistent"));
@@ -109,8 +111,14 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     must_dlsym(h_dh_, "mimo_draft_head_part_bytes", fn_dh_part_);
     must_dlsym(h_dh_, "mimo_tv_i8_ipc_bytes", fn_tv_ipc_);
     must_dlsym(h_moe_, "mimo_moe_v17_launch", fn_moe_v17_launch_);
+    must_dlsym(h_moe_, "mimo_moe_router_only_launch", fn_moe_router_only_launch_);
     must_dlsym(h_moe_, "mimo_moe_preshuffle_v16_pair", fn_moe_preshuffle_v16_);
     must_dlsym(h_moe_, "mimo_moe_preshuffle_router", fn_moe_preshuffle_router_);
+    must_dlsym(h_ep4_moe_, "mimo_moe_v17_launch", fn_ep4_moe_v17_launch_);
+    must_dlsym(h_ep4_moe_, "mimo_moe_preshuffle_v16_pair", fn_ep4_moe_preshuffle_v16_);
+    must_dlsym(h_xgmi_, "ep4_xgmi_dispatch_fp8_launch", fn_ep4_disp_fp8_launch_);
+    must_dlsym(h_xgmi_, "ep4_xgmi_combine_bf16_launch", fn_ep4_comb_bf16_launch_);
+    must_dlsym(h_xgmi_, "ep4_xgmi_combine_fp8_launch", fn_ep4_comb_fp8_launch_);
     must_dlsym(h_pfar_, "mimo_prefill_ar_ipc_bytes", fn_pfar_ipc_);
     must_dlsym(h_pfar_, "mimo_prefill_ar_launch", fn_pfar_launch_);
     must_dlsym(h_rkv_, "mimo_rope_kv_launch", fn_rkv_launch_);
@@ -146,10 +154,21 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     }
 
     profile_ms_ = fn_full4g_profile_ms_();
+    bool all_aid_ok = true;
     for (int g = 0; g < 4; ++g) {
         fn_full4g_get_ep4_ipc_(g, &ep4_ipcs_[g]);
         fn_full4g_get_xcc_peer_map_(g, xcc_maps_[g]);
+        int cnt[4] = {0, 0, 0, 0};
+        for (int x = 0; x < 8; ++x) {
+            int p = xcc_maps_[g][x];
+            if (p < -1 || p >= 4 || p == g) { all_aid_ok = false; break; }
+            cnt[(p >= 0) ? p : g]++;
+        }
+        for (int b = 0; b < 4; ++b) {
+            if (cnt[b] != 2) all_aid_ok = false;
+        }
     }
+    ep4_aid_routing_valid_ = all_aid_ok;
     initialized_ = true;
 }
 
@@ -268,15 +287,30 @@ int AqlRuntime::launch_draft_head(const DraftHeadParams& p, hipStream_t s) const
 }
 int AqlRuntime::launch_dense_mlp(const DenseMlpParams& p, hipStream_t s) const { return fn_dm_launch_(&p, s); }
 int AqlRuntime::launch_moe_v17(const V17MoeParams& p, hipStream_t s) const { return fn_moe_v17_launch_(&p, s); }
+int AqlRuntime::launch_moe_router_only(const V17MoeParams& p, hipStream_t s) const { return fn_moe_router_only_launch_(&p, s); }
+int AqlRuntime::launch_ep4_moe_v17(const V17MoeParams& p, hipStream_t s) const { return fn_ep4_moe_v17_launch_(&p, s); }
 int AqlRuntime::preshuffle_moe_v16_pair(
     const void* w13, const void* s13, void* w13_v14,
     const void* w2, const void* s2, void* w2_v14, int E_cnt, hipStream_t s) const {
     return fn_moe_preshuffle_v16_(w13, s13, w13_v14, w2, s2, w2_v14, E_cnt, s);
 }
+int AqlRuntime::preshuffle_ep4_moe_v16_pair(
+    const void* w13, const void* s13, void* w13_v14,
+    const void* w2, const void* s2, void* w2_v14, int E_cnt, hipStream_t s) const {
+    return fn_ep4_moe_preshuffle_v16_(w13, s13, w13_v14, w2, s2, w2_v14, E_cnt, s);
+}
 int AqlRuntime::preshuffle_moe_router(const void* rw, void* rwp, hipStream_t s) const {
     return fn_moe_preshuffle_router_(rw, rwp, s);
 }
-
+int AqlRuntime::launch_ep4_dispatch_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
+    return fn_ep4_disp_fp8_launch_(&p, grid_wgs, s);
+}
+int AqlRuntime::launch_ep4_combine_bf16(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
+    return fn_ep4_comb_bf16_launch_(&p, grid_wgs, s);
+}
+int AqlRuntime::launch_ep4_combine_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
+    return fn_ep4_comb_fp8_launch_(&p, grid_wgs, s);
+}
 int AqlRuntime::launch_prefill_ar(const PrefillArParams& p, hipStream_t s) const {
     return fn_pfar_launch_(&p, s);
 }

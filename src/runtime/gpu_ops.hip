@@ -111,6 +111,148 @@ __global__ void rmsnorm_kernel(const uint16_t* x, const uint16_t* w, uint16_t* o
     }
 }
 
+__global__ void __launch_bounds__(256, 4) add_rmsnorm_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ resid,
+    const uint16_t* __restrict__ w, uint16_t* __restrict__ out, int M, int D, float eps) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int n_vec = D >> 3;  // 8 BF16 per uint4
+    const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * D);
+    uint4* rr = reinterpret_cast<uint4*>(resid + static_cast<size_t>(m) * D);
+    const uint4* wr = reinterpret_cast<const uint4*>(w);
+    uint4* yr = reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * D);
+    float ss = 0.0f;
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 xv = xr[i], rv = rr[i];
+        uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+        uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint16_t b0 = f32_to_bf16(bf16_to_f32(rw[j] & 0xffffu) + bf16_to_f32(xw[j] & 0xffffu));
+            uint16_t b1 = f32_to_bf16(bf16_to_f32(rw[j] >> 16) + bf16_to_f32(xw[j] >> 16));
+            float f0 = bf16_to_f32(b0), f1 = bf16_to_f32(b1);
+            ss += f0 * f0 + f1 * f1;
+            ow[j] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+        }
+        rr[i] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    }
+    ss = wave_sum(ss);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) sm[tid >> 6] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 rv = rr[i], wv = wr[i];
+        uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+        uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint16_t b0 = f32_to_bf16(bf16_to_f32(rw[j] & 0xffffu) * inv * bf16_to_f32(ww[j] & 0xffffu));
+            uint16_t b1 = f32_to_bf16(bf16_to_f32(rw[j] >> 16) * inv * bf16_to_f32(ww[j] >> 16));
+            ow[j] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+        }
+        yr[i] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    }
+}
+
+template <bool DO_ADD>
+__global__ void __launch_bounds__(256, 4) add_rmsnorm_quant_fp8_fnuz_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ resid,
+    const uint16_t* __restrict__ w, uint8_t* __restrict__ out_fp8, float* __restrict__ out_scale,
+    int M, int D, float eps) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int n_vec = D >> 3;  // 512 uint4 for D=4096 (2 iters per thread!)
+    const uint4* xr = DO_ADD ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * D) : nullptr;
+    uint4* rr = reinterpret_cast<uint4*>(resid + static_cast<size_t>(m) * D);
+    const uint4* wr = reinterpret_cast<const uint4*>(w);
+    float ss = 0.0f;
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 rv = rr[i];
+        if constexpr (DO_ADD) {
+            uint4 xv = xr[i];
+            uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+            uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+            uint32_t ow[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint16_t b0 = f32_to_bf16(bf16_to_f32(rw[j] & 0xffffu) + bf16_to_f32(xw[j] & 0xffffu));
+                uint16_t b1 = f32_to_bf16(bf16_to_f32(rw[j] >> 16) + bf16_to_f32(xw[j] >> 16));
+                float f0 = bf16_to_f32(b0), f1 = bf16_to_f32(b1);
+                ss += f0 * f0 + f1 * f1;
+                ow[j] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+            }
+            rr[i] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        } else {
+            uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float f0 = bf16_to_f32(rw[j] & 0xffffu), f1 = bf16_to_f32(rw[j] >> 16);
+                ss += f0 * f0 + f1 * f1;
+            }
+        }
+    }
+    ss = wave_sum(ss);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) sm[tid >> 6] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    float am = 0.0f;
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 rv = rr[i], wv = wr[i];
+        uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+        uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float y0 = bf16_to_f32(rw[j] & 0xffffu) * inv * bf16_to_f32(ww[j] & 0xffffu);
+            float y1 = bf16_to_f32(rw[j] >> 16) * inv * bf16_to_f32(ww[j] >> 16);
+            am = fmaxf(am, fmaxf(fabsf(y0), fabsf(y1)));
+        }
+    }
+    am = wave_max(am);
+    if ((tid & 63) == 0) sm[tid >> 6] = am;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        out_scale[m] = fmaxf(tot, 1e-10f) * (1.0f / 240.0f);
+        sm[0] = 240.0f / fmaxf(tot, 1e-10f);
+    }
+    __syncthreads();
+    const float qinv = inv * sm[0];
+    uint2* orow = reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(m) * D);
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 rv = rr[i], wv = wr[i];
+        uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
+        uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+        uint32_t p0 = (__builtin_amdgcn_cvt_pk_fp8_f32(
+                           bf16_to_f32(rw[0] & 0xffffu) * qinv * bf16_to_f32(ww[0] & 0xffffu),
+                           bf16_to_f32(rw[0] >> 16) * qinv * bf16_to_f32(ww[0] >> 16), 0, false) & 0xffffu) |
+                      ((__builtin_amdgcn_cvt_pk_fp8_f32(
+                            bf16_to_f32(rw[1] & 0xffffu) * qinv * bf16_to_f32(ww[1] & 0xffffu),
+                            bf16_to_f32(rw[1] >> 16) * qinv * bf16_to_f32(ww[1] >> 16), 0, false) & 0xffffu) << 16);
+        uint32_t p1 = (__builtin_amdgcn_cvt_pk_fp8_f32(
+                           bf16_to_f32(rw[2] & 0xffffu) * qinv * bf16_to_f32(ww[2] & 0xffffu),
+                           bf16_to_f32(rw[2] >> 16) * qinv * bf16_to_f32(ww[2] >> 16), 0, false) & 0xffffu) |
+                      ((__builtin_amdgcn_cvt_pk_fp8_f32(
+                            bf16_to_f32(rw[3] & 0xffffu) * qinv * bf16_to_f32(ww[3] & 0xffffu),
+                            bf16_to_f32(rw[3] >> 16) * qinv * bf16_to_f32(ww[3] >> 16), 0, false) & 0xffffu) << 16);
+        orow[i] = make_uint2(p0, p1);
+    }
+}
+
 __global__ void layernorm_kernel(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* out, int M, int D, float eps) {
     int m = blockIdx.x;
     if (m >= M) return;
@@ -500,11 +642,11 @@ struct DflashScatterPtrs {
 __global__ void dflash_ctx_kv_scatter_kernel(
     const uint16_t* flat_kv, DflashScatterPtrs ptrs,
     const uint16_t* cos_sin_swa, const int64_t* positions, const int64_t* kv_locs,
-    int64_t k_stride_tok, int64_t v_stride_tok, int M, float eps, float v_scale) {
-    // Grid: (M * 5 * 2), blockDim: 128 (1 thread per head_dim element d in 0..127)
+    int64_t k_stride_tok, int64_t v_stride_tok, int M, int nkv, float eps, float v_scale) {
+    // Grid: (M * 5 * nkv), blockDim: 128 (1 thread per head_dim element d in 0..127)
     int bid = blockIdx.x;
-    int h = bid & 1;
-    int tmp = bid >> 1;
+    int h = bid % nkv;
+    int tmp = bid / nkv;
     int l = tmp % 5;
     int m = tmp / 5;
     if (m >= M) return;
@@ -514,9 +656,10 @@ __global__ void dflash_ctx_kv_scatter_kernel(
     int64_t pos = positions[m];
     int64_t loc = kv_locs[m];
     if (loc < 0) return;
-    const uint16_t* base = flat_kv + static_cast<size_t>(m) * 2560 + static_cast<size_t>(l) * 512;
-    const uint16_t* kr = base + h * 128;
-    const uint16_t* vr = base + 256 + h * 128;
+    const size_t layer_stride = static_cast<size_t>(2 * nkv) * 128;
+    const uint16_t* base = flat_kv + static_cast<size_t>(m) * (5 * layer_stride) + static_cast<size_t>(l) * layer_stride;
+    const uint16_t* kr = base + static_cast<size_t>(h) * 128;
+    const uint16_t* vr = base + static_cast<size_t>(nkv + h) * 128;
 
     float kv = bf16_to_f32(kr[d]);
     float vv = bf16_to_f32(vr[d]) * v_scale;
@@ -1016,6 +1159,46 @@ __global__ void sum4_bf16_kernel(uint16_t* a, const uint16_t* b, const uint16_t*
     }
 }
 
+struct KvPeerPtrs {
+    const uint16_t* p[4];
+};
+
+__global__ void gather_kv_tp4_to_dp4_kernel(
+    KvPeerPtrs peers, uint16_t* __restrict__ dst_dp4,
+    const int32_t* __restrict__ slots, int count, int nkv_tp4, int head_dim) {
+    const int idx = blockIdx.x;
+    if (idx >= count) return;
+    const int32_t sl = slots[idx];
+    if (sl < 0) return;
+    const size_t tp4_elems = static_cast<size_t>(nkv_tp4) * head_dim;
+    const size_t dp4_elems = 4ULL * tp4_elems;
+    uint16_t* dst = dst_dp4 + static_cast<size_t>(sl) * dp4_elems;
+    for (int r = 0; r < 4; ++r) {
+        const uint16_t* src = peers.p[r] + static_cast<size_t>(sl) * tp4_elems;
+        uint16_t* dr = dst + static_cast<size_t>(r) * tp4_elems;
+        const size_t n_vec = tp4_elems >> 3;
+        for (size_t v = threadIdx.x; v < n_vec; v += blockDim.x) {
+            reinterpret_cast<uint4*>(dr)[v] = reinterpret_cast<const uint4*>(src)[v];
+        }
+    }
+}
+
+__global__ void scatter_kv_dp4_to_tp4_kernel(
+    const uint16_t* __restrict__ src_dp4, uint16_t* __restrict__ dst_tp4,
+    const int32_t* __restrict__ slots, int count, int dst_rank, int nkv_tp4, int head_dim) {
+    const int idx = blockIdx.x;
+    if (idx >= count) return;
+    const int32_t sl = slots[idx];
+    if (sl < 0) return;
+    const size_t tp4_elems = static_cast<size_t>(nkv_tp4) * head_dim;
+    const size_t dp4_elems = 4ULL * tp4_elems;
+    const uint16_t* src = src_dp4 + static_cast<size_t>(sl) * dp4_elems + static_cast<size_t>(dst_rank) * tp4_elems;
+    uint16_t* dst = dst_tp4 + static_cast<size_t>(sl) * tp4_elems;
+    const size_t n_vec = tp4_elems >> 3;
+    for (size_t v = threadIdx.x; v < n_vec; v += blockDim.x) {
+        reinterpret_cast<uint4*>(dst)[v] = reinterpret_cast<const uint4*>(src)[v];
+    }
+}
 }  // namespace
 
 void gemm_bf16_nt(
@@ -1071,6 +1254,26 @@ void rmsnorm_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out, int M, in
     hipLaunchKernelGGL(rmsnorm_kernel, dim3(M), dim3(256), 0, stream, x, w, out, M, D, eps);
 }
 
+void add_rmsnorm_bf16(
+    const uint16_t* x, uint16_t* resid, const uint16_t* w, uint16_t* out, int M, int D, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(add_rmsnorm_kernel, dim3(M), dim3(256), 0, stream, x, resid, w, out, M, D, eps);
+}
+
+void add_rmsnorm_quant_fp8_fnuz(
+    const uint16_t* x, uint16_t* resid, const uint16_t* w,
+    uint8_t* out_fp8, float* out_scale, int M, int D, float eps, hipStream_t stream) {
+    if (M <= 0) return;
+    hipLaunchKernelGGL(add_rmsnorm_quant_fp8_fnuz_kernel<true>, dim3(M), dim3(256), 0, stream,
+                       x, resid, w, out_fp8, out_scale, M, D, eps);
+}
+
+void rmsnorm_quant_fp8_fnuz(
+    const uint16_t* x, const uint16_t* w,
+    uint8_t* out_fp8, float* out_scale, int M, int D, float eps, hipStream_t stream) {
+    if (M <= 0) return;
+    hipLaunchKernelGGL(add_rmsnorm_quant_fp8_fnuz_kernel<false>, dim3(M), dim3(256), 0, stream,
+                       nullptr, const_cast<uint16_t*>(x), w, out_fp8, out_scale, M, D, eps);
+}
 void layernorm_bf16(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* out, int M, int D, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(layernorm_kernel, dim3(M), dim3(256), 0, stream, x, w, b, out, M, D, eps);
 }
@@ -1139,7 +1342,8 @@ void dflash_ctx_kv_scatter(
     const uint16_t* flat_kv, const uint16_t* const k_norm_w[5],
     const uint16_t* cos_sin_swa, const int64_t* positions, const int64_t* kv_locs,
     uint16_t* const k_caches[5], uint16_t* const v_caches[5],
-    int64_t k_stride_tok, int64_t v_stride_tok, int M, float eps, float v_scale, hipStream_t stream) {
+    int64_t k_stride_tok, int64_t v_stride_tok, int M, float eps, float v_scale, hipStream_t stream, int nkv) {
+    if (M <= 0 || nkv <= 0) return;
     DflashScatterPtrs ptrs{};
     for (int i = 0; i < 5; ++i) {
         ptrs.k_norm[i] = k_norm_w[i];
@@ -1147,10 +1351,9 @@ void dflash_ctx_kv_scatter(
         ptrs.v_cache[i] = v_caches[i];
     }
     hipLaunchKernelGGL(
-        dflash_ctx_kv_scatter_kernel, dim3(M * 5 * 2), dim3(128), 0, stream,
-        flat_kv, ptrs, cos_sin_swa, positions, kv_locs, k_stride_tok, v_stride_tok, M, eps, v_scale);
+        dflash_ctx_kv_scatter_kernel, dim3(M * 5 * nkv), dim3(128), 0, stream,
+        flat_kv, ptrs, cos_sin_swa, positions, kv_locs, k_stride_tok, v_stride_tok, M, nkv, eps, v_scale);
 }
-
 void capture_aux_slot(const uint16_t* resid, uint16_t* aux_cat, int slot_idx, int M, int H, hipStream_t stream) {
     hipLaunchKernelGGL(capture_aux_slot_kernel, dim3(M), dim3(256), 0, stream, resid, aux_cat, slot_idx, M, H);
 }
@@ -1274,6 +1477,22 @@ void tp4_p2p_allreduce_bf16(uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_
     (void)hipStreamSynchronize(streams[0]);
 }
 
+void gather_kv_tp4_to_dp4_bf16(
+    const uint16_t* const src_peers[4], uint16_t* dst_dp4,
+    const int32_t* slots, int count, int nkv_tp4, int head_dim, hipStream_t stream) {
+    if (count <= 0) return;
+    KvPeerPtrs p{{src_peers[0], src_peers[1], src_peers[2], src_peers[3]}};
+    hipLaunchKernelGGL(gather_kv_tp4_to_dp4_kernel, dim3(count), dim3(128), 0, stream,
+                       p, dst_dp4, slots, count, nkv_tp4, head_dim);
+}
+
+void scatter_kv_dp4_to_tp4_bf16(
+    const uint16_t* src_dp4, uint16_t* dst_tp4,
+    const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream) {
+    if (count <= 0) return;
+    hipLaunchKernelGGL(scatter_kv_dp4_to_tp4_kernel, dim3(count), dim3(128), 0, stream,
+                       src_dp4, dst_tp4, slots, count, dst_rank, nkv_tp4, head_dim);
+}
 __global__ void reset_ipc_flags_fast_kernel(
     uint8_t* mq_ipc, uint8_t* xo_ipc, uint8_t* dh_ipc, size_t dh_ipc_u32,
     uint32_t* dh_part, size_t dh_part_u32,

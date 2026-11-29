@@ -628,6 +628,94 @@ void test_http_server_e2e() {
     std::printf("  [PASS] test_http_server_e2e (health, chat JSON, reasoning, tools, SSE, /tokenize, 400 validation, metrics)\n");
 }
 
+void test_dp4_ep4_config_and_kv_state_invariants() {
+    // 1. Default config enables Dual-Topology DP4+EP4 hot-switch at bs >= 8
+    LaminarConfig cfg;
+    assert(cfg.enable_dp4_ep4 == true);
+    assert(cfg.dp4_ep4_min_bs == 8);
+
+    // 2. GenerationRequest starts unassigned with valid KV watermarks at 0
+    GenerationRequest req;
+    assert(req.dp_rank == -1);
+    assert(req.tp4_kv_valid_len == 0);
+    assert(req.dp4_kv_valid_len == 0);
+
+    // 3. Verify scheduler invokes on_request_finished() before committing radix prefix cache
+    class FinishHookModel final : public ModelPackage {
+    public:
+        FinishHookModel() { eos_.insert(0); }
+        std::string model_type() const override { return "hook_test"; }
+        int vocab_size() const override { return 256; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        void load() override {}
+        std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
+            return std::make_unique<ThinkTagReasoningParser>();
+        }
+        std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
+            return std::make_unique<MiMoToolCallParser>();
+        }
+        std::vector<int32_t> encode_text(std::string_view text) const override {
+            std::vector<int32_t> ids;
+            for (unsigned char c : text) if (c != 0) ids.push_back(c);
+            return ids;
+        }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+            std::string s;
+            for (int32_t id : ids) if (id > 0 && id < 256) s.push_back(static_cast<char>(id));
+            return s;
+        }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override { return {}; }
+        StepOutput prefill_chunk(GenerationRequest& r, int, int chunk_end, bool is_last, bool) override {
+            r.tp4_kv_valid_len = chunk_end;
+            StepOutput o;
+            if (is_last) { o.next_token_ids = {'O'}; o.accepted_count = 1; }
+            return o;
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>& reqs) override {
+            std::unordered_map<std::string, StepOutput> out;
+            for (auto* r : reqs) {
+                r->dp_rank = 2;
+                r->dp4_kv_valid_len = r->total_len();
+                StepOutput o;
+                o.next_token_ids = {0};
+                o.accepted_count = 1;
+                out.emplace(r->request_id, std::move(o));
+            }
+            return out;
+        }
+        void on_request_finished(GenerationRequest& r) override {
+            if (r.dp_rank >= 0 && r.tp4_kv_valid_len < r.dp4_kv_valid_len) {
+                r.tp4_kv_valid_len = r.dp4_kv_valid_len;
+                ++finish_syncs;
+            }
+        }
+        int finish_syncs = 0;
+    private:
+        std::unordered_set<int32_t> eos_;
+    };
+
+    LaminarConfig scfg;
+    scfg.kv_pool_tokens = 1024;
+    scfg.max_num_seqs = 128;
+    FinishHookModel fmodel;
+    LaminarScheduler sched(scfg, fmodel);
+    sched.start();
+    auto greq = std::make_shared<GenerationRequest>();
+    greq->request_id = "dp4-hook-1";
+    greq->prompt_token_ids = {'h', 'i'};
+    greq->sampling.max_tokens = 8;
+    greq->parse_chat = false;
+    std::atomic<bool> done{false};
+    greq->on_delta = [&](const EngineOutputDelta&, bool is_done) { if (is_done) done.store(true); };
+    sched.submit(greq);
+    for (int i = 0; i < 200 && !done.load(); ++i) ::usleep(10000);
+    assert(done.load());
+    assert(fmodel.finish_syncs == 1);
+    assert(greq->tp4_kv_valid_len == greq->dp4_kv_valid_len);
+    sched.stop();
+    std::printf("  [PASS] test_dp4_ep4_config_and_kv_state_invariants (config, KV watermarks, on_request_finished sync)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -638,6 +726,7 @@ int main() {
     test_hybrid_cpu_kv_and_tandem_state_and_swa();
     test_tokenizer_and_media();
     test_http_server_e2e();
+    test_dp4_ep4_config_and_kv_state_invariants();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

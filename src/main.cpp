@@ -44,10 +44,13 @@ void print_usage() {
         "  --cpu-state-cache-mb <MB>     Overlapped CPU state cache in MiB (default: 512, 0=off)\n"
         "  --disable-prefix-cache        Disable GPU+CPU radix prefix caching\n"
         "  --max-seq-len <N>             Max sequence length (default: 32768)\n"
-        "  --max-num-seqs <N>            Max concurrent sequences (default: 32)\n"
+        "  --max-num-seqs <N>            Max concurrent sequences (default: 64, up to 256 with DP4+EP4)\n"
         "  --prefill-slice-layers <N>    Mode 2 layers per prefill slice while decode active (default: 8)\n"
-        "  --prefill-chunk-size <N>      Prefill chunk size in tokens (default: 512)\n"
-        "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 1)\n"
+        "  --prefill-chunk-size <N>      Prefill chunk size in tokens (default: 16384)\n"
+        "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 4)\n"
+        "  --enable-dp4-ep4              Enable Dual-Topology TP4 <-> DP4+EP4 hot-switch (default: on)\n"
+        "  --disable-dp4-ep4             Disable DP4+EP4 throughput plane (TP4 only)\n"
+        "  --dp4-ep4-min-bs <N>          Batch size threshold to hot-switch to DP4+EP4 (default: 8)\n"
         "  --api-key <KEY>               Optional Bearer API key\n"
         "  --disable-dflash              Disable DFlash speculative AQL burst\n"
         "  --disable-multimodal          Disable vision + audio encoders\n"
@@ -111,6 +114,9 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-slice-layers") cfg.prefill_slice_layers = std::stoi(need_val("--prefill-slice-layers"));
         else if (a == "--prefill-chunk-size") cfg.prefill_chunk_size = std::stoi(need_val("--prefill-chunk-size"));
         else if (a == "--spec-burst-steps") cfg.spec_burst_steps = std::stoi(need_val("--spec-burst-steps"));
+        else if (a == "--enable-dp4-ep4") cfg.enable_dp4_ep4 = true;
+        else if (a == "--disable-dp4-ep4") cfg.enable_dp4_ep4 = false;
+        else if (a == "--dp4-ep4-min-bs") cfg.dp4_ep4_min_bs = std::stoi(need_val("--dp4-ep4-min-bs"));
         else if (a == "--api-key") cfg.api_key = need_val("--api-key");
         else if (a == "--disable-dflash") cfg.enable_dflash = false;
         else if (a == "--disable-multimodal") cfg.enable_multimodal = false;
