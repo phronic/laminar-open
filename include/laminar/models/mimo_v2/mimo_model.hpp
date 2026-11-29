@@ -9,6 +9,7 @@
 #include "laminar/runtime/aql_runtime.hpp"
 #include "laminar/runtime/lam_cache.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
+#include "laminar/runtime/gpu_ops.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -99,6 +100,14 @@ public:
 
     std::unordered_map<std::string, StepOutput> spec_decode_batch(
         const std::vector<GenerationRequest*>& reqs) override;
+    std::unordered_map<std::string, StepOutput> spec_decode_batch_burst(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps) override;
+    bool spec_decode_batch_launch_async(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps) override;
+    std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override;
+    bool spec_decode_batch_continue_async(int burst_steps) override;
+    bool has_inflight_batch() const override { return inflight_batch_.active; }
+    bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const override;
     std::unordered_map<std::string, StepOutput> decode_step(
         const std::vector<GenerationRequest*>& reqs) override;
 
@@ -400,6 +409,20 @@ private:
         int64_t* batch_df_pos = nullptr;       // [512]
         int64_t* batch_df_loc = nullptr;       // [512]
         int32_t* batch_df_loc_i32 = nullptr;   // [512]
+        // Persistent GPU-Resident Batched Engine state (bs=1..64, zero per-step H2D page table copies!)
+        int32_t* br_req_to_token = nullptr;      // [64, max_pos_] persistent GPU page table
+        int32_t* br_prefix_lens = nullptr;       // [64] GPU-resident prefix lengths
+        int32_t* br_swa_ring_bases = nullptr;    // [64] SWA ring base per slot (>=0 active ring, -1 monolithic)
+        int32_t* br_cand_tokens = nullptr;       // [64, 8] GPU-resident candidate block tokens
+        gpu::GpuSamplingParam* br_sp = nullptr;  // [64] GPU-resident sampling params + Philox RNG state
+        int32_t* br_active_b = nullptr;          // [1] active real batch size B
+        int32_t* br_step_idx = nullptr;          // [1] burst step index 0..MAX_BURST-1
+        uint8_t* br_ipc_buf = nullptr;           // xGMI IPC buffer for tp4_verify_reject_advance + tp4_draft_post_advance
+        uint32_t* br_ctl = nullptr;              // [64] epoch ctl for br_ipc_buf
+        int32_t* br_ring_acc_lens = nullptr;     // [8 * 64] GPU output ring (rank 0)
+        int32_t* br_ring_tokens = nullptr;       // [8 * 64 * 8] GPU output ring (rank 0)
+        int32_t* br_final_drafts = nullptr;      // [64 * 7] GPU final drafts (rank 0)
+        hipEvent_t br_done_ev = nullptr;         // Completion event for async shadow streaming
     };
 
     void build_weight_arena_layout(rt::LamArenaLayout& layout, bool with_dflash) const;
@@ -443,6 +466,9 @@ private:
     int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
     void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
     void capture_or_launch_draft_graph(int B, int draft_block_size);
+    void capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode);
+    void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs);
+    void invalidate_gpu_resident_batch_state();
     void run_dflash_draft_batch(
         const std::vector<GenerationRequest*>& reqs,
         const std::vector<int32_t>& bonus_tokens,
@@ -500,6 +526,7 @@ private:
     void* dh_ipc_ptrs_[4]{};
     void* vdh_ipc_ptrs_[4]{};
     uint8_t* pfar_ipc_ptrs_[4]{};
+    uint8_t* br_ipc_ptrs_[4]{};
     // Per-bucket HIP Graph cache for bs=2..64 target verify + 5L DFlash (zero CPU launch overhead!)
     struct BatchGraphSlot {
         bool captured = false;
@@ -508,6 +535,57 @@ private:
     };
     std::unordered_map<int, BatchGraphSlot> verify_graphs_;
     std::unordered_map<int, BatchGraphSlot> draft_graphs_;
+    std::unordered_map<int, BatchGraphSlot> mega_step_graphs_;
+
+    // Pinned host staging & output buffers (zero pageable hipMemcpyAsync!)
+    static constexpr int MAX_GPU_BURST = 8;
+    struct PinnedBatchHostBuf {
+        int32_t* prefix_lens = nullptr;      // [64]
+        int32_t* swa_ring_bases = nullptr;   // [64]
+        int32_t* cand_tokens = nullptr;      // [64 * 8]
+        gpu::GpuSamplingParam* sp = nullptr; // [64]
+        int32_t* active_b = nullptr;         // [1]
+        int32_t* step_zero = nullptr;        // [1]
+        int32_t* slot_stage = nullptr;       // [4 * max_pos_] pinned scratch for zero-sync batched KV slot uploads
+        size_t slot_stage_cap = 0;
+        int32_t* ring_acc_lens = nullptr;    // [MAX_GPU_BURST * 64]
+        int32_t* ring_tokens = nullptr;      // [MAX_GPU_BURST * 64 * 8]
+        int32_t* final_drafts = nullptr;     // [64 * 7]
+    } pinned_batch_;
+
+    // Persistent host-side mirror tracking what is currently resident in GPU slots [0..63]
+    struct ResidentSlotMeta {
+        std::string request_id;
+        int uploaded_kv_slots = 0;   // Number of kv_slot_ids entries already synced into br_req_to_token[b]
+        int expected_prefix_len = -1;
+        int32_t expected_last_tok = -1;
+        uint32_t rng_key0 = 0;
+        uint32_t rng_key1 = 0;
+        uint32_t rng_ctr = 0;
+        bool gpu_synced = false;     // True if GPU prefix_lens/cand_tokens/sp already match this request!
+    };
+    ResidentSlotMeta resident_slots_[64];
+    int resident_active_b_ = 0;
+    uint64_t next_rng_stream_id_ = 1;
+
+    // State of an in-flight async GPU-resident batch (for 1-step-ahead shadow streaming in scheduler)
+    struct InflightBatch {
+        bool active = false;
+        int B = 0;
+        int B_pad = 0;
+        int burst_steps = 0;
+        int block_size = 8;
+        int head_mode = 1;
+        std::vector<std::string> req_ids;
+        std::vector<int> start_prefix_lens;
+        std::chrono::steady_clock::time_point t0;
+        std::vector<int> last_end_prefix_lens;
+        int last_B = 0;
+        int last_B_pad = 0;
+        int last_head_mode = 1;
+        int last_block_size = 8;
+        std::vector<std::string> last_req_ids;
+    } inflight_batch_;
     int max_pos_ = 32768;
     bool has_dflash_ = false;
     bool express_ready_ = false;

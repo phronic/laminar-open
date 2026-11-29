@@ -113,6 +113,45 @@ public:
         return decode_step(reqs);
     }
 
+    /// Optional multi-step GPU-resident batched speculative decode (bs=1..64, greedy & stochastic).
+    /// Runs up to `burst_steps` consecutive Verify -> GPU Reject -> Materialize -> Draft steps
+    /// inside a single unbroken 4-GPU Mega-Graph with zero CPU sync between steps.
+    virtual std::unordered_map<std::string, StepOutput> spec_decode_batch_burst(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps) {
+        (void)burst_steps;
+        return spec_decode_batch(reqs);
+    }
+
+    /// Async 1-step-ahead shadow streaming interface for continuous zero-CPU-bubble overlap:
+    /// Launch `burst_steps` of GPU-resident batched decode asynchronously (returns immediately after
+    /// GPU graph launch; returns false if fallback to synchronous path is required, e.g. penalties).
+    virtual bool spec_decode_batch_launch_async(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps) {
+        (void)reqs; (void)burst_steps;
+        return false;
+    }
+
+    /// Launch the next GPU-resident step IMMEDIATELY after `spec_decode_batch_collect_async()` when
+    /// the exact same active batch continues without joins/leaves/reallocs — skips host metadata check
+    /// and lets CPU detokenize + emit SSE for step `t` WHILE GPU executes step `t+1`!
+    virtual bool spec_decode_batch_continue_async(int burst_steps) {
+        (void)burst_steps;
+        return false;
+    }
+    /// Synchronize and collect results of the in-flight `spec_decode_batch_launch_async` call.
+    virtual std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() {
+        return {};
+    }
+
+    /// Check whether a GPU-resident async batch is currently in flight.
+    virtual bool has_inflight_batch() const { return false; }
+
+    /// Returns true if this model supports fast GPU-resident batched decode for `reqs` (no penalties).
+    virtual bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const {
+        (void)reqs;
+        return false;
+    }
+
     /// Run one autoregressive decode step across a batch of active requests.
     virtual std::unordered_map<std::string, StepOutput> decode_step(
         const std::vector<GenerationRequest*>& reqs) = 0;

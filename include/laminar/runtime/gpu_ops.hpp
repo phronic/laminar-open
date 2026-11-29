@@ -203,6 +203,17 @@ void shard_topk64_lse_f32(
     int32_t* out_ids,             // [M, 64] global token IDs
     float* out_stats,             // [M, 4]: [shard_max, shard_sum_exp, draft_scaled_logit, has_draft]
     hipStream_t stream);
+void shard_topk64_lse_bf16(
+    const uint16_t* logits_shard, // [M, shard_rows] BF16
+    const float* inv_temps,       // [M] FP32
+    const int32_t* draft_toks,    // [M] global token ID to probe (-1 if none)
+    int shard_offset,
+    int shard_rows,
+    int M,
+    float* out_vals,              // [M, 64] FP32
+    int32_t* out_ids,             // [M, 64]
+    float* out_stats,             // [M, 4]
+    hipStream_t stream);
 // 17. Fast GPU TopK-8 MoE down-slot reduction [M, 8, H] -> [M, H] (for persistent_layer_m8/m16 final layer L47!)
 void moe_topk8_reduce_bf16(
     const uint16_t* down, const int32_t* ids, uint16_t* out,
@@ -215,6 +226,132 @@ void shard_argmax_bf16(
     const uint16_t* logits_shard, int shard_offset, int shard_rows, int M,
     float* out_vals, int32_t* out_ids, hipStream_t stream);
 
+
+// ---------------------------------------------------------------------------
+// Zero-CPU GPU-Resident Batched Speculative Engine (bs=1..64, Greedy & Stochastic)
+// ---------------------------------------------------------------------------
+struct alignas(16) GpuSamplingParam {
+    float inv_temp;     // 1.0f / max(temperature, 1e-5f)
+    float top_p;        // (0, 1]
+    float min_p;        // [0, 1]
+    int32_t top_k;      // <=0 means disabled
+    uint32_t rng_key0;  // Philox4x32 key low
+    uint32_t rng_key1;  // Philox4x32 key high
+    uint32_t rng_ctr;   // Philox4x32 monotonic counter (incremented on GPU each step)
+    uint32_t flags;     // bit0=is_greedy, bit1=has_draft, bit2=active
+};
+static_assert(sizeof(GpuSamplingParam) == 32, "GpuSamplingParam must be 32 bytes");
+
+// IPC byte size per GPU for tp4_verify_reject_advance / tp4_draft_post_advance (2 parity banks x 4 ranks)
+size_t batch_verify_ipc_bytes();
+
+// Build all target-verify metadata buffers on GPU from persistent GPU-resident page table & batch state.
+void batch_build_verify_inputs_gpu(
+    const int32_t* req_to_token,     // [64, max_pos_stride]
+    int max_pos_stride,
+    const int32_t* prefix_lens,      // [64]
+    const int32_t* cand_tokens,      // [64, 8]
+    const GpuSamplingParam* sp,      // [64]
+    const int32_t* active_b_ptr,     // [1] real active batch size B <= B_pad
+    int B_pad,
+    int block_size,                  // dynamic W in [2..8]
+    int sliding_window,
+    const int32_t* swa_ring_bases,   // [64] >=0 ring base else -1 monolithic (nullptr -> monolithic)
+    int swa_ring_stride,
+    int64_t* dyn_tok_ids,            // [B_pad * W]
+    int64_t* dyn_pos,                // [B_pad * W]
+    int64_t* dyn_loc,                // [B_pad * W]
+    int32_t* dyn_loc_i32,            // [B_pad * W]
+    int64_t* dyn_swa_loc,            // [B_pad * W] (may be nullptr if monolithic)
+    int32_t* dyn_swa_loc_i32,        // [B_pad * W] (may be nullptr if monolithic)
+    int32_t* dyn_kv_slots,           // flattened
+    int32_t* dyn_kv_offsets,         // [B_pad + 1]
+    int32_t* dyn_swa_slots,          // flattened
+    int32_t* dyn_swa_offsets,        // [B_pad + 1]
+    int32_t* dyn_q_offsets,          // [B_pad + 1]
+    float* stoch_inv_t,              // [B_pad * W]
+    int32_t* stoch_draft_toks,       // [B_pad * W]
+    hipStream_t stream);
+
+// Cross-GPU TP4 Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + DFlash Context Prep (single launch!).
+// head_mode: 1 = greedy (if M_pad<=64 reads pre-reduced pred_ids_i64; else xGMI reduces shard_argmax_vals/ids),
+//            2 = stochastic (xGMI reduces shard top-64 + exact LSE + dtok_logit, runs Philox4x32 rejection sampling).
+void tp4_verify_reject_advance_gpu(
+    uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
+    uint32_t* ctl,                   // [64]: ctl[0]=epoch (init 1), ctl[1]=done_cnt
+    int rank,
+    int B_pad,
+    int block_size,                  // dynamic W in [2..8]
+    int head_mode,                   // 1=greedy, 2=stochastic
+    const int32_t* active_b_ptr,     // [1]
+    const int64_t* pred_ids_i64,     // [M_pad] (used when head_mode==1 && M_pad<=64)
+    const float* argmax_vals,        // [M_pad] (used when head_mode==1 && M_pad>64)
+    const int32_t* argmax_ids,       // [M_pad] (used when head_mode==1 && M_pad>64)
+    const float* stoch_top_vals,     // [M_pad * 64] (used when head_mode==2)
+    const int32_t* stoch_top_ids,    // [M_pad * 64] (used when head_mode==2)
+    const float* stoch_stats,        // [M_pad * 4]  (used when head_mode==2)
+    const int32_t* req_to_token,     // [64, max_pos_stride]
+    int max_pos_stride,
+    int32_t* prefix_lens,            // [64] in/out
+    int32_t* cand_tokens,            // [64, 8] in/out (cand_tokens[b*8+0] updated to bonus!)
+    GpuSamplingParam* sp,            // [64] in/out (rng_ctr incremented)
+    int64_t* out_ctx_pos,            // [B_pad * W] (written to dyn_pos for materialize_dflash_ctx_kv)
+    int64_t* out_ctx_loc,            // [B_pad * W] (written to dyn_loc; -1 for unaccepted!)
+    int64_t* out_df_pos,             // [B_pad * W]
+    int64_t* out_df_loc,             // [B_pad * W]
+    int32_t* out_df_loc_i32,         // [B_pad * W]
+    int32_t* out_df_sel_idx,         // [B_pad * (W-1)]
+    const int32_t* step_idx_ptr,     // [1] burst step index 0..MAX_BURST-1 (rank 0 output ring)
+    int32_t* out_ring_acc_lens,      // [MAX_BURST * 64] (non-null on rank 0)
+    int32_t* out_ring_tokens,        // [MAX_BURST * 64 * 8] (non-null on rank 0)
+    hipStream_t stream);
+
+// Build 5L DFlash Draft inputs on GPU right after materialize_dflash_ctx_kv.
+void batch_build_draft_inputs_gpu(
+    const int32_t* req_to_token,     // [64, max_pos_stride]
+    int max_pos_stride,
+    const int32_t* prefix_lens,      // [64] (already advanced by verify!)
+    const int32_t* cand_tokens,      // [64, 8] (slot 0 holds bonus token!)
+    const int32_t* active_b_ptr,     // [1]
+    int B_pad,
+    int block_size,                  // dynamic W in [2..8]
+    int64_t mask_token_id,
+    int64_t* dyn_tok_ids,            // [B_pad * W]
+    int32_t* dyn_kv_slots,           // flattened prefix KV slots for DFlash
+    int32_t* dyn_kv_offsets,         // [B_pad + 1]
+    int32_t* dyn_q_offsets,          // [B_pad + 1]
+    hipStream_t stream);
+
+// Cross-GPU TP4 Post-Draft argmax merge + update cand_tokens[b, 1..W-1] + advance burst step counter.
+void tp4_draft_post_advance_gpu(
+    uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
+    uint32_t* ctl,                   // [64]: ctl[0]=epoch (init 1), ctl[1]=done_cnt
+    int rank,
+    int B_pad,
+    int block_size,                  // dynamic W in [2..8]
+    bool use_pre_reduced_i64,        // true when B_pad*(W-1) <= 96 (uses draft_next_i64), false -> xGMI merge argmax_vals/ids
+    const int32_t* active_b_ptr,     // [1]
+    const int64_t* draft_next_i64,   // [B_pad * (W-1)]
+    const float* argmax_vals,        // [B_pad * W]
+    const int32_t* argmax_ids,       // [B_pad * W]
+    int32_t* cand_tokens,            // [64, 8] in/out (updates slots 1..W-1!)
+    GpuSamplingParam* sp,            // [64] in/out (sets has_draft bit)
+    int32_t* step_idx_ptr,           // [1] incremented on all ranks (or rank 0)
+    int32_t* out_final_drafts,       // [64 * 7] (non-null on rank 0)
+    hipStream_t stream);
+
+// Single-GPU unit-test wrapper for exact Philox4x32 + top-k/min-p/top-p rejection sampling & greedy chain walk.
+void test_gpu_verify_sampler_single_gpu(
+    int B,
+    int head_mode,
+    const float* top_vals_4x,        // [4, B*8, 64]
+    const int32_t* top_ids_4x,       // [4, B*8, 64]
+    const float* stats_4x,           // [4, B*8, 4]
+    const int32_t* cand_tokens_in,   // [B, 8]
+    GpuSamplingParam* sp_inout,      // [B]
+    int32_t* out_acc_lens,           // [B]
+    int32_t* out_tokens,             // [B, 8]
+    hipStream_t stream);
 // Vision & Audio multimodal GPU helpers
 void vision_conv3d_patch_embed(
     const float* flat_patches, const uint16_t* weight, uint16_t* out,

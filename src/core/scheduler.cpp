@@ -439,7 +439,9 @@ bool LaminarScheduler::step_once() {
                     reqs_raw.push_back(it->second.req.get());
                 }
             }
-            int extra_reserve = std::max(64, max_blk_reserve * (std::clamp(cfg_.spec_burst_steps, 1, 8) + 2));
+            // Reserve generous KV headroom (up to 256 tokens ahead, capped by remaining max_tokens + 16)
+            // so GPU-resident page tables stay untouched across many consecutive shadow-streamed steps!
+            int extra_reserve = std::max(128, max_blk_reserve * (std::clamp(cfg_.spec_burst_steps, 1, 8) + 2));
             std::vector<GenerationRequest*> runnable_raw;
             runnable_raw.reserve(reqs_raw.size());
             for (auto* r : reqs_raw) {
@@ -447,12 +449,17 @@ bool LaminarScheduler::step_once() {
                     finalize_request_locked(r->request_id, FinishReason::Length);
                     continue;
                 }
-                int need = std::min(cfg_.max_seq_len, r->total_len() + extra_reserve);
+                int rem_gen = std::max(16, r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size()) + 16);
+                int target_reserve = std::min(std::max(extra_reserve, 256), rem_gen);
+                int need = std::min(cfg_.max_seq_len, r->total_len() + target_reserve);
                 int cur = static_cast<int>(r->kv_slot_ids.size());
-                if (cur < need) {
+                if (cur < r->total_len() + 32) {
                     int delta = need - cur;
-                    if (kv_.available_slots() >= delta) {
+                    if (delta > 0 && kv_.available_slots() >= delta) {
                         auto extra = kv_.extend_request(r->request_id, delta);
+                        r->kv_slot_ids.insert(r->kv_slot_ids.end(), extra.begin(), extra.end());
+                    } else if (cur < r->total_len() + 16 && kv_.available_slots() >= (r->total_len() + 16 - cur)) {
+                        auto extra = kv_.extend_request(r->request_id, r->total_len() + 16 - cur);
                         r->kv_slot_ids.insert(r->kv_slot_ids.end(), extra.begin(), extra.end());
                     } else if (cur <= r->total_len()) {
                         // Tight KV pool: finish this single request gracefully rather than crashing all active reqs!
@@ -468,10 +475,18 @@ bool LaminarScheduler::step_once() {
         }
         if (reqs_raw.empty()) return true;
 
-        // 1) Solo greedy + DFlash -> Zero-CU 4-GPU AQL Packet Switch Multi-Step Burst (3.25 ms/step!)
-        // 2) Batched bs=2..16 OR non-greedy (temp>0/top-p/top-k) + DFlash -> Fused Batched DFlash
-        //    Speculative Verify + Stochastic Rejection Sampling!
-        if (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() && model_.supports_dflash()) {
+        // 1) Solo greedy (no penalties) + DFlash -> Zero-CU 4-GPU AQL Packet Switch Multi-Step Burst
+        // 2) Solo non-greedy OR Batched bs=2..64 (greedy & stochastic, no penalties) ->
+        //    Zero-CPU GPU-Resident Mega-Graph Multi-Step Burst + 1-Step-Ahead Async Shadow Streaming!
+        //    (CPU detokenizes & emits SSE for step t WHILE GPU executes step t+1!)
+        const bool solo_greedy_aql =
+            (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
+             reqs_raw[0]->sampling.repetition_penalty == 1.0f &&
+             reqs_raw[0]->sampling.presence_penalty == 0.0f &&
+             reqs_raw[0]->sampling.frequency_penalty == 0.0f &&
+             model_.supports_dflash());
+
+        if (solo_greedy_aql) {
             auto* req = reqs_raw[0];
             int burst = std::clamp(cfg_.spec_burst_steps, 1, 4);
             if (has_prefill) burst = 1;  // Fine preemption cadence when bulk prefill is active
@@ -484,13 +499,114 @@ bool LaminarScheduler::step_once() {
             }
             handle_new_tokens(req->request_id, out);
         } else if (model_.supports_dflash() && reqs_raw.size() <= 64) {
-            auto outputs = model_.spec_decode_batch(reqs_raw);
-            for (const auto& [rid, out] : outputs) {
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    last_decode_step_ms_ = out.step_ms;
+            auto compute_safe_burst = [&](const std::vector<GenerationRequest*>& batch, bool prefill_pending) -> int {
+                if (prefill_pending) return 1;
+                int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
+                int target = (batch.size() == 1) ? max_b : std::min(max_b, 2);
+                int min_rem = 1000000;
+                for (auto* r : batch) {
+                    int rem = r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size());
+                    min_rem = std::min(min_rem, rem);
+                    int kv_headroom = static_cast<int>(r->kv_slot_ids.size()) - (r->total_len() - 1);
+                    int max_by_kv = std::max(1, (kv_headroom / 8) - 1);
+                    target = std::min(target, max_by_kv);
                 }
-                handle_new_tokens(rid, out);
+                int max_by_rem = std::max(1, min_rem / 8);
+                return std::clamp(std::min(target, max_by_rem), 1, max_b);
+            };
+
+            if (model_.supports_gpu_resident_batch(reqs_raw)) {
+                // Drain an unbroken async shadow-streamed loop while the batch stays stable!
+                int burst = compute_safe_burst(reqs_raw, has_prefill);
+                if (model_.spec_decode_batch_launch_async(reqs_raw, burst)) {
+                    constexpr int kMaxShadowRounds = 32;
+                    for (int round = 0; round < kMaxShadowRounds; ++round) {
+                        auto outputs = model_.spec_decode_batch_collect_async();
+
+                        // Decide BEFORE detokenizing/emitting SSE whether we can immediately launch
+                        // step t+1 on GPU so CPU detokenization & SSE emission overlap 100% with GPU!
+                        bool can_shadow_continue = false;
+                        int next_burst = 1;
+                        if (!stop_.load() && round + 1 < kMaxShadowRounds) {
+                            bool has_new_work = false;
+                            {
+                                std::lock_guard<std::mutex> lk(mu_);
+                                has_new_work = !waiting_.empty() || !prefilling_.empty();
+                            }
+                            if (!has_new_work) {
+                                const auto& model_eos = model_.eos_token_ids();
+                                bool all_will_continue = true;
+                                int min_rem_after = 1000000;
+                                for (auto* r : reqs_raw) {
+                                    if (r->aborted.load()) { all_will_continue = false; break; }
+                                    auto oit = outputs.find(r->request_id);
+                                    if (oit == outputs.end()) { all_will_continue = false; break; }
+                                    const auto& toks = oit->second.next_token_ids;
+                                    // If stop strings are configured, don't speculate past this step before checking text
+                                    if (!r->sampling.stop.empty()) { all_will_continue = false; break; }
+                                    int cur_out = static_cast<int>(r->output_token_ids.size());
+                                    for (int32_t tid : toks) {
+                                        if (!r->sampling.ignore_eos) {
+                                            if (model_eos.count(tid)) { all_will_continue = false; break; }
+                                            for (int32_t s : r->sampling.stop_token_ids) {
+                                                if (s == tid) { all_will_continue = false; break; }
+                                            }
+                                            if (!all_will_continue) break;
+                                        }
+                                        ++cur_out;
+                                        if (cur_out >= r->sampling.max_tokens) { all_will_continue = false; break; }
+                                    }
+                                    if (!all_will_continue) break;
+                                    int rem_after = r->sampling.max_tokens - cur_out;
+                                    int total_after = r->prompt_len() + cur_out;
+                                    if (total_after >= cfg_.max_seq_len) { all_will_continue = false; break; }
+                                    min_rem_after = std::min(min_rem_after, rem_after);
+                                    // Require enough KV slots already uploaded for next step + safety margin
+                                    if (static_cast<int>(r->kv_slot_ids.size()) < total_after + 16) {
+                                        all_will_continue = false; break;
+                                    }
+                                }
+                                if (all_will_continue) {
+                                    int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
+                                    int tgt = (reqs_raw.size() == 1) ? max_b : std::min(max_b, 2);
+                                    int max_by_rem = std::max(1, min_rem_after / 8);
+                                    next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
+                                    can_shadow_continue = model_.spec_decode_batch_continue_async(next_burst);
+                                }
+                            }
+                        }
+
+                        // While GPU is ALREADY executing step t+1, CPU detokenizes, parses reasoning/tools,
+                        // and flushes SSE deltas for step t across all B requests!
+                        for (const auto& [rid, out] : outputs) {
+                            {
+                                std::lock_guard<std::mutex> lk(mu_);
+                                last_decode_step_ms_ = out.step_ms;
+                            }
+                            handle_new_tokens(rid, out);
+                        }
+
+                        if (!can_shadow_continue) break;
+                    }
+                } else {
+                    auto outputs = model_.spec_decode_batch(reqs_raw);
+                    for (const auto& [rid, out] : outputs) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            last_decode_step_ms_ = out.step_ms;
+                        }
+                        handle_new_tokens(rid, out);
+                    }
+                }
+            } else {
+                auto outputs = model_.spec_decode_batch(reqs_raw);
+                for (const auto& [rid, out] : outputs) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        last_decode_step_ms_ = out.step_ms;
+                    }
+                    handle_new_tokens(rid, out);
+                }
             }
         } else {
             auto outputs = model_.decode_step(reqs_raw);
