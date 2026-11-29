@@ -64,6 +64,21 @@ void paged_attention_bf16(
     float sm_scale,
     hipStream_t stream,
     int total_q = -1);             // Pass M directly to avoid host readback / stream sync!
+void paged_attention_fp8_fnuz(
+    const uint16_t* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int32_t* kv_slots,
+    const int32_t* kv_offsets,
+    const int32_t* q_offsets,
+    const uint16_t* sinks,
+    uint16_t* out,
+    int bs, int nq, int nkv, int head_dim, int v_dim,
+    int sliding_window,
+    float sm_scale,
+    float k_scale, float v_scale,
+    hipStream_t stream,
+    int total_q = -1);
 
 // Exact MiMo MoE router top-8 selection (sigmoid + e_score_correction_bias + normalized topk probs)
 // logits_f32: [M, E], bias_f32: [E] -> out_ids: [M, topk] int32, out_tw: [M, topk] fp32
@@ -152,7 +167,17 @@ void gather_kv_contiguous_bf16(
     const int32_t* kv_slots,
     uint16_t* k_contig, uint16_t* v_contig,
     int total_kv, int nkv, int head_dim, int v_dim,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* dst_indices = nullptr);
+// Fast GPU FP8 E4M3FNUZ KV gather + native v_cvt_pk_f32_fp8 dequant into contiguous BF16 [total_kv, nkv, D]
+void gather_kv_contiguous_fp8_fnuz_to_bf16(
+    const uint8_t* k_cache, const uint8_t* v_cache,
+    const int32_t* kv_slots,
+    uint16_t* k_contig, uint16_t* v_contig,
+    int total_kv, int nkv, int head_dim, int v_dim,
+    float k_scale, float v_scale,
+    hipStream_t stream,
+    const int32_t* dst_indices = nullptr);
 // 16. GPU-side per-shard Top-K (K=64) + exact full-shard (max, sum_exp) + draft-token logit extraction
 //     Eliminates 300 MB PCIe D2H logits copy on non-greedy batched DFlash (bs=1..64: 360ms -> ~36ms, 10x faster!).
 void shard_topk64_lse_f32(

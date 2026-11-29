@@ -44,6 +44,7 @@ public:
     bool supports_audio() const override { return mm_enc_ && mm_enc_->has_audio(); }
     ModelCacheSpec cache_spec() const override;
     std::shared_ptr<KVTransferBackend> kv_transfer_backend() const override { return kv_xfer_; }
+    std::shared_ptr<StateTransferBackend> state_transfer_backend() const override { return swa_state_xfer_; }
 
     void load() override;
 
@@ -267,14 +268,13 @@ private:
         float* df_flat_kv_fp8_s = nullptr;   // [2560]
         std::vector<DraftLayerWeights> df_layers;
 
-        // KV cache slabs
-        uint16_t* k_full[9]{};
-        uint16_t* v_full[9]{};
-        uint16_t* k_swa[39]{};
-        uint16_t* v_swa[39]{};
+        // KV cache slabs (void* because target KV may be BF16 uint16_t* or FP8 E4M3FNUZ uint8_t*!)
+        void* k_full[9]{};
+        void* v_full[9]{};
+        void* k_swa[39]{};
+        void* v_swa[39]{};
         uint16_t* df_k[5]{};
         uint16_t* df_v[5]{};
-
         // Express AQL solo bs=1 metadata buffers
         int32_t* req_to_token = nullptr;
         int64_t* req_pool_idx = nullptr;
@@ -290,6 +290,8 @@ private:
         int64_t* positions = nullptr;
         int64_t* locations = nullptr;
         int32_t* locations_i32 = nullptr;
+        int64_t* swa_locations = nullptr;    // [8] SWA circular ring write locations for Express AQL
+        int64_t* swa_ring_base = nullptr;    // [1] ring_slot * swa_ring_stride for Express AQL post-setup
         int64_t* df_pos = nullptr;
         int64_t* df_loc = nullptr;
         int32_t* df_loc_i32 = nullptr;
@@ -309,6 +311,11 @@ private:
         int64_t* dyn_tok_ids = nullptr;
         int64_t* dyn_pos = nullptr;
         int64_t* dyn_loc = nullptr;
+        int64_t* dyn_swa_loc = nullptr;      // [MAX_PREFILL_CHUNK] SWA ring write locations (or same as dyn_loc)
+        int32_t* dyn_swa_loc_i32 = nullptr;  // [MAX_PREFILL_CHUNK]
+        int32_t* pf_contig_idx = nullptr;    // [MAX_PREFILL_CHUNK] target row index in pf_k_contig/pf_v_contig
+        int32_t* pf_prefix_slots = nullptr;  // [max_pos_] cached prefix KV slots for partial FP8 gather
+        int32_t* pf_prefix_dst = nullptr;    // [max_pos_] target row index in pf_k_contig/pf_v_contig for cached prefix
         int32_t* dyn_kv_slots = nullptr;
         int32_t* dyn_kv_offsets = nullptr;
         int32_t* dyn_q_offsets = nullptr;
@@ -363,6 +370,7 @@ private:
         uint16_t* bulk_aux_save = nullptr;
         int64_t* bulk_pos_save = nullptr;
         int64_t* bulk_loc_save = nullptr;
+        int64_t* bulk_swa_loc_save = nullptr;
         // Batched DFlash buffers (supports up to bs=64 x 8 = 512 tokens!)
         int32_t* batch_df_sel_idx = nullptr;   // [512]
         int64_t* batch_df_next = nullptr;      // [512]
@@ -388,12 +396,21 @@ private:
     void run_prefill_2mb_overlapped(
         int M, int chunk_start, int chunk_end,
         const int32_t* kv_slots_host,
+        const int32_t* swa_slots_host,
         const LayerTransferHandle* h2d_handle,
         int bs = 1,
         const int32_t* q_offsets_host = nullptr,
         const int32_t* kv_offsets_host = nullptr,
         int max_q_len = 0,
-        int max_kv_len = 0);
+        int max_kv_len = 0,
+        const int32_t* swa_offsets_host = nullptr,
+        const int32_t* pf_contig_idx_host = nullptr,
+        const int32_t* pf_prefix_slots_host = nullptr,
+        const int32_t* pf_prefix_dst_host = nullptr,
+        int pf_prefix_count = 0,
+        const int32_t* pf_swa_prefix_slots_host = nullptr,
+        const int32_t* pf_swa_prefix_dst_host = nullptr,
+        int pf_swa_prefix_count = 0);
     void materialize_dflash_ctx_kv(int M, bool sync_after = true);
     void capture_or_launch_verify_graph(int B, int head_mode);
     void capture_or_launch_draft_graph(int B);
@@ -412,6 +429,8 @@ private:
     std::vector<int32_t> bulk_kv_slots_host_;
     int32_t bulk_kv_offs_[2]{0, 0};
     int32_t bulk_q_offs_[2]{0, 0};
+    std::vector<int32_t> bulk_swa_slots_host_;
+    int32_t bulk_swa_offs_[2]{0, 0};
 
     LaminarConfig cfg_;
     Json hf_cfg_;
@@ -422,6 +441,11 @@ private:
     int vocab_size_ = 152576;
     int sliding_window_ = 128;
     float v_scale_ = 0.707f;
+    bool kv_fp8_ = true;
+    bool swa_ring_pool_ = true;
+    int swa_ring_stride_ = 256;
+    int swa_ring_num_rings_ = 128;
+    int swa_total_slots_ = 0;
     int32_t image_token_id_ = 151655;
     int32_t video_token_id_ = 151656;
     int32_t audio_token_id_ = 151669;
@@ -434,6 +458,7 @@ private:
     std::unique_ptr<rt::AqlRuntime> aql_;
     std::unique_ptr<MiMoMultimodalEncoders> mm_enc_;
     std::shared_ptr<KVTransferBackend> kv_xfer_;
+    std::shared_ptr<StateTransferBackend> swa_state_xfer_;
     GpuState gpus_[4];
     void* mq_ipc_ptrs_[4]{};
     void* xo_ipc_ptrs_[4]{};

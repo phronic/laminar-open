@@ -79,6 +79,8 @@ struct ModelCacheSpec {
     bool has_full_attention = true;
     bool has_sliding_window = false;
     bool has_recurrent_state = false;
+    bool swa_ring_decoupled = false;   // SWA layers use fixed per-request circular ring (decoupled from kv_pool_tokens)
+    int swa_ring_stride = 256;         // Slots per request in SWA circular ring (>= sliding_window + 32)
     std::vector<KVSlabGroupSpec> kv_groups;
     std::vector<StateGroupSpec> state_groups;
 
@@ -376,6 +378,7 @@ private:
     int64_t cpu_hits_ = 0;
     int64_t commits_ = 0;
     int64_t evictions_ = 0;
+    std::unordered_set<int> known_ckpt_lens_;  // Exact lengths where checkpoints were committed (e.g. prompt_len-1, prompt_len)
 };
 
 // ============================================================================
@@ -407,6 +410,8 @@ struct KVCacheStats {
     int active_slots = 0;
     int cached_evictable_slots = 0;
     int swa_reclaimed_slots = 0;
+    bool swa_ring_decoupled = false;
+    int swa_ring_stride = 0;
     double prefix_hit_rate = 0.0;
     CpuKVCacheStats cpu_cache;
     StateCacheStats state_cache;

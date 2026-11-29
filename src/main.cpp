@@ -42,6 +42,10 @@ void print_usage() {
         "  --hicache-write-threshold <N> Hit-count threshold for selective offload (default: 2)\n"
         "  --state-pool-slots <N>        GPU state cache slots for hybrid recurrent models (default: 64)\n"
         "  --cpu-state-cache-mb <MB>     Overlapped CPU state cache in MiB (default: 512, 0=off)\n"
+        "  --swa-ring-pool               Enable SWA-128 circular ring-buffer decoupling (default: enabled)\n"
+        "  --disable-swa-ring-pool       Disable SWA ring pool (use legacy monolithic KV pool)\n"
+        "  --swa-ring-stride <N>         Slots per ring in SWA circular buffer (default: 256)\n"
+        "  --kv-cache-dtype <TYPE>       KV cache dtype: fp8 | bf16 (default: fp8)\n"
         "  --disable-prefix-cache        Disable GPU+CPU radix prefix caching\n"
         "  --max-seq-len <N>             Max sequence length (default: 32768)\n"
         "  --max-num-seqs <N>            Max concurrent sequences (default: 32)\n"
@@ -105,6 +109,10 @@ int main(int argc, char** argv) {
         else if (a == "--hicache-write-threshold") cfg.hicache_write_through_threshold = std::stoi(need_val("--hicache-write-threshold"));
         else if (a == "--state-pool-slots") cfg.state_pool_slots = std::stoi(need_val("--state-pool-slots"));
         else if (a == "--cpu-state-cache-mb") cfg.cpu_state_cache_mb = std::stoll(need_val("--cpu-state-cache-mb"));
+        else if (a == "--swa-ring-pool") cfg.swa_ring_pool = true;
+        else if (a == "--disable-swa-ring-pool") cfg.swa_ring_pool = false;
+        else if (a == "--swa-ring-stride") cfg.swa_ring_stride = std::stoi(need_val("--swa-ring-stride"));
+        else if (a == "--kv-cache-dtype") cfg.kv_cache_dtype = need_val("--kv-cache-dtype");
         else if (a == "--disable-prefix-cache") cfg.enable_prefix_cache = false;
         else if (a == "--max-seq-len") cfg.max_seq_len = std::stoi(need_val("--max-seq-len"));
         else if (a == "--max-num-seqs") cfg.max_num_seqs = std::stoi(need_val("--max-num-seqs"));

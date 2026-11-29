@@ -240,14 +240,32 @@ int TandemStateCacheManager::longest_cached_checkpoint_len(
     if (!enabled() || max_prefix_len <= 0 || prompt_token_ids.empty()) return 0;
     int lim = std::min<int>(max_prefix_len, static_cast<int>(prompt_token_ids.size()));
 
+    std::vector<int> probe_lens;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (gpu_ckpts_.empty() && cpu_ckpts_.empty()) return 0;
+        probe_lens.reserve(known_ckpt_lens_.size());
+        for (int l : known_ckpt_lens_) {
+            if (l > 0 && l <= lim) probe_lens.push_back(l);
+        }
+    }
+    if (probe_lens.empty()) return 0;
+    std::sort(probe_lens.begin(), probe_lens.end());
+
     std::vector<std::pair<int, uint64_t>> candidates;
+    candidates.reserve(probe_lens.size());
     uint64_t h = 0x57a7ecac4e123456ULL;
     int pos = 0;
-    while (pos < lim) {
-        int next = std::min(lim, pos + checkpoint_stride_);
-        h = hash_prefix_block(h, prompt_token_ids.data() + pos, static_cast<size_t>(next - pos));
-        candidates.emplace_back(next, h);
-        pos = next;
+    size_t pi = 0;
+    while (pos < lim && pi < probe_lens.size()) {
+        int target = probe_lens[pi];
+        while (pos < target) {
+            uint64_t t = static_cast<uint64_t>(static_cast<uint32_t>(prompt_token_ids[pos]));
+            h = splitmix64(h ^ (t + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
+            ++pos;
+        }
+        candidates.emplace_back(target, h == 0 ? 1ULL : h);
+        ++pi;
     }
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -269,15 +287,12 @@ StateMatchResult TandemStateCacheManager::acquire_for_request(
     uint64_t target_hash = 0;
     if (target_prefix_len > 0 && target_prefix_len <= static_cast<int>(prompt_token_ids.size())) {
         uint64_t h = 0x57a7ecac4e123456ULL;
-        int pos = 0;
-        while (pos < target_prefix_len) {
-            int next = std::min(target_prefix_len, pos + checkpoint_stride_);
-            h = hash_prefix_block(h, prompt_token_ids.data() + pos, static_cast<size_t>(next - pos));
-            pos = next;
+        for (int pos = 0; pos < target_prefix_len; ++pos) {
+            uint64_t t = static_cast<uint64_t>(static_cast<uint32_t>(prompt_token_ids[pos]));
+            h = splitmix64(h ^ (t + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
         }
-        target_hash = h;
+        target_hash = (h == 0) ? 1ULL : h;
     }
-
     int32_t dst_slot = -1;
     int32_t src_gpu_slot = -1;
     const void* src_cpu_buf = nullptr;
@@ -356,13 +371,11 @@ bool TandemStateCacheManager::save_checkpoint(
     }
 
     uint64_t h = 0x57a7ecac4e123456ULL;
-    int pos = 0;
-    while (pos < prefix_len) {
-        int next = std::min(prefix_len, pos + checkpoint_stride_);
-        h = hash_prefix_block(h, committed_tokens.data() + pos, static_cast<size_t>(next - pos));
-        pos = next;
+    for (int pos = 0; pos < prefix_len; ++pos) {
+        uint64_t t = static_cast<uint64_t>(static_cast<uint32_t>(committed_tokens[pos]));
+        h = splitmix64(h ^ (t + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
     }
-
+    if (h == 0) h = 1ULL;
     int32_t active_slot = -1;
     int32_t ckpt_slot = -1;
     {
@@ -408,6 +421,7 @@ bool TandemStateCacheManager::save_checkpoint(
         e.lru_it = gpu_lru_.begin();
         auto [ins_it, _] = gpu_ckpts_.emplace(h, e);
         commits_ += 1;
+        known_ckpt_lens_.insert(prefix_len);
 
         if (write_policy_ == HiCacheWritePolicy::WriteThrough ||
             (write_policy_ == HiCacheWritePolicy::WriteThroughSelective &&
@@ -436,12 +450,11 @@ void TandemStateCacheManager::release_request(
     if (save_final_checkpoint && committed_tokens && !committed_tokens->empty()) {
         int len = static_cast<int>(committed_tokens->size());
         uint64_t h = 0x57a7ecac4e123456ULL;
-        int pos = 0;
-        while (pos < len) {
-            int next = std::min(len, pos + checkpoint_stride_);
-            h = hash_prefix_block(h, committed_tokens->data() + pos, static_cast<size_t>(next - pos));
-            pos = next;
+        for (int pos = 0; pos < len; ++pos) {
+            uint64_t t = static_cast<uint64_t>(static_cast<uint32_t>((*committed_tokens)[pos]));
+            h = splitmix64(h ^ (t + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
         }
+        if (h == 0) h = 1ULL;
         std::lock_guard<std::mutex> lk(mu_);
         auto git = gpu_ckpts_.find(h);
         if (git == gpu_ckpts_.end()) {
@@ -455,6 +468,7 @@ void TandemStateCacheManager::release_request(
             e.lru_it = gpu_lru_.begin();
             auto [ins_it, _] = gpu_ckpts_.emplace(h, e);
             commits_ += 1;
+            known_ckpt_lens_.insert(len);
             if (write_policy_ == HiCacheWritePolicy::WriteThrough ||
                 (write_policy_ == HiCacheWritePolicy::WriteThroughSelective &&
                  ins_it->second.hit_count >= write_through_threshold_)) {
@@ -1173,6 +1187,7 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
     const size_t max_match = (prompt_len > 1) ? (prompt_len - 1) : 0;
 
     int target_joint_len = 0;
+    bool swa_exact_ckpt_hit = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         // Poll non-blocking Furnace HiCache acks at admission time
@@ -1185,13 +1200,31 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
             dm = match_prefix_dual(prompt_token_ids, max_match, /*allow_host_tier=*/true);
         }
 
-        // Tandem State alignment: if model has recurrent/linear state, clamp matched prefix
-        // to exact deepest cached state checkpoint `P_joint <= dm.total_matched_tokens`!
+        // Tandem State alignment:
+        // - For true recurrent/SSM models (`has_recurrent_state && !swa_ring_decoupled`), clamp matched
+        //   prefix strictly to deepest cached Markov state checkpoint `P_joint <= dm.total_matched_tokens`.
+        // - For decoupled SWA-128 circular ring models (`swa_ring_decoupled`), check if an exact SWA ring
+        //   checkpoint matches `dm.total_matched_tokens`; if so, restore it with 0 recomputation!
+        //   Otherwise (arbitrary mid-prefix split!), STILL keep Full-Attn KV prefix hit by rolling back
+        //   `prefill_cursor` by `sliding_window` tokens (`P_joint = max(0, dm.total_matched_tokens - W)`)
+        //   so the last `W` tokens re-populate the fresh SWA circular ring cleanly!
         target_joint_len = dm.total_matched_tokens;
         if (state_mgr_ && state_mgr_->enabled()) {
             if (allow_prefix_cache && dm.total_matched_tokens > 0) {
-                target_joint_len = state_mgr_->longest_cached_checkpoint_len(
+                int ckpt_len = state_mgr_->longest_cached_checkpoint_len(
                     prompt_token_ids, dm.total_matched_tokens);
+                if (spec_.swa_ring_decoupled) {
+                    int swa_w = std::max(0, spec_.sliding_window);
+                    int fallback_len = std::max(0, dm.total_matched_tokens - swa_w);
+                    if (ckpt_len >= fallback_len && ckpt_len > 0) {
+                        target_joint_len = ckpt_len;
+                        swa_exact_ckpt_hit = true;
+                    } else {
+                        target_joint_len = fallback_len;
+                    }
+                } else {
+                    target_joint_len = ckpt_len;
+                }
             } else {
                 target_joint_len = 0;
             }
@@ -1337,8 +1370,11 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
     }
 
     // Acquire tandem recurrent/hybrid GPU state slot (COW GPU or async CPU H2D!)
+    // In decoupled SWA-ring mode when falling back to tail-W re-prefill (no exact checkpoint),
+    // acquire a fresh SWA ring slot (`target_prefix_len = 0`) while keeping the Full-Attn KV hit!
     if (state_mgr_ && state_mgr_->enabled()) {
-        alloc.state = state_mgr_->acquire_for_request(request_id, prompt_token_ids, alloc.cached_prefix_len);
+        int state_target = (spec_.swa_ring_decoupled && !swa_exact_ckpt_hit) ? 0 : alloc.cached_prefix_len;
+        alloc.state = state_mgr_->acquire_for_request(request_id, prompt_token_ids, state_target);
     }
 
     return alloc;
@@ -1559,6 +1595,8 @@ KVCacheStats PagedKVCacheManager::stats() const {
         st.active_slots = static_cast<int>(slot_refcount_.size());
         st.cached_evictable_slots = count_evictable_rec(root_.get());
         st.swa_reclaimed_slots = static_cast<int>(swa_reclaimed_slots_);
+        st.swa_ring_decoupled = spec_.swa_ring_decoupled;
+        st.swa_ring_stride = spec_.swa_ring_decoupled ? spec_.swa_ring_stride : 0;
         st.prefix_hit_rate = prefix_queries_tokens_ > 0
                                  ? static_cast<double>(prefix_hits_tokens_) / static_cast<double>(prefix_queries_tokens_)
                                  : 0.0;

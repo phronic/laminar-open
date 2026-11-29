@@ -535,6 +535,101 @@ void test_hybrid_cpu_kv_and_tandem_state_and_swa() {
     std::printf("  [PASS] test_hybrid_cpu_kv_and_tandem_state_and_swa (Furnace selective/write_back, layer-wise H2D, shared L2, tandem state, SWA trim, split stress)\n");
 }
 
+void test_swa_ring_wraparound_and_prefix_cache() {
+    // Verify SWA-128 decoupled circular ring pool semantics:
+    // 1. Ring indexing: pos -> 1 + ring_slot * stride + (pos % stride), wraparound keeps exact tail [L-128, L).
+    // 2. Prefix cache interaction: arbitrary prompt length (not multiple of stride/page) checkpoints SWA ring state
+    //    via TandemStateCacheManager, aligns KV+SWA joint hit, COW-clones ring slot on hit, and survives CPU offload!
+    constexpr int RING_STRIDE = 256;
+    constexpr int SWA_W = 128;
+    auto ring_loc = [](int ring_slot, int pos) -> int32_t {
+        return 1 + ring_slot * RING_STRIDE + (pos % RING_STRIDE);
+    };
+    // Simulate 600-token sequence (> 2 full wraps of stride=256) writing token values into ring slot 3
+    std::vector<int32_t> sim_ring(1 + 8 * RING_STRIDE, -1);
+    for (int pos = 0; pos < 600; ++pos) {
+        sim_ring[ring_loc(3, pos)] = pos * 17 + 5;
+    }
+    // Verify last SWA_W (128) tokens [472..599] are 100% intact with zero collision or overwrite!
+    for (int pos = 600 - SWA_W; pos < 600; ++pos) {
+        assert(sim_ring[ring_loc(3, pos)] == pos * 17 + 5);
+    }
+    // Verify another request in ring slot 4 is completely isolated from ring slot 3
+    for (int pos = 0; pos < 300; ++pos) {
+        sim_ring[ring_loc(4, pos)] = 900000 + pos;
+    }
+    for (int pos = 600 - SWA_W; pos < 600; ++pos) {
+        assert(sim_ring[ring_loc(3, pos)] == pos * 17 + 5);
+    }
+    for (int pos = 300 - SWA_W; pos < 300; ++pos) {
+        assert(sim_ring[ring_loc(4, pos)] == 900000 + pos);
+    }
+
+    // Now verify PagedKVCacheManager + TandemStateCacheManager joint SWA ring + Full-Attn KV prefix caching!
+    ModelCacheSpec spec;
+    spec.page_size = 16;
+    spec.num_transfer_layers = 48;
+    spec.sliding_window = SWA_W;
+    spec.has_full_attention = true;
+    spec.has_sliding_window = true;
+    spec.has_recurrent_state = true;
+    spec.swa_ring_decoupled = true;
+    spec.swa_ring_stride = RING_STRIDE;
+    spec.kv_groups.push_back(KVSlabGroupSpec{"full_attn_fp8_tp4", 9, 64, -1});
+    spec.state_groups.push_back(StateGroupSpec{"swa_128_ring_fp8_tp4", 39, 256, 16});
+
+    auto kv_be = std::make_shared<MockKVTransferBackend>(1024, 64);
+    auto st_be = std::make_shared<MockStateTransferBackend>(16, 256);
+    PagedKVCacheManager mgr(1024, true, spec,
+                            /*cpu_kv_bytes=*/64 * 512, kv_be,
+                            HiCacheWritePolicy::WriteThrough, /*threshold=*/1,
+                            /*gpu_state_slots=*/8, /*cpu_state_bytes=*/256 * 16, st_be);
+
+    // Request 1: odd non-page-aligned prompt length 317 (> RING_STRIDE=256 so ring wrapped!)
+    std::vector<int32_t> p1(317);
+    for (int i = 0; i < 317; ++i) p1[i] = 10000 + i;
+    auto a1 = mgr.allocate_hybrid_for_request("swa_p1", p1, 16);
+    assert(a1.cached_prefix_len == 0);
+    assert(a1.state.active_state_slot >= 0);
+    st_be->write_state_tag(a1.state.active_state_slot, 0xAB);
+    // Prefill completion checkpoints SWA ring at exact prompt_len = 317
+    assert(mgr.checkpoint_request_state("swa_p1", p1, 317));
+    // Decode produces 10 more tokens -> final committed length = 327
+    std::vector<int32_t> c1 = p1;
+    for (int i = 0; i < 10; ++i) c1.push_back(20000 + i);
+    st_be->write_state_tag(a1.state.active_state_slot, 0xCD);
+    mgr.release_request("swa_p1", &c1, true);
+    mgr.flush_async_offloads();
+
+    // Request 2 shares the exact 317-token prompt + 20 different follow-up tokens!
+    // Must match at exact checkpoint 317 (NOT 312/320!) and COW-clone the 0xAB SWA ring snapshot!
+    std::vector<int32_t> p2 = p1;
+    for (int i = 0; i < 20; ++i) p2.push_back(30000 + i);
+    auto a2 = mgr.allocate_hybrid_for_request("swa_p2", p2, 16);
+    mgr.wait_allocation_ready(a2);
+    assert(a2.cached_prefix_len == 317);
+    assert(a2.state.matched_prefix_len == 317);
+    assert(a2.state.active_state_slot >= 0);
+    assert(st_be->read_state_tag(a2.state.active_state_slot) == 0xAB);
+    // Mutating Request 2's SWA ring slot MUST NOT corrupt Request 1's cached checkpoint (COW isolation)!
+    st_be->write_state_tag(a2.state.active_state_slot, 0xEE);
+    mgr.release_request("swa_p2", nullptr, false);
+
+    // Request 3 also shares the 317-token prompt -> must still see pristine 0xAB SWA ring state!
+    auto a3 = mgr.allocate_hybrid_for_request("swa_p3", p2, 16);
+    mgr.wait_allocation_ready(a3);
+    assert(a3.cached_prefix_len == 317);
+    assert(st_be->read_state_tag(a3.state.active_state_slot) == 0xAB);
+    mgr.release_request("swa_p3", nullptr, false);
+
+    // Verify stats expose decoupled SWA ring metadata
+    auto st = mgr.stats();
+    assert(st.swa_ring_decoupled == true);
+    assert(st.swa_ring_stride == RING_STRIDE);
+
+    std::printf("  [PASS] test_swa_ring_wraparound_and_prefix_cache (wraparound, COW ring isolation, exact non-aligned prefix hit)\n");
+}
+
 void test_tokenizer_and_media() {
     auto png = make_test_png(96, 64, 220, 30, 30);
     std::string img_uri = "data:image/png;base64," + media::base64_encode(png.data(), png.size());
@@ -636,6 +731,7 @@ int main() {
     test_parsers();
     test_kv_and_sampler();
     test_hybrid_cpu_kv_and_tandem_state_and_swa();
+    test_swa_ring_wraparound_and_prefix_cache();
     test_tokenizer_and_media();
     test_http_server_e2e();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");

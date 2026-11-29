@@ -186,6 +186,11 @@ MiMoV2ModelPackage::MiMoV2ModelPackage(const LaminarConfig& cfg, const Json& hf_
     video_token_id_ = static_cast<int32_t>(hf_cfg_.at("video_token_id").as_int(151656));
     audio_token_id_ = static_cast<int32_t>(hf_cfg_.at("audio_token_id").as_int(151669));
 
+    kv_fp8_ = (cfg_.kv_cache_dtype != "bf16" && cfg_.kv_cache_dtype != "BF16");
+    swa_ring_pool_ = cfg_.swa_ring_pool;
+    swa_ring_stride_ = std::max(cfg_.swa_ring_stride, sliding_window_ + 32);
+    swa_ring_num_rings_ = std::max(cfg_.state_pool_slots, cfg_.max_num_seqs * 2);
+    swa_total_slots_ = swa_ring_pool_ ? (1 + swa_ring_num_rings_ * swa_ring_stride_) : cfg_.kv_pool_tokens;
     const auto& hp = hf_cfg_.at("hybrid_layer_pattern").as_array();
     hybrid_pattern_.resize(NUM_LAYERS, 0);
     int fi = 0, si = 0;
@@ -241,33 +246,21 @@ MiMoV2ModelPackage::MiMoV2ModelPackage(const LaminarConfig& cfg, const Json& hf_
 
 namespace {
 
-constexpr size_t FULL_K_SLOT_BYTES = static_cast<size_t>(NKV_FULL_TP4) * HEAD_DIM * 2;
-constexpr size_t FULL_V_SLOT_BYTES = static_cast<size_t>(NKV_FULL_TP4) * V_HEAD_DIM * 2;
-constexpr size_t SWA_K_SLOT_BYTES = static_cast<size_t>(NKV_SWA_TP4) * HEAD_DIM * 2;
-constexpr size_t SWA_V_SLOT_BYTES = static_cast<size_t>(NKV_SWA_TP4) * V_HEAD_DIM * 2;
 constexpr size_t DFLASH_KV_SLOT_BYTES = static_cast<size_t>(2) * 128 * 2;
 
 /// Furnace-modeled 4-GPU HIP L2TransferEngine + Contiguous `layer_first` Pinned Host KV Pool
-/// (`MiMo-V2.6`: 9 Full-Attn + 39 SWA-128 + optional 5 DFlash draft KV across TP4).
-///
-/// Mirrors Furnace's `L2TransferEngine` + `LayerDoneCounter` (3-slot ring of 48 per-layer events):
-/// - Pre-allocates ONE contiguous pinned host slab per layer (`layer_first`) so contiguous slot runs
-///   coalesce into single PCIe DMA ops.
-/// - `submit_d2h_async`: records compute-stream fence event, submits ALL-layer D2H on dedicated
-///   non-blocking `d2h_streams_[0..3]`, records per-op `hipEvent_t` -> returns `ack_id` immediately!
-/// - `submit_h2d_layerwise_async`: submits PER-layer H2D on `h2d_streams_[0..3]` in layer order
-///   `0..47` (plus DFlash layers after L47), recording `layer_events_[slot][r][lid]` after each layer
-///   so `wait_layer_h2d_on_compute(handle, lid)` issues a zero-CPU-stall `hipStreamWaitEvent` on
-///   `compute_streams_[r]` right before layer `lid` attention while layers `lid+1..47` DMA in parallel!
+/// Supports BOTH BF16 (2 B/elem) and FP8 E4M3FNUZ (1 B/elem) KV, AND decoupled SWA ring mode
+/// (when `swa_ring_decoupled == true`, SWA layers live in fixed circular rings managed by
+/// `MiMoSwaRingStateBackend` so KV L2 only transfers the 9 Full-Attn + 5 DFlash layers!).
 class MiMoKVTransferBackend final : public KVTransferBackend {
 public:
     static constexpr int RING_SLOTS = 3;
 
     struct RankSlabs {
-        uint16_t* k_full[9]{};
-        uint16_t* v_full[9]{};
-        uint16_t* k_swa[39]{};
-        uint16_t* v_swa[39]{};
+        void* k_full[9]{};
+        void* v_full[9]{};
+        void* k_swa[39]{};
+        void* v_swa[39]{};
         uint16_t* df_k[5]{};
         uint16_t* df_v[5]{};
     };
@@ -277,8 +270,18 @@ public:
                           const std::vector<int>& hybrid_pattern,
                           const int full_layer_map[48],
                           const int swa_layer_map[48],
-                          bool has_dflash)
-        : hybrid_pattern_(hybrid_pattern), has_dflash_(has_dflash) {
+                          bool has_dflash,
+                          bool kv_fp8,
+                          bool swa_ring_decoupled)
+        : hybrid_pattern_(hybrid_pattern),
+          has_dflash_(has_dflash),
+          kv_fp8_(kv_fp8),
+          swa_ring_decoupled_(swa_ring_decoupled) {
+        const size_t elem_b = kv_fp8_ ? 1ULL : 2ULL;
+        full_k_slot_bytes_ = static_cast<size_t>(NKV_FULL_TP4) * HEAD_DIM * elem_b;
+        full_v_slot_bytes_ = static_cast<size_t>(NKV_FULL_TP4) * V_HEAD_DIM * elem_b;
+        swa_k_slot_bytes_ = static_cast<size_t>(NKV_SWA_TP4) * HEAD_DIM * elem_b;
+        swa_v_slot_bytes_ = static_cast<size_t>(NKV_SWA_TP4) * V_HEAD_DIM * elem_b;
         std::memcpy(full_layer_map_, full_layer_map, sizeof(full_layer_map_));
         std::memcpy(swa_layer_map_, swa_layer_map, sizeof(swa_layer_map_));
         for (int r = 0; r < 4; ++r) {
@@ -350,12 +353,14 @@ public:
         const size_t cap = static_cast<size_t>(host_cap_slots_);
         for (int r = 0; r < 4; ++r) {
             for (int l = 0; l < 9; ++l) {
-                h_k_full_[r][l] = host_slab_ + off; off += cap * FULL_K_SLOT_BYTES;
-                h_v_full_[r][l] = host_slab_ + off; off += cap * FULL_V_SLOT_BYTES;
+                h_k_full_[r][l] = host_slab_ + off; off += cap * full_k_slot_bytes_;
+                h_v_full_[r][l] = host_slab_ + off; off += cap * full_v_slot_bytes_;
             }
-            for (int l = 0; l < 39; ++l) {
-                h_k_swa_[r][l] = host_slab_ + off; off += cap * SWA_K_SLOT_BYTES;
-                h_v_swa_[r][l] = host_slab_ + off; off += cap * SWA_V_SLOT_BYTES;
+            if (!swa_ring_decoupled_) {
+                for (int l = 0; l < 39; ++l) {
+                    h_k_swa_[r][l] = host_slab_ + off; off += cap * swa_k_slot_bytes_;
+                    h_v_swa_[r][l] = host_slab_ + off; off += cap * swa_v_slot_bytes_;
+                }
             }
             if (has_dflash_) {
                 for (int l = 0; l < 5; ++l) {
@@ -388,7 +393,7 @@ public:
                 (void)hipEventRecord(d2h_start_ev_[r], compute_streams_[r]);
                 (void)hipStreamWaitEvent(st, d2h_start_ev_[r], 0);
             }
-            auto d2h_slab = [&](uint8_t* h_slab, uint16_t* g_slab, size_t sb) {
+            auto d2h_slab = [&](uint8_t* h_slab, void* g_slab, size_t sb) {
                 uint8_t* g_u8 = reinterpret_cast<uint8_t*>(g_slab);
                 for (const auto& run : runs) {
                     (void)hipMemcpyAsync(
@@ -399,12 +404,14 @@ public:
                 }
             };
             for (int l = 0; l < 9; ++l) {
-                d2h_slab(h_k_full_[r][l], ranks_[r].k_full[l], FULL_K_SLOT_BYTES);
-                d2h_slab(h_v_full_[r][l], ranks_[r].v_full[l], FULL_V_SLOT_BYTES);
+                d2h_slab(h_k_full_[r][l], ranks_[r].k_full[l], full_k_slot_bytes_);
+                d2h_slab(h_v_full_[r][l], ranks_[r].v_full[l], full_v_slot_bytes_);
             }
-            for (int l = 0; l < 39; ++l) {
-                d2h_slab(h_k_swa_[r][l], ranks_[r].k_swa[l], SWA_K_SLOT_BYTES);
-                d2h_slab(h_v_swa_[r][l], ranks_[r].v_swa[l], SWA_V_SLOT_BYTES);
+            if (!swa_ring_decoupled_) {
+                for (int l = 0; l < 39; ++l) {
+                    d2h_slab(h_k_swa_[r][l], ranks_[r].k_swa[l], swa_k_slot_bytes_);
+                    d2h_slab(h_v_swa_[r][l], ranks_[r].v_swa[l], swa_v_slot_bytes_);
+                }
             }
             if (has_dflash_) {
                 for (int l = 0; l < 5; ++l) {
@@ -412,7 +419,6 @@ public:
                     d2h_slab(h_df_v_[r][l], ranks_[r].df_v[l], DFLASH_KV_SLOT_BYTES);
                 }
             }
-            (void)hipEventCreateWithFlags(&done_evs[r], hipEventDisableTiming);
             (void)hipEventRecord(done_evs[r], st);
         }
         uint64_t ack_id = next_ack_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -426,7 +432,7 @@ public:
         if (it == d2h_ack_events_.end()) return true;
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            if (hipEventQuery(it->second[r]) == hipErrorNotReady) return false;
+            if (hipEventQuery(it->second[r]) == hipErrorNotReady) { (void)hipGetLastError(); return false; }
         }
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
@@ -478,7 +484,7 @@ public:
                 (void)hipEventRecord(h2d_start_ev_[r], compute_streams_[r]);
                 (void)hipStreamWaitEvent(st, h2d_start_ev_[r], 0);
             }
-            auto h2d_slab = [&](uint16_t* g_slab, uint8_t* h_slab, size_t sb) {
+            auto h2d_slab = [&](void* g_slab, uint8_t* h_slab, size_t sb) {
                 uint8_t* g_u8 = reinterpret_cast<uint8_t*>(g_slab);
                 for (const auto& run : runs) {
                     (void)hipMemcpyAsync(
@@ -492,13 +498,15 @@ public:
             for (int lid = 0; lid < NUM_LAYERS; ++lid) {
                 bool is_swa = (hybrid_pattern_[lid] == 1);
                 if (is_swa) {
-                    int si = swa_layer_map_[lid];
-                    h2d_slab(ranks_[r].k_swa[si], h_k_swa_[r][si], SWA_K_SLOT_BYTES);
-                    h2d_slab(ranks_[r].v_swa[si], h_v_swa_[r][si], SWA_V_SLOT_BYTES);
+                    if (!swa_ring_decoupled_) {
+                        int si = swa_layer_map_[lid];
+                        h2d_slab(ranks_[r].k_swa[si], h_k_swa_[r][si], swa_k_slot_bytes_);
+                        h2d_slab(ranks_[r].v_swa[si], h_v_swa_[r][si], swa_v_slot_bytes_);
+                    }
                 } else {
                     int fi = full_layer_map_[lid];
-                    h2d_slab(ranks_[r].k_full[fi], h_k_full_[r][fi], FULL_K_SLOT_BYTES);
-                    h2d_slab(ranks_[r].v_full[fi], h_v_full_[r][fi], FULL_V_SLOT_BYTES);
+                    h2d_slab(ranks_[r].k_full[fi], h_k_full_[r][fi], full_k_slot_bytes_);
+                    h2d_slab(ranks_[r].v_full[fi], h_v_full_[r][fi], full_v_slot_bytes_);
                 }
                 (void)hipEventRecord(layer_h2d_ev_[cid][r][lid], st);
             }
@@ -538,7 +546,7 @@ public:
         if (slot_fence_[handle.consumer_id] != handle.fence_id) return true;
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            if (hipEventQuery(h2d_done_ev_[handle.consumer_id][r]) == hipErrorNotReady) return false;
+            if (hipEventQuery(h2d_done_ev_[handle.consumer_id][r]) == hipErrorNotReady) { (void)hipGetLastError(); return false; }
         }
         slot_in_use_[handle.consumer_id] = false;
         return true;
@@ -556,12 +564,11 @@ public:
     }
 
     size_t bytes_per_rank_slot() const {
-        size_t b = 9ULL * (FULL_K_SLOT_BYTES + FULL_V_SLOT_BYTES) +
-                   39ULL * (SWA_K_SLOT_BYTES + SWA_V_SLOT_BYTES);
+        size_t b = 9ULL * (full_k_slot_bytes_ + full_v_slot_bytes_);
+        if (!swa_ring_decoupled_) b += 39ULL * (swa_k_slot_bytes_ + swa_v_slot_bytes_);
         if (has_dflash_) b += 5ULL * 2ULL * DFLASH_KV_SLOT_BYTES;
         return b;
     }
-
 private:
     struct PairRun { int32_t a_start; int32_t b_start; int len; };
     static std::vector<PairRun> coalesce_pairs(const int32_t* a, const int32_t* b, int count) {
@@ -582,6 +589,12 @@ private:
     int full_layer_map_[NUM_LAYERS]{};
     int swa_layer_map_[NUM_LAYERS]{};
     bool has_dflash_ = false;
+    bool kv_fp8_ = true;
+    bool swa_ring_decoupled_ = true;
+    size_t full_k_slot_bytes_ = 0;
+    size_t full_v_slot_bytes_ = 0;
+    size_t swa_k_slot_bytes_ = 0;
+    size_t swa_v_slot_bytes_ = 0;
 
     uint8_t* host_slab_ = nullptr;
     int host_cap_slots_ = 0;
@@ -607,28 +620,290 @@ private:
     std::atomic<uint64_t> next_ack_{0};
 };
 
+/// Decoupled SWA-128 Circular Ring State Transfer Backend (GPU D2D COW + Pinned Host D2H/H2D):
+/// Each ring `s` occupies `[1 + s * ring_stride .. 1 + (s+1) * ring_stride)` across all 39 SWA layers on 4 GPUs.
+/// Enables exact prefix-cache hit restoration with ZERO recomputation while keeping SWA VRAM O(max_num_seqs)!
+class MiMoSwaRingStateBackend final : public StateTransferBackend {
+public:
+    struct RankSwaSlabs {
+        void* k_swa[39]{};
+        void* v_swa[39]{};
+    };
+
+    MiMoSwaRingStateBackend(const RankSwaSlabs ranks[4],
+                            const hipStream_t compute_streams[4],
+                            int ring_stride,
+                            bool kv_fp8)
+        : ring_stride_(ring_stride), kv_fp8_(kv_fp8) {
+        const size_t eb = kv_fp8_ ? 1ULL : 2ULL;
+        k_ring_bytes_ = static_cast<size_t>(ring_stride_) * NKV_SWA_TP4 * HEAD_DIM * eb;
+        v_ring_bytes_ = static_cast<size_t>(ring_stride_) * NKV_SWA_TP4 * V_HEAD_DIM * eb;
+        for (int r = 0; r < 4; ++r) {
+            ranks_[r] = ranks[r];
+            compute_streams_[r] = compute_streams[r];
+            (void)hipSetDevice(r);
+            (void)hipStreamCreateWithFlags(&xfer_streams_[r], hipStreamNonBlocking);
+            (void)hipEventCreateWithFlags(&fence_ev_[r], hipEventDisableTiming);
+        }
+        (void)hipSetDevice(0);
+    }
+
+    ~MiMoSwaRingStateBackend() override {
+        for (auto& [_, evs] : d2h_evs_) {
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                if (evs[r]) (void)hipEventDestroy(evs[r]);
+            }
+        }
+        for (auto& [_, evs] : h2d_evs_) {
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                if (evs[r]) (void)hipEventDestroy(evs[r]);
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (fence_ev_[r]) (void)hipEventDestroy(fence_ev_[r]);
+            if (xfer_streams_[r]) (void)hipStreamDestroy(xfer_streams_[r]);
+        }
+        (void)hipSetDevice(0);
+    }
+
+    void* alloc_pinned(size_t bytes) override {
+        if (bytes == 0) return nullptr;
+        void* ptr = nullptr;
+        (void)hipSetDevice(0);
+        if (hipHostMalloc(&ptr, bytes, hipHostMallocDefault) == hipSuccess && ptr) return ptr;
+        return StateTransferBackend::alloc_pinned(bytes);
+    }
+    void free_pinned(void* ptr) override {
+        if (!ptr) return;
+        if (hipHostFree(ptr) != hipSuccess) StateTransferBackend::free_pinned(ptr);
+    }
+
+    bool copy_state_d2d(int32_t src_slot, int32_t dst_slot) override {
+        if (src_slot < 0 || dst_slot < 0 || src_slot == dst_slot) return true;
+        const size_t src_k_off = (1ULL + static_cast<size_t>(src_slot) * ring_stride_) * (k_ring_bytes_ / ring_stride_);
+        const size_t dst_k_off = (1ULL + static_cast<size_t>(dst_slot) * ring_stride_) * (k_ring_bytes_ / ring_stride_);
+        const size_t src_v_off = (1ULL + static_cast<size_t>(src_slot) * ring_stride_) * (v_ring_bytes_ / ring_stride_);
+        const size_t dst_v_off = (1ULL + static_cast<size_t>(dst_slot) * ring_stride_) * (v_ring_bytes_ / ring_stride_);
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = compute_streams_[r];
+            for (int l = 0; l < 39; ++l) {
+                (void)hipMemcpyAsync(static_cast<uint8_t*>(ranks_[r].k_swa[l]) + dst_k_off,
+                                     static_cast<const uint8_t*>(ranks_[r].k_swa[l]) + src_k_off,
+                                     k_ring_bytes_, hipMemcpyDeviceToDevice, st);
+                (void)hipMemcpyAsync(static_cast<uint8_t*>(ranks_[r].v_swa[l]) + dst_v_off,
+                                     static_cast<const uint8_t*>(ranks_[r].v_swa[l]) + src_v_off,
+                                     v_ring_bytes_, hipMemcpyDeviceToDevice, st);
+            }
+        }
+        (void)hipSetDevice(0);
+        return true;
+    }
+
+    bool zero_state_gpu(int32_t state_slot) override {
+        if (state_slot < 0) return true;
+        const size_t k_off = (1ULL + static_cast<size_t>(state_slot) * ring_stride_) * (k_ring_bytes_ / ring_stride_);
+        const size_t v_off = (1ULL + static_cast<size_t>(state_slot) * ring_stride_) * (v_ring_bytes_ / ring_stride_);
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = compute_streams_[r];
+            for (int l = 0; l < 39; ++l) {
+                (void)hipMemsetAsync(static_cast<uint8_t*>(ranks_[r].k_swa[l]) + k_off, 0, k_ring_bytes_, st);
+                (void)hipMemsetAsync(static_cast<uint8_t*>(ranks_[r].v_swa[l]) + v_off, 0, v_ring_bytes_, st);
+            }
+        }
+        (void)hipSetDevice(0);
+        (void)hipGetLastError();
+        return true;
+    }
+
+    uint64_t submit_state_d2h_async(int32_t src_slot, void* host_buf) override {
+        if (src_slot < 0 || !host_buf) return 0;
+        const size_t src_k_off = (1ULL + static_cast<size_t>(src_slot) * ring_stride_) * (k_ring_bytes_ / ring_stride_);
+        const size_t src_v_off = (1ULL + static_cast<size_t>(src_slot) * ring_stride_) * (v_ring_bytes_ / ring_stride_);
+        uint8_t* dst = static_cast<uint8_t*>(host_buf);
+        std::array<hipEvent_t, 4> evs{};
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t off = 0;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = xfer_streams_[r];
+            if (compute_streams_[r]) {
+                (void)hipEventRecord(fence_ev_[r], compute_streams_[r]);
+                (void)hipStreamWaitEvent(st, fence_ev_[r], 0);
+            }
+            for (int l = 0; l < 39; ++l) {
+                (void)hipMemcpyAsync(dst + off, static_cast<const uint8_t*>(ranks_[r].k_swa[l]) + src_k_off,
+                                     k_ring_bytes_, hipMemcpyDeviceToHost, st);
+                off += k_ring_bytes_;
+                (void)hipMemcpyAsync(dst + off, static_cast<const uint8_t*>(ranks_[r].v_swa[l]) + src_v_off,
+                                     v_ring_bytes_, hipMemcpyDeviceToHost, st);
+                off += v_ring_bytes_;
+            }
+            (void)hipEventCreateWithFlags(&evs[r], hipEventDisableTiming);
+            (void)hipEventRecord(evs[r], st);
+        }
+        (void)hipSetDevice(0);
+        uint64_t id = next_ack_.fetch_add(1, std::memory_order_relaxed) + 1;
+        d2h_evs_.emplace(id, evs);
+        return id;
+    }
+
+    bool poll_state_d2h_done(uint64_t ack_id) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = d2h_evs_.find(ack_id);
+        if (it == d2h_evs_.end()) return true;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (hipEventQuery(it->second[r]) == hipErrorNotReady) { (void)hipGetLastError(); return false; }
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipEventDestroy(it->second[r]);
+        }
+        d2h_evs_.erase(it);
+        return true;
+    }
+
+    void sync_state_d2h(uint64_t ack_id) override {
+        std::array<hipEvent_t, 4> evs{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = d2h_evs_.find(ack_id);
+            if (it == d2h_evs_.end()) return;
+            evs = it->second;
+            d2h_evs_.erase(it);
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipEventSynchronize(evs[r]);
+            (void)hipEventDestroy(evs[r]);
+        }
+        (void)hipSetDevice(0);
+    }
+
+    uint64_t submit_state_h2d_async(const void* host_buf, int32_t dst_slot) override {
+        if (dst_slot < 0 || !host_buf) return 0;
+        const size_t dst_k_off = (1ULL + static_cast<size_t>(dst_slot) * ring_stride_) * (k_ring_bytes_ / ring_stride_);
+        const size_t dst_v_off = (1ULL + static_cast<size_t>(dst_slot) * ring_stride_) * (v_ring_bytes_ / ring_stride_);
+        const uint8_t* src = static_cast<const uint8_t*>(host_buf);
+        std::array<hipEvent_t, 4> evs{};
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t off = 0;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = xfer_streams_[r];
+            if (compute_streams_[r]) {
+                (void)hipEventRecord(fence_ev_[r], compute_streams_[r]);
+                (void)hipStreamWaitEvent(st, fence_ev_[r], 0);
+            }
+            for (int l = 0; l < 39; ++l) {
+                (void)hipMemcpyAsync(static_cast<uint8_t*>(ranks_[r].k_swa[l]) + dst_k_off,
+                                     src + off, k_ring_bytes_, hipMemcpyHostToDevice, st);
+                off += k_ring_bytes_;
+                (void)hipMemcpyAsync(static_cast<uint8_t*>(ranks_[r].v_swa[l]) + dst_v_off,
+                                     src + off, v_ring_bytes_, hipMemcpyHostToDevice, st);
+                off += v_ring_bytes_;
+            }
+            (void)hipEventCreateWithFlags(&evs[r], hipEventDisableTiming);
+            (void)hipEventRecord(evs[r], st);
+        }
+        (void)hipSetDevice(0);
+        uint64_t id = next_ack_.fetch_add(1, std::memory_order_relaxed) + 1;
+        h2d_evs_.emplace(id, evs);
+        return id;
+    }
+
+    bool poll_state_h2d_done(uint64_t ack_id) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = h2d_evs_.find(ack_id);
+        if (it == h2d_evs_.end()) return true;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (hipEventQuery(it->second[r]) == hipErrorNotReady) { (void)hipGetLastError(); return false; }
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipEventDestroy(it->second[r]);
+        }
+        h2d_evs_.erase(it);
+        return true;
+    }
+
+    void sync_state_h2d(uint64_t ack_id) override {
+        std::array<hipEvent_t, 4> evs{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = h2d_evs_.find(ack_id);
+            if (it == h2d_evs_.end()) return;
+            evs = it->second;
+            h2d_evs_.erase(it);
+        }
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            (void)hipEventSynchronize(evs[r]);
+            (void)hipEventDestroy(evs[r]);
+        }
+        (void)hipSetDevice(0);
+    }
+
+private:
+    RankSwaSlabs ranks_[4]{};
+    hipStream_t compute_streams_[4]{};
+    hipStream_t xfer_streams_[4]{};
+    hipEvent_t fence_ev_[4]{};
+    int ring_stride_ = 256;
+    bool kv_fp8_ = true;
+    size_t k_ring_bytes_ = 0;
+    size_t v_ring_bytes_ = 0;
+    std::unordered_map<uint64_t, std::array<hipEvent_t, 4>> d2h_evs_;
+    std::unordered_map<uint64_t, std::array<hipEvent_t, 4>> h2d_evs_;
+    std::mutex mu_;
+    std::atomic<uint64_t> next_ack_{0};
+};
+
 }  // namespace
 
 ModelCacheSpec MiMoV2ModelPackage::cache_spec() const {
+    const size_t eb = kv_fp8_ ? 1ULL : 2ULL;
+    const size_t full_k_b = static_cast<size_t>(NKV_FULL_TP4) * HEAD_DIM * eb;
+    const size_t full_v_b = static_cast<size_t>(NKV_FULL_TP4) * V_HEAD_DIM * eb;
+    const size_t swa_k_b = static_cast<size_t>(NKV_SWA_TP4) * HEAD_DIM * eb;
+    const size_t swa_v_b = static_cast<size_t>(NKV_SWA_TP4) * V_HEAD_DIM * eb;
+
     ModelCacheSpec spec;
     spec.page_size = std::max(1, cfg_.kv_page_size);
     spec.num_transfer_layers = NUM_LAYERS;
     spec.sliding_window = sliding_window_;
     spec.has_full_attention = true;
     spec.has_sliding_window = true;
-    spec.has_recurrent_state = false;
+    spec.has_recurrent_state = swa_ring_pool_;
+    spec.swa_ring_decoupled = swa_ring_pool_;
+    spec.swa_ring_stride = swa_ring_stride_;
     spec.kv_groups.push_back(KVSlabGroupSpec{
-        "full_attn_tp4", 9, 4ULL * 9ULL * (FULL_K_SLOT_BYTES + FULL_V_SLOT_BYTES), -1});
-    spec.kv_groups.push_back(KVSlabGroupSpec{
-        "swa_128_tp4", 39, 4ULL * 39ULL * (SWA_K_SLOT_BYTES + SWA_V_SLOT_BYTES), sliding_window_});
+        kv_fp8_ ? "full_attn_fp8_tp4" : "full_attn_bf16_tp4",
+        9, 4ULL * 9ULL * (full_k_b + full_v_b), -1});
+    if (!swa_ring_pool_) {
+        spec.kv_groups.push_back(KVSlabGroupSpec{
+            kv_fp8_ ? "swa_128_fp8_tp4" : "swa_128_bf16_tp4",
+            39, 4ULL * 39ULL * (swa_k_b + swa_v_b), sliding_window_});
+    } else {
+        spec.state_groups.push_back(StateGroupSpec{
+            kv_fp8_ ? "swa_128_ring_fp8_tp4" : "swa_128_ring_bf16_tp4",
+            39, 4ULL * 39ULL * static_cast<size_t>(swa_ring_stride_) * (swa_k_b + swa_v_b),
+            std::max(1, cfg_.kv_page_size)});
+    }
     if (has_dflash_) {
         spec.kv_groups.push_back(KVSlabGroupSpec{
             "dflash_ctx_tp4", 5, 4ULL * 5ULL * 2ULL * DFLASH_KV_SLOT_BYTES, -1});
     }
     return spec;
 }
-
 MiMoV2ModelPackage::~MiMoV2ModelPackage() {
+    swa_state_xfer_.reset();
     kv_xfer_.reset();
     for (auto& [k, slot] : verify_graphs_) {
         for (int r = 0; r < 4; ++r) {
@@ -732,6 +1007,7 @@ void MiMoV2ModelPackage::load() {
     build_express_aql_program();
     {
         MiMoKVTransferBackend::RankSlabs rs[4]{};
+        MiMoSwaRingStateBackend::RankSwaSlabs srs[4]{};
         for (int r = 0; r < 4; ++r) {
             for (int l = 0; l < 9; ++l) {
                 rs[r].k_full[l] = gpus_[r].k_full[l];
@@ -740,6 +1016,8 @@ void MiMoV2ModelPackage::load() {
             for (int l = 0; l < 39; ++l) {
                 rs[r].k_swa[l] = gpus_[r].k_swa[l];
                 rs[r].v_swa[l] = gpus_[r].v_swa[l];
+                srs[r].k_swa[l] = gpus_[r].k_swa[l];
+                srs[r].v_swa[l] = gpus_[r].v_swa[l];
             }
             for (int l = 0; l < 5; ++l) {
                 rs[r].df_k[l] = gpus_[r].df_k[l];
@@ -748,13 +1026,32 @@ void MiMoV2ModelPackage::load() {
         }
         hipStream_t csts[4] = {aql_->stream(0), aql_->stream(1), aql_->stream(2), aql_->stream(3)};
         kv_xfer_ = std::make_shared<MiMoKVTransferBackend>(
-            rs, csts, hybrid_pattern_, full_layer_map_, swa_layer_map_, has_dflash_);
+            rs, csts, hybrid_pattern_, full_layer_map_, swa_layer_map_, has_dflash_, kv_fp8_, swa_ring_pool_);
+        if (swa_ring_pool_) {
+            swa_state_xfer_ = std::make_shared<MiMoSwaRingStateBackend>(
+                srs, csts, swa_ring_stride_, kv_fp8_);
+        }
     }
     loaded_ = true;
 
+    size_t vram_free_b = 0, vram_tot_b = 0;
+    (void)hipSetDevice(0);
+    (void)hipMemGetInfo(&vram_free_b, &vram_tot_b);
+    const double vram_used_gb = static_cast<double>(vram_tot_b - vram_free_b) / (1024.0 * 1024.0 * 1024.0);
+    const double vram_tot_gb = static_cast<double>(vram_tot_b) / (1024.0 * 1024.0 * 1024.0);
+    const size_t elem_b = kv_fp8_ ? 1ULL : 2ULL;
+    const double full_kv_gb_per_gpu = static_cast<double>(static_cast<size_t>(cfg_.kv_pool_tokens) * 9ULL * (HEAD_DIM + V_HEAD_DIM) * elem_b) / (1024.0 * 1024.0 * 1024.0);
+    const double swa_kv_gb_per_gpu = static_cast<double>(static_cast<size_t>(swa_total_slots_) * 39ULL * NKV_SWA_TP4 * (HEAD_DIM + V_HEAD_DIM) * elem_b) / (1024.0 * 1024.0 * 1024.0);
+    const double df_kv_gb_per_gpu = has_dflash_ ? (static_cast<double>(static_cast<size_t>(cfg_.kv_pool_tokens) * 5ULL * 2ULL * 2ULL * 128ULL * 2ULL) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[laminar] MiMo-V2.6-Flash-RL C++20/HIP engine ready in %.2fs (48L TP4 + KV=%d + DFlash=%s + Vision=%s + Audio=%s)\n",
-                 sec, cfg_.kv_pool_tokens,
+    std::fprintf(stderr,
+                 "[laminar] MiMo-V2.6-Flash-RL C++20/HIP engine ready in %.2fs (48L TP4 + KV=%d [%s] + SWA_Ring=%s(%dx%d=%d slots) + KV_VRAM/GPU=%.2fGB [Full=%.2f SWA=%.2f DFlash=%.2f] + VRAM/GPU=%.2f/%.1fGB + DFlash=%s + Vision=%s + Audio=%s)\n",
+                 sec, cfg_.kv_pool_tokens, kv_fp8_ ? "fp8_e4m3fnuz" : "bf16",
+                 swa_ring_pool_ ? "ON" : "OFF", swa_ring_num_rings_, swa_ring_stride_, swa_total_slots_,
+                 full_kv_gb_per_gpu + swa_kv_gb_per_gpu + df_kv_gb_per_gpu,
+                 full_kv_gb_per_gpu, swa_kv_gb_per_gpu, df_kv_gb_per_gpu,
+                 vram_used_gb, vram_tot_gb,
                  has_dflash_ ? "true" : "false",
                  supports_vision() ? "true" : "false",
                  supports_audio() ? "true" : "false");
@@ -1200,20 +1497,21 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
             gpu::quant_per_token_fp8_fnuz(g.df_flat_kv_bf16, g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, 2560, H_DIM, st);
             (void)hipStreamSynchronize(st);
         }
-        // KV Cache Slabs (9 Full + 39 SWA + 5 DFlash)
+        // KV Cache Slabs (9 Full + 39 SWA [fixed circular ring if enabled!] + 5 DFlash)
+        const size_t kv_elem_b = kv_fp8_ ? 1ULL : 2ULL;
         for (int i = 0; i < 9; ++i) {
-            g.k_full[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_FULL_TP4 * HEAD_DIM, g.allocs, true);
-            g.v_full[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_FULL_TP4 * V_HEAD_DIM, g.allocs, true);
+            g.k_full[i] = g_alloc<uint8_t>(static_cast<size_t>(kv_cap) * NKV_FULL_TP4 * HEAD_DIM * kv_elem_b, g.allocs, true);
+            g.v_full[i] = g_alloc<uint8_t>(static_cast<size_t>(kv_cap) * NKV_FULL_TP4 * V_HEAD_DIM * kv_elem_b, g.allocs, true);
         }
+        const size_t swa_slots = static_cast<size_t>(swa_total_slots_);
         for (int i = 0; i < 39; ++i) {
-            g.k_swa[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_SWA_TP4 * HEAD_DIM, g.allocs, true);
-            g.v_swa[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_SWA_TP4 * V_HEAD_DIM, g.allocs, true);
+            g.k_swa[i] = g_alloc<uint8_t>(swa_slots * NKV_SWA_TP4 * HEAD_DIM * kv_elem_b, g.allocs, true);
+            g.v_swa[i] = g_alloc<uint8_t>(swa_slots * NKV_SWA_TP4 * V_HEAD_DIM * kv_elem_b, g.allocs, true);
         }
         for (int i = 0; i < 5; ++i) {
             g.df_k[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * 2 * 128, g.allocs, true);
             g.df_v[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * 2 * 128, g.allocs, true);
         }
-
         // Express AQL solo metadata buffers
         g.req_to_token = g_alloc<int32_t>(max_pos_, g.allocs, true);
         g.req_pool_idx = g_alloc<int64_t>(1, g.allocs, true);
@@ -1229,6 +1527,8 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.positions = g_alloc<int64_t>(8, g.allocs, true);
         g.locations = g_alloc<int64_t>(8, g.allocs, true);
         g.locations_i32 = g_alloc<int32_t>(8, g.allocs, true);
+        g.swa_locations = g_alloc<int64_t>(8, g.allocs, true);
+        g.swa_ring_base = g_alloc<int64_t>(1, g.allocs, true);
         g.df_pos = g_alloc<int64_t>(8, g.allocs, true);
         g.df_loc = g_alloc<int64_t>(8, g.allocs, true);
         g.df_loc_i32 = g_alloc<int32_t>(8, g.allocs, true);
@@ -1252,6 +1552,11 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.dyn_tok_ids = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_pos = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
+        g.dyn_swa_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
+        g.dyn_swa_loc_i32 = g_alloc<int32_t>(MAX_PREFILL_CHUNK, g.allocs);
+        g.pf_contig_idx = g_alloc<int32_t>(MAX_PREFILL_CHUNK, g.allocs);
+        g.pf_prefix_slots = g_alloc<int32_t>(static_cast<size_t>(max_pos_) * 2, g.allocs);
+        g.pf_prefix_dst = g_alloc<int32_t>(static_cast<size_t>(max_pos_) * 2, g.allocs);
         g.dyn_kv_slots = g_alloc<int32_t>(static_cast<size_t>(cfg_.max_seq_len) * 64, g.allocs);
         g.dyn_kv_offsets = g_alloc<int32_t>(128, g.allocs);
         g.dyn_q_offsets = g_alloc<int32_t>(128, g.allocs);
@@ -1312,6 +1617,7 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.bulk_aux_save = g_alloc<uint16_t>(static_cast<size_t>(MAX_MODE2_SLICE_CHUNK) * 5 * H_DIM, g.allocs);
         g.bulk_pos_save = g_alloc<int64_t>(MAX_MODE2_SLICE_CHUNK, g.allocs);
         g.bulk_loc_save = g_alloc<int64_t>(MAX_MODE2_SLICE_CHUNK, g.allocs);
+        g.bulk_swa_loc_save = g_alloc<int64_t>(MAX_MODE2_SLICE_CHUNK, g.allocs);
         g.batch_df_sel_idx = g_alloc<int32_t>(512, g.allocs);
         g.batch_df_next = g_alloc<int64_t>(512, g.allocs);
         g.batch_df_pos = g_alloc<int64_t>(512, g.allocs);
@@ -1456,6 +1762,7 @@ void MiMoV2ModelPackage::build_express_aql_program() {
         mq0.ctl = g.mq_ctl; mq0.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; mq0.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
         mq0.rank = r; mq0.tp = 4; mq0.M = 8; mq0.num_q_heads = 16; mq0.num_kv_heads = 1;
         mq0.skip_ar = 1; mq0.cos_sin_bf16 = 1; mq0.eps = EPS; mq0.v_scale = v_scale_;
+        mq0.swa_mode = kv_fp8_ ? 2 : 0;
         add(rt::K_MOEAR_QKV_FAST16_SKIPAR, mq0, 32 + 16 * 6 + 10, 1, 1, 1024, 304);
 
         rt::VerifyAttnParams va0{};
@@ -1465,9 +1772,9 @@ void MiMoV2ModelPackage::build_express_aql_program() {
         va0.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; va0.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
         va0.bs = 1; va0.max_q_len = 8; va0.nq = 16; va0.nkv = 1; va0.sliding_window = -1; va0.num_splits = 152;
         va0.append_extend_kv = 1; va0.d_qk = 192; va0.is_causal = 1; va0.sm_scale = SM_SCALE_TARGET;
+        va0.kv_fp8 = kv_fp8_ ? 1 : 0;
         va0.k_scale_val = 1.0f; va0.v_scale_val = 1.0f; va0.done_cnt = g.va_done_cnt;
-        add(rt::K_VERIFY_ATTN_FULL_BS1_1L, va0, 152 * 4, 1, 1, 256);
-
+        add(kv_fp8_ ? rt::K_VERIFY_ATTN_FULL_BS1_1L_FP8 : rt::K_VERIFY_ATTN_FULL_BS1_1L, va0, 152 * 4, 1, 1, 256);
         rt::XgpuOParams xo0{};
         for (int p = 0; p < 4; ++p) xo0.ipc[p] = xo_ipc_ptrs_[p];
         xo0.attn_out = g.attn_out; xo0.w_pack = l0.wo_p; xo0.w_scale = l0.wo_s;
@@ -1495,14 +1802,16 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 mq.x_partial = xp; mq.moe_ids = mi; mq.resid = g.resid_a; mq.gamma = lw.in_norm; mq.res_out = g.resid_b;
                 mq.q_act = g.mq_q_act; mq.s_act = g.mq_s_act; mq.ss_buf = g.mq_ss_buf; mq.ch_ready = g.mq_ch_ready;
                 mq.wq_pack = lw.wq_p; mq.sq = lw.sq; mq.positions = g.positions; mq.cos_sin_cache = g.cs_swa;
-                mq.locations = g.locations; mq.q_out = g.q_buf; mq.k_cache = g.k_swa[si]; mq.v_cache = g.v_swa[si];
+                mq.locations = swa_ring_pool_ ? g.swa_locations : g.locations;
+                mq.q_out = g.q_buf; mq.k_cache = g.k_swa[si]; mq.v_cache = g.v_swa[si];
                 mq.ctl = g.mq_ctl; mq.k_stride0 = NKV_SWA_TP4 * HEAD_DIM; mq.v_stride0 = NKV_SWA_TP4 * V_HEAD_DIM;
                 mq.rank = r; mq.tp = 4; mq.M = 8; mq.num_q_heads = 16; mq.num_kv_heads = 2;
                 mq.skip_ar = 0; mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
                 mq.swa_out = g.attn_out; mq.swa_qo_indptr = g.qo_indptr; mq.swa_kv_indptr = g.win_kv_indptr;
                 mq.swa_kv_indices = g.win_kv_indices; mq.swa_sinks = lw.sink;
                 mq.swa_bs = 1; mq.swa_max_q_len = 8; mq.swa_window = 128; mq.swa_sink_bf16 = 1;
-                mq.swa_append_extend_kv = 1; mq.swa_sm_scale = SM_SCALE_TARGET; mq.swa_mode = 1;
+                mq.swa_append_extend_kv = 1; mq.swa_sm_scale = SM_SCALE_TARGET;
+                mq.swa_mode = 1 | (kv_fp8_ ? 2 : 0);
                 add(prev_dense ? rt::K_MOEAR_QKV_SWA_AR_NOID : rt::K_MOEAR_QKV_SWA_AR_IDS,
                     mq, 32 + 16 * 6 + 2 * 10 + 16 * 8, 1, 1, 1024, 304);
             } else {
@@ -1516,6 +1825,7 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 mq.ctl = g.mq_ctl; mq.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; mq.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
                 mq.rank = r; mq.tp = 4; mq.M = 8; mq.num_q_heads = 16; mq.num_kv_heads = 1;
                 mq.skip_ar = 0; mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
+                mq.swa_mode = kv_fp8_ ? 2 : 0;
                 add(rt::K_MOEAR_QKV_FAST16_AR_IDS, mq, 32 + 16 * 6 + 10, 1, 1, 1024, 304);
 
                 rt::VerifyAttnParams va{};
@@ -1525,10 +1835,10 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 va.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; va.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
                 va.bs = 1; va.max_q_len = 8; va.nq = 16; va.nkv = 1; va.sliding_window = -1; va.num_splits = 152;
                 va.append_extend_kv = 1; va.d_qk = 192; va.is_causal = 1; va.sm_scale = SM_SCALE_TARGET;
+                va.kv_fp8 = kv_fp8_ ? 1 : 0;
                 va.k_scale_val = 1.0f; va.v_scale_val = 1.0f; va.done_cnt = g.va_done_cnt;
-                add(rt::K_VERIFY_ATTN_FULL_BS1_1L, va, 152 * 4, 1, 1, 256);
+                add(kv_fp8_ ? rt::K_VERIFY_ATTN_FULL_BS1_1L_FP8 : rt::K_VERIFY_ATTN_FULL_BS1_1L, va, 152 * 4, 1, 1, 256);
             }
-
             if (int slot = aux_slot_for_layer(lid - 1); slot >= 0) {
                 rt::AuxCaptureArgs ac{g.resid_b, g.aux_cat, slot, 8};
                 add(rt::K_GLUE_AUX_CAPTURE, ac, 8, 1, 1, 256, 24, false);
@@ -1685,15 +1995,22 @@ void MiMoV2ModelPackage::build_express_aql_program() {
             dhp.rank = r; dhp.tp = 4; dhp.bs = 7; dhp.topk = 1;
             add(rt::K_DRAFT_HEAD_BF16_M8, dhp, 1216, 1, 1, 256);
             int post_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
+            if (swa_ring_pool_) post_flags |= (1 << 10);
             rt::DflashPostDraftParams postp{};
             postp.block_ids = g.block_ids; postp.draft_next = g.draft_next;
             postp.positions = g.df_pos; postp.out_cache_loc = g.df_loc;
             postp.req_pool_indices = g.req_pool_idx; postp.prefix_lens = g.prefix_lens;
-            postp.req_to_token = g.req_to_token; postp.draft_tokens_out = g.cand_tokens;
-            postp.g_positions = g.positions; postp.g_out_cache_loc = g.locations_i32;
+            postp.req_to_token = g.req_to_token;
+            postp.token_mapping = swa_ring_pool_ ? reinterpret_cast<const void*>(static_cast<uintptr_t>(swa_ring_stride_)) : nullptr;
+            postp.draft_tokens_out = g.cand_tokens;
+            postp.g_input_ids = swa_ring_pool_ ? g.locations : nullptr;
+            postp.g_positions = g.positions;
+            postp.g_out_cache_loc = g.locations_i32;
+            postp.g_seq_lens = swa_ring_pool_ ? g.swa_ring_base : nullptr;
             postp.qo_indptr = g.qo_indptr; postp.kv_indptr = g.kv_indptr; postp.kv_indices = g.kv_indices;
             postp.win_kv_indptr = g.win_kv_indptr; postp.win_kv_indices = g.win_kv_indices;
-            postp.win_kv_offsets = g.win_kv_offsets; postp.swa_out_cache_loc = g.locations;
+            postp.win_kv_offsets = g.win_kv_offsets;
+            postp.swa_out_cache_loc = swa_ring_pool_ ? g.swa_locations : g.locations;
             postp.req_to_token_stride = max_pos_; postp.bs = 1; postp.block_size = 8;
             postp.swa_size = 128; postp.swa_out_cap = 8; postp.full_wgs_per_req = 1; postp.win_wgs_per_req = 1;
             postp.flags = post_flags;
@@ -1753,7 +2070,7 @@ void MiMoV2ModelPackage::run_layers_fused(
             }
             (void)hipMemcpyAsync(g.dyn_kv_offsets, kv_offsets_host, (bs + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(g.dyn_q_offsets, q_offsets_host, (bs + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            if (use_fast_verify_attn && swa_offsets_host) {
+            if (swa_slots_host && swa_offsets_host) {
                 if (total_swa_slots > 0) {
                     (void)hipMemcpyAsync(g.dyn_swa_slots, swa_slots_host, total_swa_slots * sizeof(int32_t), hipMemcpyHostToDevice, st);
                 }
@@ -1786,8 +2103,8 @@ void MiMoV2ModelPackage::run_layers_fused(
             hipStream_t st = aql_->stream(r);
             auto& g = gpus_[r];
             const auto& lw = g.layers[lid];
-            uint16_t* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
-            uint16_t* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
+            void* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
+            void* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
 
             rt::MoearQkvParams mq{};
             for (int p = 0; p < 4; ++p) mq.ipc[p] = mq_ipc_ptrs_[p];
@@ -1804,12 +2121,14 @@ void MiMoV2ModelPackage::run_layers_fused(
             mq.q_act = g.mq_q_act; mq.s_act = g.mq_s_act; mq.ss_buf = g.mq_ss_buf; mq.ch_ready = g.mq_ch_ready;
             mq.wq_pack = lw.wq_p; mq.sq = lw.sq; mq.positions = g.dyn_pos;
             mq.cos_sin_cache = is_swa ? g.cs_swa : g.cs_full;
-            mq.locations = g.dyn_loc; mq.q_out = g.q_buf; mq.k_cache = kc; mq.v_cache = vc; mq.ctl = g.mq_ctl;
+            mq.locations = (is_swa && swa_ring_pool_) ? g.dyn_swa_loc : g.dyn_loc;
+            mq.q_out = g.q_buf; mq.k_cache = kc; mq.v_cache = vc; mq.ctl = g.mq_ctl;
             mq.k_stride0 = nkv * HEAD_DIM; mq.v_stride0 = nkv * V_HEAD_DIM;
             mq.rank = r; mq.tp = 4; mq.M = M; mq.num_q_heads = NQ_TP4; mq.num_kv_heads = nkv;
             mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
+            mq.swa_mode = kv_fp8_ ? 2 : 0;
             int rc = aql_->launch_moear_qkv(mq, st);
-            if (rc != 0) throw std::runtime_error("launch_moear_qkv failed (lid=" + std::to_string(lid) + ")");
+            if (rc != 0) throw std::runtime_error("launch_moear_qkv failed (lid=" + std::to_string(lid) + " r=" + std::to_string(r) + " M=" + std::to_string(M) + " rc=" + std::to_string(rc) + ")");
         }
 
         // Stage 2: Aux hidden capture + Fast VerifyAttn (decode/verify) or Zero-Sync MFMA FlashAttn (prefill)!
@@ -1818,8 +2137,8 @@ void MiMoV2ModelPackage::run_layers_fused(
             hipStream_t st = aql_->stream(r);
             auto& g = gpus_[r];
             const auto& lw = g.layers[lid];
-            uint16_t* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
-            uint16_t* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
+            void* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
+            void* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
 
             if (prev_aux_slot >= 0) {
                 gpu::capture_aux_slot(g.resid_b, g.aux_cat, prev_aux_slot, M, H_DIM, st);
@@ -1831,7 +2150,7 @@ void MiMoV2ModelPackage::run_layers_fused(
                 va.qo_indptr = g.dyn_q_offsets;
                 va.kv_indptr = is_swa ? g.dyn_swa_offsets : g.dyn_kv_offsets;
                 va.kv_indices = is_swa ? g.dyn_swa_slots : g.dyn_kv_slots;
-                va.cache_loc = g.dyn_loc_i32;
+                va.cache_loc = (is_swa && swa_ring_pool_) ? g.dyn_swa_loc_i32 : g.dyn_loc_i32;
                 va.sinks = is_swa ? lw.sink : nullptr;
                 va.out = g.attn_out;
                 va.part_o = g.va_part_o; va.part_ml = g.va_part_ml;
@@ -1840,28 +2159,44 @@ void MiMoV2ModelPackage::run_layers_fused(
                 va.sliding_window = is_swa ? sliding_window_ : -1;
                 va.num_splits = is_swa ? 1 : (bs <= 4 ? 152 : 304);
                 va.sink_bf16 = 1; va.append_extend_kv = 0; va.d_qk = HEAD_DIM; va.is_causal = 1;
-                va.sm_scale = SM_SCALE_TARGET; va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
+                va.sm_scale = SM_SCALE_TARGET;
+                va.kv_fp8 = kv_fp8_ ? 1 : 0;
+                va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
                 va.done_cnt = (bs <= 4) ? g.va_done_cnt : nullptr;
                 int vrc = aql_->launch_verify_attn(va, st);
                 if (vrc != 0) throw std::runtime_error("launch_verify_attn failed (rc=" + std::to_string(vrc) + ")");
-            } else if (bs == 1 && M >= 32 && total_kv_slots > 0 && total_kv_slots <= max_pos_) {
-                bool contig = (kv_slots_host != nullptr && kv_slots_host[0] >= 0);
+            } else if (bs == 1 && M >= 32 && total_kv_slots > 0 && total_kv_slots <= max_pos_ &&
+                       !(is_swa && swa_ring_pool_ && M > swa_ring_stride_)) {
+                const int32_t* eff_slots_h = (is_swa && swa_ring_pool_ && swa_slots_host) ? swa_slots_host : kv_slots_host;
+                const int eff_total_kv = (is_swa && swa_ring_pool_ && swa_slots_host) ? total_swa_slots : total_kv_slots;
+                const int32_t* eff_slots_d = (is_swa && swa_ring_pool_ && swa_slots_host) ? g.dyn_swa_slots : g.dyn_kv_slots;
+                const int32_t* eff_offs_d = (is_swa && swa_ring_pool_ && swa_offsets_host) ? g.dyn_swa_offsets : g.dyn_kv_offsets;
+                bool contig = (!kv_fp8_ && eff_slots_h != nullptr && eff_total_kv > 0 && eff_slots_h[0] >= 0);
                 if (contig) {
-                    int32_t s0 = kv_slots_host[0];
-                    for (int i = 1; i < total_kv_slots; ++i) {
-                        if (kv_slots_host[i] != s0 + i) { contig = false; break; }
+                    int32_t s0 = eff_slots_h[0];
+                    for (int i = 1; i < eff_total_kv; ++i) {
+                        if (eff_slots_h[i] != s0 + i) { contig = false; break; }
                     }
                 }
-                const uint16_t* k_use = contig ? (kc + static_cast<size_t>(kv_slots_host[0]) * nkv * HEAD_DIM) : g.pf_k_contig;
-                const uint16_t* v_use = contig ? (vc + static_cast<size_t>(kv_slots_host[0]) * nkv * V_HEAD_DIM) : g.pf_v_contig;
+                const uint16_t* k_use = contig ? (static_cast<const uint16_t*>(kc) + static_cast<size_t>(eff_slots_h[0]) * nkv * HEAD_DIM) : g.pf_k_contig;
+                const uint16_t* v_use = contig ? (static_cast<const uint16_t*>(vc) + static_cast<size_t>(eff_slots_h[0]) * nkv * V_HEAD_DIM) : g.pf_v_contig;
                 if (!contig) {
-                    gpu::gather_kv_contiguous_bf16(kc, vc, g.dyn_kv_slots, g.pf_k_contig, g.pf_v_contig,
-                                                   total_kv_slots, nkv, HEAD_DIM, V_HEAD_DIM, st);
+                    if (kv_fp8_) {
+                        gpu::gather_kv_contiguous_fp8_fnuz_to_bf16(
+                            static_cast<const uint8_t*>(kc), static_cast<const uint8_t*>(vc),
+                            eff_slots_d, g.pf_k_contig, g.pf_v_contig,
+                            eff_total_kv, nkv, HEAD_DIM, V_HEAD_DIM, 1.0f, 1.0f, st);
+                    } else {
+                        gpu::gather_kv_contiguous_bf16(
+                            static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                            eff_slots_d, g.pf_k_contig, g.pf_v_contig,
+                            eff_total_kv, nkv, HEAD_DIM, V_HEAD_DIM, st);
+                    }
                 }
                 if (is_swa) {
                     rt::SwaPrefillParams sp{};
                     sp.q = g.q_buf; sp.k = k_use; sp.v = v_use;
-                    sp.cu_seqlens_q = g.dyn_q_offsets; sp.cu_seqlens_k = g.dyn_kv_offsets;
+                    sp.cu_seqlens_q = g.dyn_q_offsets; sp.cu_seqlens_k = eff_offs_d;
                     sp.sinks = lw.sink; sp.out = g.attn_out;
                     sp.q_stride0 = static_cast<int64_t>(NQ_TP4) * HEAD_DIM;
                     sp.k_stride0 = static_cast<int64_t>(nkv) * HEAD_DIM;
@@ -1873,21 +2208,39 @@ void MiMoV2ModelPackage::run_layers_fused(
                     if (aql_->launch_swa128_prefill(sp, st) != 0) throw std::runtime_error("launch_swa128_prefill failed");
                 } else if (aql_->has_fmha_v3()) {
                     if (aql_->launch_fmha_v3_causal_group(
-                            r, g.q_buf, k_use, v_use, g.attn_out, g.dyn_q_offsets, g.dyn_kv_offsets,
-                            1, M, total_kv_slots, NQ_TP4, nkv, SM_SCALE_TARGET, st) != 0) {
+                            r, g.q_buf, k_use, v_use, g.attn_out, g.dyn_q_offsets, eff_offs_d,
+                            1, M, eff_total_kv, NQ_TP4, nkv, SM_SCALE_TARGET, st) != 0) {
                         throw std::runtime_error("launch_fmha_v3_causal_group failed");
                     }
+                } else if (kv_fp8_) {
+                    gpu::paged_attention_fp8_fnuz(
+                        g.q_buf, static_cast<const uint8_t*>(kc), static_cast<const uint8_t*>(vc),
+                        eff_slots_d, eff_offs_d, g.dyn_q_offsets,
+                        lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
+                        -1, SM_SCALE_TARGET, 1.0f, 1.0f, st, M);
                 } else {
                     gpu::paged_attention_bf16(
-                        g.q_buf, kc, vc, g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
+                        g.q_buf, static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                        eff_slots_d, eff_offs_d, g.dyn_q_offsets,
                         lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
                         -1, SM_SCALE_TARGET, st, M);
                 }
             } else {
-                gpu::paged_attention_bf16(
-                    g.q_buf, kc, vc, g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
-                    lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
-                    is_swa ? sliding_window_ : -1, SM_SCALE_TARGET, st, M);
+                const int32_t* eff_slots_d = (is_swa && swa_ring_pool_ && swa_slots_host) ? g.dyn_swa_slots : g.dyn_kv_slots;
+                const int32_t* eff_offs_d = (is_swa && swa_ring_pool_ && swa_offsets_host) ? g.dyn_swa_offsets : g.dyn_kv_offsets;
+                if (kv_fp8_) {
+                    gpu::paged_attention_fp8_fnuz(
+                        g.q_buf, static_cast<const uint8_t*>(kc), static_cast<const uint8_t*>(vc),
+                        eff_slots_d, eff_offs_d, g.dyn_q_offsets,
+                        lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
+                        is_swa ? sliding_window_ : -1, SM_SCALE_TARGET, 1.0f, 1.0f, st, M);
+                } else {
+                    gpu::paged_attention_bf16(
+                        g.q_buf, static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                        eff_slots_d, eff_offs_d, g.dyn_q_offsets,
+                        lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
+                        is_swa ? sliding_window_ : -1, SM_SCALE_TARGET, st, M);
+                }
             }
         }
         pending_partial_in_dense = false;
@@ -2000,12 +2353,21 @@ void MiMoV2ModelPackage::run_layers_fused(
 void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
     int M, int chunk_start, int chunk_end,
     const int32_t* kv_slots_host,
+    const int32_t* swa_slots_host,
     const LayerTransferHandle* h2d_handle,
     int bs,
     const int32_t* q_offsets_host,
     const int32_t* kv_offsets_host,
     int max_q_len,
-    int max_kv_len) {
+    int max_kv_len,
+    const int32_t* swa_offsets_host,
+    const int32_t* pf_contig_idx_host,
+    const int32_t* pf_prefix_slots_host,
+    const int32_t* pf_prefix_dst_host,
+    int pf_prefix_count,
+    const int32_t* pf_swa_prefix_slots_host,
+    const int32_t* pf_swa_prefix_dst_host,
+    int pf_swa_prefix_count) {
     const int m0 = std::min(MAX_MOE_V17_ROWS, std::max(M - MAX_MOE_V17_ROWS, (M / 2) & ~127));
     const int m1 = M - m0;
     const bool use_2mb = (m0 >= 128 && m1 >= 128 && m0 <= MAX_MOE_V17_ROWS && m1 <= MAX_MOE_V17_ROWS);
@@ -2015,7 +2377,12 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
     const int eff_max_q = (max_q_len > 0) ? max_q_len : M;
     const int eff_max_kv = (max_kv_len > 0) ? max_kv_len : total_kv;
 
-    bool contiguous_kv = (bs == 1 && total_kv > 0 && kv_slots_host[0] >= 0);
+    // Direct BF16 contiguous K/V scratch mode: ALWAYS used when kv_fp8_ OR swa_ring_pool_!
+    // Freshly computed K/V are written directly to pf_k_contig/pf_v_contig in BF16 alongside
+    // quantized FP8 (or BF16) cache writes, and ONLY cached prefix tokens are gathered+dequantized!
+    const bool use_direct_contig = (kv_fp8_ || swa_ring_pool_) && (total_kv > 0 && total_kv <= max_pos_);
+
+    bool contiguous_kv = (!use_direct_contig && bs == 1 && total_kv > 0 && kv_slots_host[0] >= 0);
     if (contiguous_kv) {
         int32_t s0 = kv_slots_host[0];
         for (int i = 1; i < total_kv; ++i) {
@@ -2023,18 +2390,33 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
         }
     }
     const int32_t base_slot = contiguous_kv ? kv_slots_host[0] : 0;
-    const bool can_gather_fast = (!contiguous_kv && total_kv > 0 && total_kv <= max_pos_);
+    const bool can_gather_fast = (!use_direct_contig && !contiguous_kv && total_kv > 0 && total_kv <= max_pos_);
 
     int32_t h_q_offs_1[2] = {0, M};
     int32_t h_kv_offs_1[2] = {0, total_kv};
     const int32_t* q_offs_ptr = (bs == 1 || !q_offsets_host) ? h_q_offs_1 : q_offsets_host;
     const int32_t* kv_offs_ptr = (bs == 1 || !kv_offsets_host) ? h_kv_offs_1 : kv_offsets_host;
+    (void)swa_slots_host;
+    (void)swa_offsets_host;
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
         hipStream_t st = aql_->stream(r);
         auto& g = gpus_[r];
-        if (!contiguous_kv && total_kv > 0) {
+        if (!use_direct_contig && !contiguous_kv && total_kv > 0) {
             (void)hipMemcpyAsync(g.dyn_kv_slots, kv_slots_host, total_kv * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        }
+        if (use_direct_contig) {
+            if (pf_contig_idx_host) {
+                (void)hipMemcpyAsync(g.pf_contig_idx, pf_contig_idx_host, M * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            }
+            if (pf_prefix_count > 0 && pf_prefix_slots_host && pf_prefix_dst_host) {
+                (void)hipMemcpyAsync(g.pf_prefix_slots, pf_prefix_slots_host, pf_prefix_count * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(g.pf_prefix_dst, pf_prefix_dst_host, pf_prefix_count * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            }
+            if (pf_swa_prefix_count > 0 && pf_swa_prefix_slots_host && pf_swa_prefix_dst_host) {
+                (void)hipMemcpyAsync(g.pf_prefix_slots + pf_prefix_count, pf_swa_prefix_slots_host, pf_swa_prefix_count * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(g.pf_prefix_dst + pf_prefix_count, pf_swa_prefix_dst_host, pf_swa_prefix_count * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            }
         }
         (void)hipMemcpyAsync(g.dyn_q_offsets, q_offs_ptr, (bs + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_kv_offsets, kv_offs_ptr, (bs + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st);
@@ -2116,6 +2498,10 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
         gpu::rmsnorm_bf16(gpus_[r].pf_res0, gpus_[r].layers[0].in_norm, gpus_[r].pf_norm0, M, H_DIM, EPS, aql_->stream(r));
     }
 
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipGetLastError();
+    }
     bool has_ovl_pending = false;
     for (int lid = 0; lid < NUM_LAYERS; ++lid) {
         if (h2d_handle && h2d_handle->consumer_id >= 0 && kv_xfer_) {
@@ -2134,8 +2520,8 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
             const auto& lw = g.layers[lid];
             uint16_t* cur_res = (par == 0) ? g.pf_res0 : g.pf_res1;
             uint16_t* cur_norm = (par == 0) ? g.pf_norm0 : g.pf_norm1;
-            uint16_t* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
-            uint16_t* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
+            void* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
+            void* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
 
             if (has_ovl_pending) {
                 (void)hipStreamWaitEvent(s_comp, g.ev_ar_ma, 0);
@@ -2153,25 +2539,51 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
                 run_qkv_slice(r, lid, cur_norm, g.pf_qkv, M, s_comp);
             }
 
-            if (aql_->launch_rope_kv(
-                    g.pf_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full, g.dyn_loc,
-                    g.q_buf, kc, vc, M, NQ_TP4, nkv, 64,
-                    static_cast<int64_t>(nkv) * HEAD_DIM, static_cast<int64_t>(nkv) * V_HEAD_DIM,
-                    v_scale_, 1, s_comp) != 0) {
-                throw std::runtime_error("launch_rope_kv failed");
-            }
-
-            if (contiguous_kv || can_gather_fast) {
-                const uint16_t* k_use = contiguous_kv ? (kc + static_cast<size_t>(base_slot) * nkv * HEAD_DIM) : g.pf_k_contig;
-                const uint16_t* v_use = contiguous_kv ? (vc + static_cast<size_t>(base_slot) * nkv * V_HEAD_DIM) : g.pf_v_contig;
-                if (!contiguous_kv) {
-                    gpu::gather_kv_contiguous_bf16(kc, vc, g.dyn_kv_slots, g.pf_k_contig, g.pf_v_contig,
-                                                   total_kv, nkv, HEAD_DIM, V_HEAD_DIM, s_comp);
+            const int64_t* cache_locs_d = (is_swa && swa_ring_pool_) ? g.dyn_swa_loc : g.dyn_loc;
+            if (use_direct_contig) {
+                // 1. Rotate Q/K, write cache (FP8 or BF16; SWA writes ONLY tail window slots into ring!),
+                //    AND write freshly-computed BF16 K/V directly into pf_k_contig/pf_v_contig[pf_contig_idx]!
+                int rkv_rc = aql_->launch_rope_kv_ex(
+                        g.pf_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full, cache_locs_d,
+                        g.q_buf, kc, vc,
+                        g.pf_k_contig, g.pf_v_contig, pf_contig_idx_host ? g.pf_contig_idx : nullptr,
+                        M, NQ_TP4, nkv, 64,
+                        static_cast<int64_t>(nkv) * HEAD_DIM, static_cast<int64_t>(nkv) * V_HEAD_DIM,
+                        v_scale_, 1, kv_fp8_ ? 1 : 0, 1.0f, 1.0f, s_comp);
+                if (rkv_rc != 0) {
+                    throw std::runtime_error("launch_rope_kv_ex (direct contig) failed lid=" + std::to_string(lid) +
+                                             " r=" + std::to_string(r) + " M=" + std::to_string(M) +
+                                             " rc=" + std::to_string(rkv_rc) + " (" +
+                                             std::string(hipGetErrorString(static_cast<hipError_t>(rkv_rc))) + ")");
+                }
+                // 2. Gather/dequant ONLY cached prefix tokens (if any) into pf_k_contig/pf_v_contig!
+                const int pfx_cnt = is_swa ? pf_swa_prefix_count : pf_prefix_count;
+                if (pfx_cnt > 0) {
+                    const int32_t* pfx_sl = is_swa ? (g.pf_prefix_slots + pf_prefix_count) : g.pf_prefix_slots;
+                    const int32_t* pfx_dst = is_swa ? (g.pf_prefix_dst + pf_prefix_count) : g.pf_prefix_dst;
+                    if (kv_fp8_) {
+                        gpu::gather_kv_contiguous_fp8_fnuz_to_bf16(
+                            static_cast<const uint8_t*>(kc), static_cast<const uint8_t*>(vc),
+                            pfx_sl, g.pf_k_contig, g.pf_v_contig,
+                            pfx_cnt, nkv, HEAD_DIM, V_HEAD_DIM, 1.0f, 1.0f, s_comp, pfx_dst);
+                    } else {
+                        gpu::gather_kv_contiguous_bf16(
+                            static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                            pfx_sl, g.pf_k_contig, g.pf_v_contig,
+                            pfx_cnt, nkv, HEAD_DIM, V_HEAD_DIM, s_comp, pfx_dst);
+                    }
                 }
                 if (is_swa) {
                     rt::SwaPrefillParams sp{};
-                    sp.q = g.q_buf; sp.k = k_use; sp.v = v_use;
-                    sp.cu_seqlens_q = g.dyn_q_offsets; sp.cu_seqlens_k = g.dyn_kv_offsets;
+                    sp.q = g.q_buf; sp.k = g.pf_k_contig; sp.v = g.pf_v_contig;
+                    sp.cu_seqlens_q = g.dyn_q_offsets;
+                    if (bs == 1 && chunk_start > 0 && pf_swa_prefix_count == 0) {
+                        sp.k = g.pf_k_contig + static_cast<size_t>(chunk_start) * nkv * HEAD_DIM;
+                        sp.v = g.pf_v_contig + static_cast<size_t>(chunk_start) * nkv * V_HEAD_DIM;
+                        sp.cu_seqlens_k = g.dyn_q_offsets;
+                    } else {
+                        sp.cu_seqlens_k = g.dyn_kv_offsets;
+                    }
                     sp.sinks = lw.sink; sp.out = g.attn_out;
                     sp.q_stride0 = static_cast<int64_t>(NQ_TP4) * HEAD_DIM;
                     sp.k_stride0 = static_cast<int64_t>(nkv) * HEAD_DIM;
@@ -2181,25 +2593,73 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
                     sp.window_size = sliding_window_; sp.cu_i64 = 0; sp.sink_bf16 = 1;
                     sp.sm_scale = SM_SCALE_TARGET;
                     if (aql_->launch_swa128_prefill(sp, s_comp) != 0) {
-                        throw std::runtime_error("launch_swa128_prefill (16K/batch) failed");
+                        throw std::runtime_error("launch_swa128_prefill (direct contig) failed");
                     }
                 } else if (aql_->has_fmha_v3()) {
                     if (aql_->launch_fmha_v3_causal_group(
-                            r, g.q_buf, k_use, v_use, g.attn_out, g.dyn_q_offsets, g.dyn_kv_offsets,
+                            r, g.q_buf, g.pf_k_contig, g.pf_v_contig, g.attn_out, g.dyn_q_offsets, g.dyn_kv_offsets,
                             bs, eff_max_q, eff_max_kv, NQ_TP4, nkv, SM_SCALE_TARGET, s_comp) != 0) {
-                        throw std::runtime_error("launch_fmha_v3_causal_group (16K/batch) failed");
+                        throw std::runtime_error("launch_fmha_v3_causal_group (direct contig) failed");
+                    }
+                } else {
+                    gpu::paged_attention_fp8_fnuz(
+                        g.q_buf, static_cast<const uint8_t*>(kc), static_cast<const uint8_t*>(vc),
+                        g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
+                        lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
+                        -1, SM_SCALE_TARGET, 1.0f, 1.0f, s_comp, M);
+                }
+            } else {
+                if (aql_->launch_rope_kv_ex(
+                        g.pf_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full, cache_locs_d,
+                        g.q_buf, kc, vc, nullptr, nullptr, nullptr, M, NQ_TP4, nkv, 64,
+                        static_cast<int64_t>(nkv) * HEAD_DIM, static_cast<int64_t>(nkv) * V_HEAD_DIM,
+                        v_scale_, 1, kv_fp8_ ? 1 : 0, 1.0f, 1.0f, s_comp) != 0) {
+                    throw std::runtime_error("launch_rope_kv_ex failed");
+                }
+                if (contiguous_kv || can_gather_fast) {
+                    const uint16_t* k_use = contiguous_kv ? (static_cast<const uint16_t*>(kc) + static_cast<size_t>(base_slot) * nkv * HEAD_DIM) : g.pf_k_contig;
+                    const uint16_t* v_use = contiguous_kv ? (static_cast<const uint16_t*>(vc) + static_cast<size_t>(base_slot) * nkv * V_HEAD_DIM) : g.pf_v_contig;
+                    if (!contiguous_kv) {
+                        gpu::gather_kv_contiguous_bf16(
+                            static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                            g.dyn_kv_slots, g.pf_k_contig, g.pf_v_contig,
+                            total_kv, nkv, HEAD_DIM, V_HEAD_DIM, s_comp);
+                    }
+                    if (is_swa) {
+                        rt::SwaPrefillParams sp{};
+                        sp.q = g.q_buf; sp.k = k_use; sp.v = v_use;
+                        sp.cu_seqlens_q = g.dyn_q_offsets; sp.cu_seqlens_k = g.dyn_kv_offsets;
+                        sp.sinks = lw.sink; sp.out = g.attn_out;
+                        sp.q_stride0 = static_cast<int64_t>(NQ_TP4) * HEAD_DIM;
+                        sp.k_stride0 = static_cast<int64_t>(nkv) * HEAD_DIM;
+                        sp.v_stride0 = static_cast<int64_t>(nkv) * V_HEAD_DIM;
+                        sp.out_stride0 = static_cast<int64_t>(NQ_TP4) * V_HEAD_DIM;
+                        sp.bs = bs; sp.max_seqlen_q = eff_max_q; sp.nq = NQ_TP4; sp.nkv = nkv;
+                        sp.window_size = sliding_window_; sp.cu_i64 = 0; sp.sink_bf16 = 1;
+                        sp.sm_scale = SM_SCALE_TARGET;
+                        if (aql_->launch_swa128_prefill(sp, s_comp) != 0) {
+                            throw std::runtime_error("launch_swa128_prefill (16K/batch) failed");
+                        }
+                    } else if (aql_->has_fmha_v3()) {
+                        if (aql_->launch_fmha_v3_causal_group(
+                                r, g.q_buf, k_use, v_use, g.attn_out, g.dyn_q_offsets, g.dyn_kv_offsets,
+                                bs, eff_max_q, eff_max_kv, NQ_TP4, nkv, SM_SCALE_TARGET, s_comp) != 0) {
+                            throw std::runtime_error("launch_fmha_v3_causal_group (16K/batch) failed");
+                        }
+                    } else {
+                        gpu::paged_attention_bf16(
+                            g.q_buf, static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                            g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
+                            lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
+                            -1, SM_SCALE_TARGET, s_comp, M);
                     }
                 } else {
                     gpu::paged_attention_bf16(
-                        g.q_buf, kc, vc, g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
+                        g.q_buf, static_cast<const uint16_t*>(kc), static_cast<const uint16_t*>(vc),
+                        g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
                         lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
-                        -1, SM_SCALE_TARGET, s_comp, M);
+                        is_swa ? sliding_window_ : -1, SM_SCALE_TARGET, s_comp, M);
                 }
-            } else {
-                gpu::paged_attention_bf16(
-                    g.q_buf, kc, vc, g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets,
-                    lw.sink, g.attn_out, bs, NQ_TP4, nkv, HEAD_DIM, V_HEAD_DIM,
-                    is_swa ? sliding_window_ : -1, SM_SCALE_TARGET, s_comp, M);
             }
         }
         has_ovl_pending = false;
@@ -2428,6 +2888,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after) {
             p.x = g.dense_out; p.out = g.dense_out;
             p.ctl = g.pfar_ctl; p.rank = r; p.tp = 4; p.numel = M * H_DIM;
             p.mode = 0; p.grid_wgs = ar_wgs; p.hidden = H_DIM; p.eps = EPS; p.fused_op = 0;
+            (void)hipGetLastError();
             if (aql_->launch_prefill_ar(p, st) != 0) throw std::runtime_error("launch_prefill_ar (dflash fc medium) failed");
             gpu::rmsnorm_bf16(g.dense_out, g.df_hnorm, g.df_ctx_h, M, H_DIM, EPS, st);
             gpu::quant_per_token_fp8_fnuz(g.df_ctx_h, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
@@ -2522,11 +2983,25 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
             req.multimodal.encoded = true;
         }
 
-        std::vector<int64_t> h_tids(M), h_pos(M), h_loc(M);
+        const bool use_2mb_path = (lid_start == 0 && is_chunk_done &&
+                                   (M > MAX_MODE2_SLICE_CHUNK || (swa_ring_pool_ && M > swa_ring_stride_ - sliding_window_)));
+        const bool use_swa_ring = (swa_ring_pool_ && req.swa_ring_slot >= 0);
+        const int64_t ring_base = use_swa_ring ? (1LL + static_cast<int64_t>(req.swa_ring_slot) * swa_ring_stride_) : 0;
+        // When chunk M > swa_ring_stride_ on 2mb direct-contig prefill, only the final `swa_ring_stride_`
+        // tokens of the chunk need to persist in the circular ring (earlier tokens get overwritten by wraparound
+        // anyway, while intra-chunk SWA-128 attention reads ALL tokens from contiguous BF16 pf_k_contig/pf_v_contig!).
+        const int swa_persist_from = (use_swa_ring && use_2mb_path) ? std::max(chunk_start, chunk_end - swa_ring_stride_) : chunk_start;
+        std::vector<int64_t> h_tids(M), h_pos(M), h_loc(M), h_swa_loc(M);
         for (int i = 0; i < M; ++i) {
-            h_tids[i] = req.prompt_token_ids[chunk_start + i];
-            h_pos[i] = chunk_start + i;
-            h_loc[i] = req.kv_slot_ids[chunk_start + i];
+            int pos = chunk_start + i;
+            h_tids[i] = req.prompt_token_ids[pos];
+            h_pos[i] = pos;
+            h_loc[i] = req.kv_slot_ids[pos];
+            if (use_swa_ring) {
+                h_swa_loc[i] = (pos >= swa_persist_from) ? (ring_base + (pos % swa_ring_stride_)) : -1;
+            } else {
+                h_swa_loc[i] = h_loc[i];
+            }
         }
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
@@ -2535,9 +3010,9 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
             (void)hipMemcpyAsync(g.dyn_tok_ids, h_tids.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(g.dyn_pos, h_pos.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(g.dyn_loc, h_loc.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.dyn_swa_loc, h_swa_loc.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
             gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.resid_a, M, H_DIM, st);
         }
-
         if (!req.multimodal.encoded_bf16_host.empty()) {
             for (const auto& [mtid, emb_vec] : req.multimodal.encoded_bf16_host) {
                 int global_occ = 0;
@@ -2563,6 +3038,21 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
         bulk_kv_slots_host_.assign(req.kv_slot_ids.begin(), req.kv_slot_ids.begin() + chunk_end);
         bulk_kv_offs_[0] = 0; bulk_kv_offs_[1] = chunk_end;
         bulk_q_offs_[0] = 0; bulk_q_offs_[1] = M;
+        if (swa_ring_pool_ && req.swa_ring_slot >= 0) {
+            const int32_t rb = 1 + req.swa_ring_slot * swa_ring_stride_;
+            const int swa_beg = (req.state_cached_prefix_len > 0 || chunk_start > req.cached_prefix_len)
+                                    ? std::max(0, chunk_start - sliding_window_)
+                                    : chunk_start;
+            bulk_swa_slots_host_.resize(static_cast<size_t>(chunk_end - swa_beg));
+            for (int p = swa_beg; p < chunk_end; ++p) {
+                bulk_swa_slots_host_[static_cast<size_t>(p - swa_beg)] = rb + (p % swa_ring_stride_);
+            }
+            bulk_swa_offs_[0] = 0;
+            bulk_swa_offs_[1] = chunk_end - swa_beg;
+        } else {
+            bulk_swa_slots_host_.clear();
+            bulk_swa_offs_[0] = 0; bulk_swa_offs_[1] = 0;
+        }
     } else {
         // Mode 2 Resume: restore saved bulk prefill hidden state, pending partial & aux_cat from GPU D2D save slots!
         for (int r = 0; r < 4; ++r) {
@@ -2578,20 +3068,66 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
             (void)hipMemcpyAsync(g.aux_cat, g.bulk_aux_save, static_cast<size_t>(M) * 5 * H_DIM * 2, hipMemcpyDeviceToDevice, st);
             (void)hipMemcpyAsync(g.dyn_pos, g.bulk_pos_save, static_cast<size_t>(M) * sizeof(int64_t), hipMemcpyDeviceToDevice, st);
             (void)hipMemcpyAsync(g.dyn_loc, g.bulk_loc_save, static_cast<size_t>(M) * sizeof(int64_t), hipMemcpyDeviceToDevice, st);
+            (void)hipMemcpyAsync(g.dyn_swa_loc, g.bulk_swa_loc_save, static_cast<size_t>(M) * sizeof(int64_t), hipMemcpyDeviceToDevice, st);
         }
     }
 
     LayerTransferHandle h2d_handle{req.h2d_layer_consumer_id, req.h2d_layer_fence_id};
-    if (M > MAX_MODE2_SLICE_CHUNK && lid_start == 0 && is_chunk_done) {
-        // Full-Speed 16K 2-Microbatch Overlapped Prefill (>50K tok/s target!)
+    // Always route chunks > swa_ring_stride_ (or > MAX_MODE2_SLICE_CHUNK) through 2mb direct-contig prefill
+    // so SWA-128 attention reads full chunk BF16 K/V from scratch without ring wraparound aliasing!
+    const bool need_2mb = (lid_start == 0 && is_chunk_done &&
+                           (M > MAX_MODE2_SLICE_CHUNK || (swa_ring_pool_ && M > swa_ring_stride_ - sliding_window_)));
+    if (need_2mb) {
+        std::vector<int32_t> pf_contig_idx(M);
+        for (int i = 0; i < M; ++i) pf_contig_idx[i] = chunk_start + i;
+        std::vector<int32_t> pf_pfx_slots, pf_pfx_dst;
+        std::vector<int32_t> pf_swa_pfx_slots, pf_swa_pfx_dst;
+        if (chunk_start > 0) {
+            pf_pfx_slots.resize(chunk_start);
+            pf_pfx_dst.resize(chunk_start);
+            for (int p = 0; p < chunk_start; ++p) {
+                pf_pfx_slots[p] = req.kv_slot_ids[p];
+                pf_pfx_dst[p] = p;
+            }
+            // Only gather SWA ring prefix tokens if an exact SWA ring checkpoint was restored (or prior chunk ran)!
+            // On a tail-128 rollback prefix hit, chunk_start tokens were NOT in the fresh SWA ring, and the
+            // first 128 tokens of the chunk are the re-prefilled tail that rebuilds the SWA window from scratch!
+            if (!swa_ring_pool_ || req.state_cached_prefix_len > 0 || chunk_start > req.cached_prefix_len) {
+                const int swa_pfx_beg = std::max(0, chunk_start - sliding_window_);
+                const int swa_pfx_cnt = chunk_start - swa_pfx_beg;
+                pf_swa_pfx_slots.resize(swa_pfx_cnt);
+                pf_swa_pfx_dst.resize(swa_pfx_cnt);
+                const int32_t rb = (swa_ring_pool_ && req.swa_ring_slot >= 0) ? (1 + req.swa_ring_slot * swa_ring_stride_) : 0;
+                for (int p = swa_pfx_beg; p < chunk_start; ++p) {
+                    pf_swa_pfx_slots[p - swa_pfx_beg] = (swa_ring_pool_ && req.swa_ring_slot >= 0)
+                                                            ? (rb + (p % swa_ring_stride_))
+                                                            : req.kv_slot_ids[p];
+                    pf_swa_pfx_dst[p - swa_pfx_beg] = p;
+                }
+            }
+        }
         run_prefill_2mb_overlapped(
             M, chunk_start, chunk_end, bulk_kv_slots_host_.data(),
-            (h2d_handle.consumer_id >= 0) ? &h2d_handle : nullptr);
+            bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_slots_host_.data(),
+            (h2d_handle.consumer_id >= 0) ? &h2d_handle : nullptr,
+            1, nullptr, nullptr, 0, 0,
+            bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_offs_,
+            pf_contig_idx.data(),
+            pf_pfx_slots.empty() ? nullptr : pf_pfx_slots.data(),
+            pf_pfx_dst.empty() ? nullptr : pf_pfx_dst.data(),
+            static_cast<int>(pf_pfx_slots.size()),
+            pf_swa_pfx_slots.empty() ? nullptr : pf_swa_pfx_slots.data(),
+            pf_swa_pfx_dst.empty() ? nullptr : pf_swa_pfx_dst.data(),
+            static_cast<int>(pf_swa_pfx_slots.size()));
     } else {
+        // For Mode 2 small chunks (<= MAX_MODE2_SLICE_CHUNK), bound chunk <= swa_ring_stride_ - sliding_window_
+        // so SWA ring never overwrites active window tokens during the chunk!
         run_layers_fused(
             lid_start, lid_end, M, 1, M,
             bulk_kv_slots_host_.data(), chunk_end, bulk_kv_offs_, bulk_q_offs_,
-            nullptr, 0, nullptr,
+            bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_slots_host_.data(),
+            static_cast<int>(bulk_swa_slots_host_.size()),
+            bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_offs_,
             (h2d_handle.consumer_id >= 0) ? &h2d_handle : nullptr,
             bulk_pending_dense_, bulk_pending_moe_,
             /*reduce_final_layer=*/is_chunk_done);
@@ -2611,6 +3147,7 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
             (void)hipMemcpyAsync(g.bulk_aux_save, g.aux_cat, static_cast<size_t>(M) * 5 * H_DIM * 2, hipMemcpyDeviceToDevice, st);
             (void)hipMemcpyAsync(g.bulk_pos_save, g.dyn_pos, static_cast<size_t>(M) * sizeof(int64_t), hipMemcpyDeviceToDevice, st);
             (void)hipMemcpyAsync(g.bulk_loc_save, g.dyn_loc, static_cast<size_t>(M) * sizeof(int64_t), hipMemcpyDeviceToDevice, st);
+            (void)hipMemcpyAsync(g.bulk_swa_loc_save, g.dyn_swa_loc, static_cast<size_t>(M) * sizeof(int64_t), hipMemcpyDeviceToDevice, st);
         }
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
@@ -2669,8 +3206,9 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         return out;
     }
     auto t0 = std::chrono::steady_clock::now();
-    std::vector<int64_t> h_tids, h_pos, h_loc;
-    std::vector<int32_t> h_kv_slots;
+    std::vector<int64_t> h_tids, h_pos, h_loc, h_swa_loc;
+    std::vector<int32_t> h_kv_slots, pf_contig_idx;
+    std::vector<int32_t> pf_pfx_slots, pf_pfx_dst, pf_swa_pfx_slots, pf_swa_pfx_dst;
     std::vector<int32_t> h_q_offs(B + 1, 0), h_kv_offs(B + 1, 0);
     std::vector<int> last_row_idx(B, 0);
     int max_q = 0, max_kv = 0;
@@ -2681,10 +3219,28 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         int m = c1 - c0;
         max_q = std::max(max_q, m);
         max_kv = std::max(max_kv, c1);
+        const int kv_base_row = static_cast<int>(h_kv_slots.size());
+        const bool use_swa_ring = (swa_ring_pool_ && r->swa_ring_slot >= 0);
+        const int64_t rb = use_swa_ring ? (1LL + static_cast<int64_t>(r->swa_ring_slot) * swa_ring_stride_) : 0;
+        const int swa_persist_from = use_swa_ring ? std::max(c0, c1 - swa_ring_stride_) : c0;
+        for (int p = 0; p < c0; ++p) {
+            pf_pfx_slots.push_back(r->kv_slot_ids[p]);
+            pf_pfx_dst.push_back(kv_base_row + p);
+        }
+        if (c0 > 0) {
+            int swa_pfx_beg = std::max(0, c0 - sliding_window_);
+            for (int p = swa_pfx_beg; p < c0; ++p) {
+                pf_swa_pfx_slots.push_back(use_swa_ring ? static_cast<int32_t>(rb + (p % swa_ring_stride_)) : r->kv_slot_ids[p]);
+                pf_swa_pfx_dst.push_back(kv_base_row + p);
+            }
+        }
         for (int i = 0; i < m; ++i) {
-            h_tids.push_back(r->prompt_token_ids[c0 + i]);
-            h_pos.push_back(c0 + i);
-            h_loc.push_back(r->kv_slot_ids[c0 + i]);
+            int pos = c0 + i;
+            h_tids.push_back(r->prompt_token_ids[pos]);
+            h_pos.push_back(pos);
+            h_loc.push_back(r->kv_slot_ids[pos]);
+            h_swa_loc.push_back(use_swa_ring ? ((pos >= swa_persist_from) ? (rb + (pos % swa_ring_stride_)) : -1) : r->kv_slot_ids[pos]);
+            pf_contig_idx.push_back(kv_base_row + pos);
         }
         h_kv_slots.insert(h_kv_slots.end(), r->kv_slot_ids.begin(), r->kv_slot_ids.begin() + c1);
         h_q_offs[b + 1] = static_cast<int32_t>(h_tids.size());
@@ -2692,7 +3248,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         last_row_idx[b] = h_q_offs[b + 1] - 1;
     }
     const int M = static_cast<int>(h_tids.size());
-    if (M <= 0 || M > MAX_PREFILL_CHUNK) {
+    if (M <= 0 || M > MAX_PREFILL_CHUNK || static_cast<int>(h_kv_slots.size()) > max_pos_) {
         for (auto* r : reqs) out.emplace(r->request_id, prefill_chunk(*r, r->prefill_cursor, r->prompt_len(), true, false));
         return out;
     }
@@ -2704,14 +3260,21 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         (void)hipMemcpyAsync(g.dyn_tok_ids, h_tids.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_pos, h_pos.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_loc, h_loc.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_swa_loc, h_swa_loc.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
         gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.resid_a, M, H_DIM, st);
     }
 
     run_prefill_2mb_overlapped(
         M, 0, static_cast<int>(h_kv_slots.size()),
-        h_kv_slots.data(), nullptr, B,
-        h_q_offs.data(), h_kv_offs.data(), max_q, max_kv);
-
+        h_kv_slots.data(), nullptr, nullptr, B,
+        h_q_offs.data(), h_kv_offs.data(), max_q, max_kv, nullptr,
+        pf_contig_idx.data(),
+        pf_pfx_slots.empty() ? nullptr : pf_pfx_slots.data(),
+        pf_pfx_dst.empty() ? nullptr : pf_pfx_dst.data(),
+        static_cast<int>(pf_pfx_slots.size()),
+        pf_swa_pfx_slots.empty() ? nullptr : pf_swa_pfx_slots.data(),
+        pf_swa_pfx_dst.empty() ? nullptr : pf_swa_pfx_dst.data(),
+        static_cast<int>(pf_swa_pfx_slots.size()));
     if (has_dflash_) {
         materialize_dflash_ctx_kv(M, /*sync_after=*/true);
     } else {
@@ -2813,8 +3376,8 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                 const bool has_pending_ar = (pend_dense || pend_moe || pend_moe_down);
                 const int prev_aux_slot = (lid > 0) ? aux_slot_for_layer(lid - 1) : -1;
                 const auto& lw = g.layers[lid];
-                uint16_t* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
-                uint16_t* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
+                void* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
+                void* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
 
                 const bool fuse_swa = (use_persistent_b && is_swa);
                 if (use_fp8_hi) {
@@ -2836,11 +3399,12 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                                                  lw.wq_fp8, lw.wq_fp8_s, g.pf_qkv, st) != 0) {
                         throw std::runtime_error("graph fp8_hi qkv failed");
                     }
-                    if (aql_->launch_rope_kv(
-                            g.pf_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full, g.dyn_loc,
-                            g.q_buf, kc, vc, M, NQ_TP4, nkv, 64,
+                    if (aql_->launch_rope_kv_ex(
+                            g.pf_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full,
+                            (is_swa && swa_ring_pool_) ? g.dyn_swa_loc : g.dyn_loc,
+                            g.q_buf, kc, vc, nullptr, nullptr, nullptr, M, NQ_TP4, nkv, 64,
                             static_cast<int64_t>(nkv) * HEAD_DIM, static_cast<int64_t>(nkv) * V_HEAD_DIM,
-                            v_scale_, 1, st) != 0) {
+                            v_scale_, 1, kv_fp8_ ? 1 : 0, 1.0f, 1.0f, st) != 0) {
                         throw std::runtime_error("graph fp8_hi rope_kv failed");
                     }
                 } else {
@@ -2859,16 +3423,19 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                     mq.q_act = g.mq_q_act; mq.s_act = g.mq_s_act; mq.ss_buf = g.mq_ss_buf; mq.ch_ready = g.mq_ch_ready;
                     mq.wq_pack = lw.wq_p; mq.sq = lw.sq; mq.positions = g.dyn_pos;
                     mq.cos_sin_cache = is_swa ? g.cs_swa : g.cs_full;
-                    mq.locations = g.dyn_loc; mq.q_out = g.q_buf; mq.k_cache = kc; mq.v_cache = vc; mq.ctl = g.mq_ctl;
+                    mq.locations = (is_swa && swa_ring_pool_) ? g.dyn_swa_loc : g.dyn_loc;
+                    mq.q_out = g.q_buf; mq.k_cache = kc; mq.v_cache = vc; mq.ctl = g.mq_ctl;
                     mq.k_stride0 = nkv * HEAD_DIM; mq.v_stride0 = nkv * V_HEAD_DIM;
                     mq.rank = r; mq.tp = 4; mq.M = M; mq.num_q_heads = NQ_TP4; mq.num_kv_heads = nkv;
                     mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
+                    mq.swa_mode = kv_fp8_ ? 2 : 0;
                     if (fuse_swa) {
                         mq.swa_out = g.attn_out; mq.swa_qo_indptr = g.dyn_q_offsets;
                         mq.swa_kv_indptr = g.dyn_swa_offsets; mq.swa_kv_indices = g.dyn_swa_slots;
                         mq.swa_sinks = lw.sink; mq.swa_bs = B; mq.swa_max_q_len = 8;
                         mq.swa_window = sliding_window_; mq.swa_sink_bf16 = 1;
-                        mq.swa_append_extend_kv = 0; mq.swa_sm_scale = SM_SCALE_TARGET; mq.swa_mode = 1;
+                        mq.swa_append_extend_kv = 0; mq.swa_sm_scale = SM_SCALE_TARGET;
+                        mq.swa_mode = 1 | (kv_fp8_ ? 2 : 0);
                     }
                     if (aql_->launch_moear_qkv(mq, st) != 0) throw std::runtime_error("graph moear_qkv failed");
                     if (prev_aux_slot >= 0) gpu::capture_aux_slot(g.resid_b, g.aux_cat, prev_aux_slot, M, H_DIM, st);
@@ -2880,7 +3447,7 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                     va.qo_indptr = g.dyn_q_offsets;
                     va.kv_indptr = is_swa ? g.dyn_swa_offsets : g.dyn_kv_offsets;
                     va.kv_indices = is_swa ? g.dyn_swa_slots : g.dyn_kv_slots;
-                    va.cache_loc = g.dyn_loc_i32;
+                    va.cache_loc = (is_swa && swa_ring_pool_) ? g.dyn_swa_loc_i32 : g.dyn_loc_i32;
                     va.sinks = is_swa ? lw.sink : nullptr;
                     va.out = g.attn_out;
                     va.part_o = g.va_part_o; va.part_ml = g.va_part_ml;
@@ -2889,11 +3456,12 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                     va.sliding_window = is_swa ? sliding_window_ : -1;
                     va.num_splits = is_swa ? 1 : (B <= 4 ? 152 : 304);
                     va.sink_bf16 = 1; va.append_extend_kv = 0; va.d_qk = HEAD_DIM; va.is_causal = 1;
-                    va.sm_scale = SM_SCALE_TARGET; va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
+                    va.sm_scale = SM_SCALE_TARGET;
+                    va.kv_fp8 = kv_fp8_ ? 1 : 0;
+                    va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
                     va.done_cnt = (B <= 4) ? g.va_done_cnt : nullptr;
                     if (aql_->launch_verify_attn(va, st) != 0) throw std::runtime_error("graph verify_attn failed");
                 }
-
                 if (!is_dense && use_persistent_b) {
                     rt::PersistentLayerParams pl{};
                     for (int p = 0; p < 4; ++p) pl.ipc[p] = xo_ipc_ptrs_[p];
@@ -3370,8 +3938,8 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     const int B_pad = pick_graph_bucket(B);
     const int M = B * 8;
     const int M_pad = B_pad * 8;
-    std::vector<int64_t> h_tids(M_pad, MASK_TOKEN_ID), h_pos(M_pad, 0), h_loc(M_pad, 0);
-    std::vector<int32_t> h_loc32(M_pad, 0);
+    std::vector<int64_t> h_tids(M_pad, MASK_TOKEN_ID), h_pos(M_pad, 0), h_loc(M_pad, 0), h_swa_loc(M_pad, 0);
+    std::vector<int32_t> h_loc32(M_pad, 0), h_swa_loc32(M_pad, 0);
     std::vector<int32_t> kv_slots_flat, swa_slots_flat;
     std::vector<int32_t> kv_offs(B_pad + 1, 0), swa_offs(B_pad + 1, 0), q_offs(B_pad + 1, 0);
     std::vector<std::array<int32_t, 7>> draft_cands(B);
@@ -3379,6 +3947,8 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     for (int b = 0; b < B; ++b) {
         auto* req = reqs[b];
         int pref = req->total_len() - 1;
+        const bool use_swa_ring = (swa_ring_pool_ && req->swa_ring_slot >= 0);
+        const int32_t rb = use_swa_ring ? (1 + req->swa_ring_slot * swa_ring_stride_) : 0;
         h_tids[b * 8 + 0] = req->output_token_ids.back();
         for (int j = 0; j < 7; ++j) {
             int32_t dt = (req->pending_draft_tokens.size() == 7) ? req->pending_draft_tokens[j] : static_cast<int32_t>(MASK_TOKEN_ID);
@@ -3386,21 +3956,30 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
             h_tids[b * 8 + 1 + j] = dt;
         }
         for (int j = 0; j < 8; ++j) {
-            h_pos[b * 8 + j] = pref + j;
-            h_loc[b * 8 + j] = req->kv_slot_ids[pref + j];
-            h_loc32[b * 8 + j] = req->kv_slot_ids[pref + j];
+            int pos = pref + j;
+            h_pos[b * 8 + j] = pos;
+            h_loc[b * 8 + j] = req->kv_slot_ids[pos];
+            h_loc32[b * 8 + j] = req->kv_slot_ids[pos];
+            int32_t sl = use_swa_ring ? (rb + (pos % swa_ring_stride_)) : req->kv_slot_ids[pos];
+            h_swa_loc[b * 8 + j] = sl;
+            h_swa_loc32[b * 8 + j] = sl;
         }
         int total_kv_b = pref + 8;
         kv_slots_flat.insert(kv_slots_flat.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + total_kv_b);
         kv_offs[b + 1] = static_cast<int32_t>(kv_slots_flat.size());
         int swa_start = std::max(0, pref - sliding_window_);
-        swa_slots_flat.insert(swa_slots_flat.end(),
-                              req->kv_slot_ids.begin() + swa_start,
-                              req->kv_slot_ids.begin() + total_kv_b);
+        if (use_swa_ring) {
+            for (int p = swa_start; p < total_kv_b; ++p) {
+                swa_slots_flat.push_back(rb + (p % swa_ring_stride_));
+            }
+        } else {
+            swa_slots_flat.insert(swa_slots_flat.end(),
+                                  req->kv_slot_ids.begin() + swa_start,
+                                  req->kv_slot_ids.begin() + total_kv_b);
+        }
         swa_offs[b + 1] = static_cast<int32_t>(swa_slots_flat.size());
         q_offs[b + 1] = (b + 1) * 8;
     }
-    // Dummy pad requests [B..B_pad) safely reference reserved dummy slot 0 (never allocated to real requests)!
     for (int b = B; b < B_pad; ++b) {
         for (int j = 0; j < 8; ++j) {
             kv_slots_flat.push_back(0);
@@ -3443,6 +4022,8 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         (void)hipMemcpyAsync(g.dyn_pos, h_pos.data(), M_pad * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_loc, h_loc.data(), M_pad * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_loc_i32, h_loc32.data(), M_pad * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_swa_loc, h_swa_loc.data(), M_pad * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_swa_loc_i32, h_swa_loc32.data(), M_pad * sizeof(int32_t), hipMemcpyHostToDevice, st);
         if (!kv_slots_flat.empty()) {
             (void)hipMemcpyAsync(g.dyn_kv_slots, kv_slots_flat.data(), kv_slots_flat.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
         }
@@ -3731,24 +4312,35 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
     auto t0 = std::chrono::steady_clock::now();
     int B = static_cast<int>(reqs.size());
 
-    std::vector<int64_t> h_tids(B), h_pos(B), h_loc(B);
-    std::vector<int32_t> h_loc32(B);
+    std::vector<int64_t> h_tids(B), h_pos(B), h_loc(B), h_swa_loc(B);
+    std::vector<int32_t> h_loc32(B), h_swa_loc32(B);
     std::vector<int32_t> kv_slots_flat, swa_slots_flat;
     std::vector<int32_t> kv_offs(B + 1, 0), swa_offs(B + 1, 0), q_offs(B + 1, 0);
 
     for (int i = 0; i < B; ++i) {
         auto* req = reqs[i];
         int cur_pos = req->total_len() - 1;
+        const bool use_swa_ring = (swa_ring_pool_ && req->swa_ring_slot >= 0);
+        const int32_t rb = use_swa_ring ? (1 + req->swa_ring_slot * swa_ring_stride_) : 0;
         h_tids[i] = req->output_token_ids.back();
         h_pos[i] = cur_pos;
         h_loc[i] = req->kv_slot_ids[cur_pos];
         h_loc32[i] = req->kv_slot_ids[cur_pos];
+        int32_t sl = use_swa_ring ? (rb + (cur_pos % swa_ring_stride_)) : req->kv_slot_ids[cur_pos];
+        h_swa_loc[i] = sl;
+        h_swa_loc32[i] = sl;
         kv_slots_flat.insert(kv_slots_flat.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + req->total_len());
         kv_offs[i + 1] = static_cast<int32_t>(kv_slots_flat.size());
         int swa_start = std::max(0, cur_pos - sliding_window_);
-        swa_slots_flat.insert(swa_slots_flat.end(),
-                              req->kv_slot_ids.begin() + swa_start,
-                              req->kv_slot_ids.begin() + req->total_len());
+        if (use_swa_ring) {
+            for (int p = swa_start; p < req->total_len(); ++p) {
+                swa_slots_flat.push_back(rb + (p % swa_ring_stride_));
+            }
+        } else {
+            swa_slots_flat.insert(swa_slots_flat.end(),
+                                  req->kv_slot_ids.begin() + swa_start,
+                                  req->kv_slot_ids.begin() + req->total_len());
+        }
         swa_offs[i + 1] = static_cast<int32_t>(swa_slots_flat.size());
         q_offs[i + 1] = i + 1;
     }
@@ -3762,9 +4354,10 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
         (void)hipMemcpyAsync(g.dyn_pos, h_pos.data(), B * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_loc, h_loc.data(), B * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_loc_i32, h_loc32.data(), B * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_swa_loc, h_swa_loc.data(), B * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.dyn_swa_loc_i32, h_swa_loc32.data(), B * sizeof(int32_t), hipMemcpyHostToDevice, st);
         gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.resid_a, B, H_DIM, st);
     }
-
     bool pend_dense = false, pend_moe = false;
     run_layers_fused(
         0, NUM_LAYERS, B, B, 1,
@@ -3810,13 +4403,26 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
         for (int i = 0; i < 7; ++i) cands[i + 1] = MASK_TOKEN_ID;
     }
 
+    const bool use_swa_ring = (swa_ring_pool_ && req.swa_ring_slot >= 0);
+    const int64_t ring_base64 = use_swa_ring ? (1LL + static_cast<int64_t>(req.swa_ring_slot) * swa_ring_stride_) : 0;
     int win_len = std::min(sliding_window_, prefix_len);
-    int64_t pos8[8], loc8[8];
+    int64_t pos8[8], loc8[8], swa_loc8[8];
     int32_t loc8_i32[8];
     for (int i = 0; i < 8; ++i) {
-        pos8[i] = prefix_len + i;
-        loc8[i] = req.kv_slot_ids[prefix_len + i];
-        loc8_i32[i] = req.kv_slot_ids[prefix_len + i];
+        int pos = prefix_len + i;
+        pos8[i] = pos;
+        loc8[i] = req.kv_slot_ids[pos];
+        loc8_i32[i] = req.kv_slot_ids[pos];
+        swa_loc8[i] = use_swa_ring ? (ring_base64 + (pos % swa_ring_stride_)) : loc8[i];
+    }
+    std::vector<int32_t> h_win_slots(win_len);
+    if (win_len > 0) {
+        int wstart = prefix_len - win_len;
+        for (int i = 0; i < win_len; ++i) {
+            h_win_slots[i] = use_swa_ring
+                                 ? static_cast<int32_t>(ring_base64 + ((wstart + i) % swa_ring_stride_))
+                                 : req.kv_slot_ids[wstart + i];
+        }
     }
     int32_t kv_ind[2] = {0, prefix_len};
     int32_t win_ind[2] = {0, win_len};
@@ -3850,6 +4456,10 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
         (void)hipMemcpyAsync(g.positions, pos8, sizeof(pos8), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.locations, loc8, sizeof(loc8), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.locations_i32, loc8_i32, sizeof(loc8_i32), hipMemcpyHostToDevice, st);
+        if (use_swa_ring) {
+            (void)hipMemcpyAsync(g.swa_locations, swa_loc8, sizeof(swa_loc8), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.swa_ring_base, &ring_base64, 8, hipMemcpyHostToDevice, st);
+        }
         (void)hipMemcpyAsync(g.kv_indptr, kv_ind, 8, hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.df_kv_indptr, kv_ind, 8, hipMemcpyHostToDevice, st);
         if (prefix_len > 0) {
@@ -3858,7 +4468,7 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
         }
         (void)hipMemcpyAsync(g.win_kv_indptr, win_ind, 8, hipMemcpyHostToDevice, st);
         if (win_len > 0) {
-            (void)hipMemcpyAsync(g.win_kv_indices, req.kv_slot_ids.data() + (prefix_len - win_len), win_len * 4, hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.win_kv_indices, h_win_slots.data(), win_len * 4, hipMemcpyHostToDevice, st);
         }
         (void)hipMemcpyAsync(g.win_kv_offsets, &win_off, 4, hipMemcpyHostToDevice, st);
     }
@@ -3905,6 +4515,12 @@ Json MiMoV2ModelPackage::runtime_info() const {
     j["num_layers"] = NUM_LAYERS;
     j["tp_size"] = 4;
     j["express_aql_program_ready"] = express_ready_;
+    j["kv_cache_dtype"] = kv_fp8_ ? "fp8_e4m3fnuz" : "bf16";
+    j["swa_ring_pool"] = swa_ring_pool_;
+    j["swa_ring_stride"] = swa_ring_stride_;
+    j["swa_ring_num_rings"] = swa_ring_num_rings_;
+    j["swa_total_slots"] = swa_total_slots_;
+    j["kv_pool_tokens"] = cfg_.kv_pool_tokens;
     if (aql_) {
         j["aql_profile_ms"] = aql_->profile_ms();
         Json maps = Json::array();

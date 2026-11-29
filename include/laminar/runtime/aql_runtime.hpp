@@ -76,6 +76,7 @@ enum KernelId : int {
     K_DRAFT_HEAD_BF16_M8 = 56,
     K_GLUE_ADD_RMSNORM = 57,
     K_GLUE_VERIFY_ADVANCE = 58,
+    K_VERIFY_ATTN_FULL_BS1_1L_FP8 = 59,
 };
 
 // ---------------------------------------------------------------------------
@@ -615,6 +616,13 @@ public:
         void* q_out, void* k_cache, void* v_cache,
         int M, int num_q_heads, int num_kv_heads, int rotary_dim,
         int64_t k_stride0, int64_t v_stride0, float v_scale, int cos_sin_bf16, hipStream_t s) const;
+    int launch_rope_kv_ex(
+        const void* qkv, const void* positions, const void* cos_sin_cache, const void* locations,
+        void* q_out, void* k_cache, void* v_cache,
+        void* k_contig_out, void* v_contig_out, const void* contig_indices,
+        int M, int num_q_heads, int num_kv_heads, int rotary_dim,
+        int64_t k_stride0, int64_t v_stride0, float v_scale, int cos_sin_bf16,
+        int kv_fp8, float k_inv_scale, float v_inv_scale, hipStream_t s) const;
     /// Pure C++/HIP MI300 FMHA v3 ASM causal attention (head_dim=192, v_dim=128, BF16, zero Python/AITER runtime!)
     int launch_fmha_v3_causal_group(
         int gpu,
@@ -686,6 +694,10 @@ private:
     int (*fn_rkv_launch_)(
         const void*, const void*, const void*, const void*,
         void*, void*, void*, int, int, int, int, int64_t, int64_t, float, int, void*) = nullptr;
+    int (*fn_rkv_launch_ex_)(
+        const void*, const void*, const void*, const void*,
+        void*, void*, void*, void*, void*, const void*,
+        int, int, int, int, int64_t, int64_t, float, int, int, float, float, void*) = nullptr;
     double profile_ms_ = 0.0;
     Ep4IpcBuf ep4_ipcs_[4]{};
     int xcc_maps_[4][8]{};

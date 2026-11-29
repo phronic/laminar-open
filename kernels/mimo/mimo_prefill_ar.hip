@@ -1290,6 +1290,7 @@ extern "C" int mimo_prefill_ar_launch(const void* params_ptr, void* stream) {
   const auto& p = *reinterpret_cast<const mimo_prefill_ar::Params*>(params_ptr);
   const int vrc = validate_params(p);
   if (vrc != 0) return vrc;
+  (void)hipGetLastError();
   const int wgs = compute_grid_wgs(p);
   DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_rs_ag_kernel, p.mode, p.fused_op, wgs, stream, p);
   return (int)hipGetLastError();
@@ -1299,6 +1300,7 @@ extern "C" int mimo_prefill_ar_phase_launch(const void* params_ptr, int phase, v
   const auto& p = *reinterpret_cast<const mimo_prefill_ar::Params*>(params_ptr);
   const int vrc = validate_params(p);
   if (vrc != 0) return vrc;
+  (void)hipGetLastError();
   const int wgs = compute_grid_wgs(p);
   if (phase == 1) {
     DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_phase1_rs_push_kernel, p.mode, p.fused_op, wgs, stream, p);

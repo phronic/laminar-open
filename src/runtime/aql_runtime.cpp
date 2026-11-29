@@ -114,6 +114,7 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     must_dlsym(h_pfar_, "mimo_prefill_ar_ipc_bytes", fn_pfar_ipc_);
     must_dlsym(h_pfar_, "mimo_prefill_ar_launch", fn_pfar_launch_);
     must_dlsym(h_rkv_, "mimo_rope_kv_launch", fn_rkv_launch_);
+    must_dlsym(h_rkv_, "mimo_rope_kv_launch_ex", fn_rkv_launch_ex_);
     must_dlsym(h_pl_, "mimo_persistent_layer_launch", fn_pl_launch_);
 
     // Load MI300 FMHA v3 ASM hd192x128 causal group .co onto all 4 GPUs (pure C++, 0 Python!)
@@ -289,6 +290,19 @@ int AqlRuntime::launch_rope_kv(
     return fn_rkv_launch_(
         qkv, positions, cos_sin_cache, locations, q_out, k_cache, v_cache,
         M, num_q_heads, num_kv_heads, rotary_dim, k_stride0, v_stride0, v_scale, cos_sin_bf16, s);
+}
+int AqlRuntime::launch_rope_kv_ex(
+    const void* qkv, const void* positions, const void* cos_sin_cache, const void* locations,
+    void* q_out, void* k_cache, void* v_cache,
+    void* k_contig_out, void* v_contig_out, const void* contig_indices,
+    int M, int num_q_heads, int num_kv_heads, int rotary_dim,
+    int64_t k_stride0, int64_t v_stride0, float v_scale, int cos_sin_bf16,
+    int kv_fp8, float k_inv_scale, float v_inv_scale, hipStream_t s) const {
+    return fn_rkv_launch_ex_(
+        qkv, positions, cos_sin_cache, locations, q_out, k_cache, v_cache,
+        k_contig_out, v_contig_out, contig_indices,
+        M, num_q_heads, num_kv_heads, rotary_dim, k_stride0, v_stride0, v_scale, cos_sin_bf16,
+        kv_fp8, k_inv_scale, v_inv_scale, s);
 }
 
 namespace {

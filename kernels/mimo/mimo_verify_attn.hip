@@ -555,7 +555,7 @@ __device__ __forceinline__ void transpose_v_wave_to_lds_n(const v4i vv[J_N], int
 // - Coalesced 12-int wave slot load + 100% coalesced v4i/v2i K/V loads + ZERO V-transpose + ZERO MFMA!
 // - Parallel 1-cycle v_exp_f32 + v_readlane_b32 epilogue -> 2.9 KB LDS, 46 VGPRs, 0 spills, ONLY ONE barrier!
 // =========================================================================
-template <int DV_CHUNK, int NW = 11, int TOK_ITERS = 3, bool FAST_I32 = false>
+template <int DV_CHUNK, int NW = 11, int TOK_ITERS = 3, bool FAST_I32 = false, int KV_FP8 = 0>
 __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params p) {
   constexpr int N_DV = D_V / DV_CHUNK;        // 2 (DV=64) or 1 (DV=128)
   constexpr int V_PER_LANE = DV_CHUNK / 16;   // 4 (DV=64) or 8 (DV=128)
@@ -648,31 +648,58 @@ __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params
 
   const uint16_t* k_base = p.k_cache + (size_t)kvh * D_QK;
   const uint16_t* v_base = p.v_cache + (size_t)kvh * D_V + dv_blk * DV_CHUNK + sub * V_PER_LANE;
+  const uint8_t* k_base8 = reinterpret_cast<const uint8_t*>(p.k_cache) + (size_t)kvh * D_QK;
+  const uint8_t* v_base8 = reinterpret_cast<const uint8_t*>(p.v_cache) + (size_t)kvh * D_V + dv_blk * DV_CHUNK + sub * V_PER_LANE;
 
-  v4i kk0[TOK_ITERS];
-  v2i kk1[TOK_ITERS];
-  uint32_t vv[TOK_ITERS][V_PER_LANE / 2];
+  v4i kk0[KV_FP8 == 0 ? TOK_ITERS : 1];
+  v2i kk1[KV_FP8 == 0 ? TOK_ITERS : 1];
+  uint32_t vv[KV_FP8 == 0 ? TOK_ITERS : 1][V_PER_LANE / 2];
+  uint64_t kk0_8[KV_FP8 > 0 ? TOK_ITERS : 1];
+  uint32_t kk1_8[KV_FP8 > 0 ? TOK_ITERS : 1];
+  uint32_t vv_8[KV_FP8 > 0 ? TOK_ITERS : 1][V_PER_LANE / 4];
+  if constexpr (KV_FP8 == 0) {
 #pragma unroll
-  for (int it = 0; it < TOK_ITERS; it++) {
-    const int64_t sl = (sls[it] >= 0) ? sls[it] : 0;
-    const uint16_t* kp = k_base + sl * p.k_stride0;
-    kk0[it] = *reinterpret_cast<const v4i*>(kp + sub * 8);
-    kk1[it] = *reinterpret_cast<const v2i*>(kp + 128 + sub * 4);
-  }
+    for (int it = 0; it < TOK_ITERS; it++) {
+      const int64_t sl = (sls[it] >= 0) ? sls[it] : 0;
+      const uint16_t* kp = k_base + sl * p.k_stride0;
+      kk0[it] = *reinterpret_cast<const v4i*>(kp + sub * 8);
+      kk1[it] = *reinterpret_cast<const v2i*>(kp + 128 + sub * 4);
+    }
 #pragma unroll
-  for (int it = 0; it < TOK_ITERS; it++) {
-    const int64_t sl = (sls[it] >= 0) ? sls[it] : 0;
-    const uint16_t* vp = v_base + sl * p.v_stride0;
-    if constexpr (V_PER_LANE == 4) {
-      const v2i tv = *reinterpret_cast<const v2i*>(vp);
-      vv[it][0] = (uint32_t)tv[0];
-      vv[it][1] = (uint32_t)tv[1];
-    } else {
-      const v4i tv = *reinterpret_cast<const v4i*>(vp);
-      vv[it][0] = (uint32_t)tv[0];
-      vv[it][1] = (uint32_t)tv[1];
-      vv[it][2] = (uint32_t)tv[2];
-      vv[it][3] = (uint32_t)tv[3];
+    for (int it = 0; it < TOK_ITERS; it++) {
+      const int64_t sl = (sls[it] >= 0) ? sls[it] : 0;
+      const uint16_t* vp = v_base + sl * p.v_stride0;
+      if constexpr (V_PER_LANE == 4) {
+        const v2i tv = *reinterpret_cast<const v2i*>(vp);
+        vv[it][0] = (uint32_t)tv[0];
+        vv[it][1] = (uint32_t)tv[1];
+      } else {
+        const v4i tv = *reinterpret_cast<const v4i*>(vp);
+        vv[it][0] = (uint32_t)tv[0];
+        vv[it][1] = (uint32_t)tv[1];
+        vv[it][2] = (uint32_t)tv[2];
+        vv[it][3] = (uint32_t)tv[3];
+      }
+    }
+  } else {
+#pragma unroll
+    for (int it = 0; it < TOK_ITERS; it++) {
+      const int64_t sl = (sls[it] >= 0) ? sls[it] : 0;
+      const uint8_t* kp8 = k_base8 + sl * p.k_stride0;
+      kk0_8[it] = *reinterpret_cast<const uint64_t*>(kp8 + sub * 8);
+      kk1_8[it] = *reinterpret_cast<const uint32_t*>(kp8 + 128 + sub * 4);
+    }
+#pragma unroll
+    for (int it = 0; it < TOK_ITERS; it++) {
+      const int64_t sl = (sls[it] >= 0) ? sls[it] : 0;
+      const uint8_t* vp8 = v_base8 + sl * p.v_stride0;
+      if constexpr (V_PER_LANE == 4) {
+        vv_8[it][0] = *reinterpret_cast<const uint32_t*>(vp8);
+      } else {
+        const uint64_t tv = *reinterpret_cast<const uint64_t*>(vp8);
+        vv_8[it][0] = (uint32_t)tv;
+        vv_8[it][1] = (uint32_t)(tv >> 32);
+      }
     }
   }
 
@@ -687,22 +714,45 @@ __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params
   qf[9] = bf2f((uint32_t)q1[0] >> 16);
   qf[10] = bf2f((uint32_t)q1[1] & 0xffffu);
   qf[11] = bf2f((uint32_t)q1[1] >> 16);
-  const float sm_scale_log2 = p.sm_scale * LOG2E;
+  const float sm_scale_log2 = p.sm_scale * get_k_scale<KV_FP8>(p, kvh) * LOG2E;
 
   float scs[TOK_ITERS];
   float local_m = -1e30f;
 #pragma unroll
   for (int it = 0; it < TOK_ITERS; it++) {
     float dot = 0.f;
+    if constexpr (KV_FP8 == 0) {
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-      dot = fmaf(qf[i * 2 + 0], bf2f((uint32_t)kk0[it][i] & 0xffffu), dot);
-      dot = fmaf(qf[i * 2 + 1], bf2f((uint32_t)kk0[it][i] >> 16), dot);
+      for (int i = 0; i < 4; i++) {
+        dot = fmaf(qf[i * 2 + 0], bf2f((uint32_t)kk0[it][i] & 0xffffu), dot);
+        dot = fmaf(qf[i * 2 + 1], bf2f((uint32_t)kk0[it][i] >> 16), dot);
+      }
+      dot = fmaf(qf[8], bf2f((uint32_t)kk1[it][0] & 0xffffu), dot);
+      dot = fmaf(qf[9], bf2f((uint32_t)kk1[it][0] >> 16), dot);
+      dot = fmaf(qf[10], bf2f((uint32_t)kk1[it][1] & 0xffffu), dot);
+      dot = fmaf(qf[11], bf2f((uint32_t)kk1[it][1] >> 16), dot);
+    } else {
+      uint32_t u0 = (uint32_t)kk0_8[it];
+      uint32_t u1 = (uint32_t)(kk0_8[it] >> 32);
+      uint32_t u2 = kk1_8[it];
+      if constexpr (KV_FP8 == 2) {
+        u0 = sanitize_e4m3fn_u32(u0);
+        u1 = sanitize_e4m3fn_u32(u1);
+        u2 = sanitize_e4m3fn_u32(u2);
+      }
+      const v2f f0 = __builtin_amdgcn_cvt_pk_f32_fp8((int)u0, false);
+      const v2f f1 = __builtin_amdgcn_cvt_pk_f32_fp8((int)u0, true);
+      const v2f f2 = __builtin_amdgcn_cvt_pk_f32_fp8((int)u1, false);
+      const v2f f3 = __builtin_amdgcn_cvt_pk_f32_fp8((int)u1, true);
+      const v2f f4 = __builtin_amdgcn_cvt_pk_f32_fp8((int)u2, false);
+      const v2f f5 = __builtin_amdgcn_cvt_pk_f32_fp8((int)u2, true);
+      dot = fmaf(qf[0], f0[0], dot); dot = fmaf(qf[1], f0[1], dot);
+      dot = fmaf(qf[2], f1[0], dot); dot = fmaf(qf[3], f1[1], dot);
+      dot = fmaf(qf[4], f2[0], dot); dot = fmaf(qf[5], f2[1], dot);
+      dot = fmaf(qf[6], f3[0], dot); dot = fmaf(qf[7], f3[1], dot);
+      dot = fmaf(qf[8], f4[0], dot); dot = fmaf(qf[9], f4[1], dot);
+      dot = fmaf(qf[10], f5[0], dot); dot = fmaf(qf[11], f5[1], dot);
     }
-    dot = fmaf(qf[8], bf2f((uint32_t)kk1[it][0] & 0xffffu), dot);
-    dot = fmaf(qf[9], bf2f((uint32_t)kk1[it][0] >> 16), dot);
-    dot = fmaf(qf[10], bf2f((uint32_t)kk1[it][1] & 0xffffu), dot);
-    dot = fmaf(qf[11], bf2f((uint32_t)kk1[it][1] >> 16), dot);
     dot = sum16(dot);
     const float sc = (sls[it] >= 0) ? (dot * sm_scale_log2) : -1e30f;
     scs[it] = sc;
@@ -720,10 +770,24 @@ __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params
   for (int it = 0; it < TOK_ITERS; it++) {
     const float pf = (sls[it] >= 0 && wm > -1e20f) ? fast_exp2f(scs[it] - wm) : 0.f;
     wl += pf;
+    if constexpr (KV_FP8 == 0) {
 #pragma unroll
-    for (int i = 0; i < V_PER_LANE / 2; i++) {
-      o[i * 2 + 0] = fmaf(pf, bf2f(vv[it][i] & 0xffffu), o[i * 2 + 0]);
-      o[i * 2 + 1] = fmaf(pf, bf2f(vv[it][i] >> 16), o[i * 2 + 1]);
+      for (int i = 0; i < V_PER_LANE / 2; i++) {
+        o[i * 2 + 0] = fmaf(pf, bf2f(vv[it][i] & 0xffffu), o[i * 2 + 0]);
+        o[i * 2 + 1] = fmaf(pf, bf2f(vv[it][i] >> 16), o[i * 2 + 1]);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < V_PER_LANE / 4; i++) {
+        uint32_t vu = vv_8[it][i];
+        if constexpr (KV_FP8 == 2) vu = sanitize_e4m3fn_u32(vu);
+        const v2f vf0 = __builtin_amdgcn_cvt_pk_f32_fp8((int)vu, false);
+        const v2f vf1 = __builtin_amdgcn_cvt_pk_f32_fp8((int)vu, true);
+        o[i * 4 + 0] = fmaf(pf, vf0[0], o[i * 4 + 0]);
+        o[i * 4 + 1] = fmaf(pf, vf0[1], o[i * 4 + 1]);
+        o[i * 4 + 2] = fmaf(pf, vf1[0], o[i * 4 + 2]);
+        o[i * 4 + 3] = fmaf(pf, vf1[1], o[i * 4 + 3]);
+      }
     }
   }
   wl += __shfl_xor(wl, 16);
@@ -762,8 +826,9 @@ __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params
       num = fmaf(s_o[w][tid], ww, num);
     }
     const float deno_all = readlane_f(deno, 0);
+    const float v_sc = get_v_scale<KV_FP8>(p, kvh);
     p.out[((size_t)(qo_start + q_m) * p.nq + qh) * D_V + dv_blk * DV_CHUNK + tid] =
-        f2bf((deno_all > 0.f) ? (num * fast_rcpf(deno_all)) : 0.f);
+        f2bf((deno_all > 0.f) ? (num * v_sc * fast_rcpf(deno_all)) : 0.f);
   }
 }
 
@@ -774,7 +839,7 @@ __global__ void __launch_bounds__(NW * 64, 1) mimo_verify_attn_swa_valu16(Params
 // - Split-D_V=32 (bs<=4: 64..256 WGs, 25 KB LDS, 69 VGPRs, 5 waves/SIMD) -> ~8.9 us!
 // - Split-D_V=64 (bs>4:  2x fewer WGs, 43 KB LDS, 74 VGPRs, 3 waves/SIMD) -> ~10.0 us at bs=8!
 // =========================================================================
-template <int H_PER_WG, int Q_STRIDE, int DV_CHUNK, int NW = 9>
+template <int H_PER_WG, int Q_STRIDE, int DV_CHUNK, int NW = 9, int KV_FP8 = 0>
 __global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_attn_swa_1pass_dv(Params p) {
   constexpr int J_V = DV_CHUNK / 32;  // 1 (for 32) or 2 (for 64)
   constexpr int T_V = DV_CHUNK / 16;  // 2 (for 32) or 4 (for 64)
@@ -844,13 +909,22 @@ __global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_a
 
     const bool sl_ok = (sl >= 0);
     const int64_t sl_safe = sl_ok ? sl : 0;
-    const uint16_t* kp = p.k_cache + (size_t)kvh * D_QK + sl_safe * p.k_stride0;
-    const uint16_t* vp = p.v_cache + (size_t)kvh * D_V + dv_blk * DV_CHUNK + sl_safe * p.v_stride0;
     v4i kv[6], vv[J_V];
+    if constexpr (KV_FP8 == 0) {
+      const uint16_t* kp = p.k_cache + (size_t)kvh * D_QK + sl_safe * p.k_stride0;
+      const uint16_t* vp = p.v_cache + (size_t)kvh * D_V + dv_blk * DV_CHUNK + sl_safe * p.v_stride0;
 #pragma unroll
-    for (int j = 0; j < J_V; j++) vv[j] = *reinterpret_cast<const v4i*>(vp + j * 32 + kg * 8);
+      for (int j = 0; j < J_V; j++) vv[j] = *reinterpret_cast<const v4i*>(vp + j * 32 + kg * 8);
 #pragma unroll
-    for (int j = 0; j < 6; j++) kv[j] = *reinterpret_cast<const v4i*>(kp + j * 32 + kg * 8);
+      for (int j = 0; j < 6; j++) kv[j] = *reinterpret_cast<const v4i*>(kp + j * 32 + kg * 8);
+    } else {
+      const uint8_t* kp8 = reinterpret_cast<const uint8_t*>(p.k_cache) + (size_t)kvh * D_QK + sl_safe * p.k_stride0;
+      const uint8_t* vp8 = reinterpret_cast<const uint8_t*>(p.v_cache) + (size_t)kvh * D_V + dv_blk * DV_CHUNK + sl_safe * p.v_stride0;
+#pragma unroll
+      for (int j = 0; j < J_V; j++) vv[j] = fp8x8_to_v4i<KV_FP8>(*reinterpret_cast<const uint64_t*>(vp8 + j * 32 + kg * 8));
+#pragma unroll
+      for (int j = 0; j < 6; j++) kv[j] = fp8x8_to_v4i<KV_FP8>(*reinterpret_cast<const uint64_t*>(kp8 + j * 32 + kg * 8));
+    }
 
     v4f s_acc = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -859,7 +933,7 @@ __global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_a
       s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s23(q_v[j]), s23(kv[j]), s_acc, 0, 0, 0);
     }
 
-    const float sm_scale_log2 = p.sm_scale * LOG2E;
+    const float sm_scale_log2 = p.sm_scale * get_k_scale<KV_FP8>(p, kvh) * LOG2E;
     const int kv_pos = kv_base + col;
     const bool k_in_blk = (col < kv_cnt);
 #pragma unroll
@@ -936,8 +1010,9 @@ __global__ void __launch_bounds__(NW * 64, DV_CHUNK == 32 ? 2 : 1) mimo_verify_a
           deno += red_l[w][row16] * ww;
           num += red_o[w][r8][d] * ww;
         }
+        const float v_sc = get_v_scale<KV_FP8>(p, kvh);
         p.out[((size_t)(qo_start + q_m) * p.nq + qh) * D_V + dv_blk * DV_CHUNK + d] =
-            f2bf((deno > 0.f) ? (num * fast_rcpf(deno)) : 0.f);
+            f2bf((deno > 0.f) ? (num * v_sc * fast_rcpf(deno)) : 0.f);
       }
     }
   }
@@ -6213,50 +6288,103 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
     const bool fits_1pass = (p_in.sliding_window > 0 && p_in.sliding_window <= 128);
     if (fits_1pass) {
       const bool fast_i32 = (p_in.qo_indptr != nullptr) && (p_in.kv_idx_i64 == 0) && (p_in.loc_i64 == 0);
+      const int kv_fp8 = p_in.kv_fp8;
       if (p_in.bs == 1 && p_in.max_q_len >= 4) {
         // 11-wave VALU Split-D_V=64: 16*M*2 = 256 WGs at M=8 -> ~4.55 us/call (vs 7.05 us MFMA)!
-        if (fast_i32) {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_swa_valu16<64, 11, 3, true>),
-              dim3(p_in.bs, p_in.nq, p_in.max_q_len * 2), dim3(704), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          if (fast_i32) {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<64, 11, 3, true, 0>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len * 2), dim3(704), 0, s, p_in);
+          } else {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<64, 11, 3, false, 0>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len * 2), dim3(704), 0, s, p_in);
+          }
         } else {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_swa_valu16<64, 11, 3, false>),
-              dim3(p_in.bs, p_in.nq, p_in.max_q_len * 2), dim3(704), 0, s, p_in);
+          if (fast_i32) {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<64, 11, 3, true, 1>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len * 2), dim3(704), 0, s, p_in);
+          } else {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<64, 11, 3, false, 1>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len * 2), dim3(704), 0, s, p_in);
+          }
         }
       } else if (p_in.bs <= 4 && p_in.max_q_len >= 2) {
         // 11-wave VALU D_V=128: 256..512 WGs at bs=2..4 -> ~4.98..6.44 us/call!
-        if (fast_i32) {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_swa_valu16<128, 11, 3, true>),
-              dim3(p_in.bs, p_in.nq, p_in.max_q_len), dim3(704), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          if (fast_i32) {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<128, 11, 3, true, 0>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len), dim3(704), 0, s, p_in);
+          } else {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<128, 11, 3, false, 0>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len), dim3(704), 0, s, p_in);
+          }
         } else {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_swa_valu16<128, 11, 3, false>),
-              dim3(p_in.bs, p_in.nq, p_in.max_q_len), dim3(704), 0, s, p_in);
+          if (fast_i32) {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<128, 11, 3, true, 1>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len), dim3(704), 0, s, p_in);
+          } else {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_swa_valu16<128, 11, 3, false, 1>),
+                dim3(p_in.bs, p_in.nq, p_in.max_q_len), dim3(704), 0, s, p_in);
+          }
         }
       } else if (p_in.bs <= 4) {
-        // M=1..3 at bs=1: 64 WGs 9-wave MFMA Split-D_V=32
-        hipLaunchKernelGGL(
-            (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 32, 9>),
-            dim3(p_in.bs, p_in.nq, 4), dim3(576), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 32, 9, 0>),
+              dim3(p_in.bs, p_in.nq, 4), dim3(576), 0, s, p_in);
+        } else {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 32, 9, 1>),
+              dim3(p_in.bs, p_in.nq, 4), dim3(576), 0, s, p_in);
+        }
       } else if (p_in.bs <= 12) {
-        // 160..384 WGs -> avoids 2nd wave tail at bs=8!
-        hipLaunchKernelGGL(
-            (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9>),
-            dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9, 0>),
+              dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
+        } else {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9, 1>),
+              dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
+        }
       } else if (p_in.max_q_len <= 4 && gqa >= 4 && (p_in.nq % 4 == 0)) {
-        hipLaunchKernelGGL(
-            (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<4, 4, 64, 9>),
-            dim3(p_in.bs, p_in.nq / 4, 2), dim3(576), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<4, 4, 64, 9, 0>),
+              dim3(p_in.bs, p_in.nq / 4, 2), dim3(576), 0, s, p_in);
+        } else {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<4, 4, 64, 9, 1>),
+              dim3(p_in.bs, p_in.nq / 4, 2), dim3(576), 0, s, p_in);
+        }
       } else if (p_in.max_q_len <= 8 && gqa >= 2 && (p_in.nq % 2 == 0)) {
-        hipLaunchKernelGGL(
-            (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<2, 8, 64, 9>),
-            dim3(p_in.bs, p_in.nq / 2, 2), dim3(576), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<2, 8, 64, 9, 0>),
+              dim3(p_in.bs, p_in.nq / 2, 2), dim3(576), 0, s, p_in);
+        } else {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<2, 8, 64, 9, 1>),
+              dim3(p_in.bs, p_in.nq / 2, 2), dim3(576), 0, s, p_in);
+        }
       } else {
-        hipLaunchKernelGGL(
-            (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9>),
-            dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
+        if (kv_fp8 == 0) {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9, 0>),
+              dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
+        } else {
+          hipLaunchKernelGGL(
+              (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9, 1>),
+              dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
+        }
       }
     } else {
       if (p_in.bs > 4 && p_in.max_q_len <= 4 && gqa >= 4 && (p_in.nq % 4 == 0)) {
@@ -6388,15 +6516,27 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
         // Dedicated BS=1 32x32x8 T_PAR=128: 1-launch fused Stage 1+2 for BF16 KV!
         p.num_splits = 152;
         const int n_qg = p.nq / 4;
-        if (kv_fp8 == 0 && p.done_cnt != nullptr) {
-          if (fast_i32) {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, true, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+        if ((kv_fp8 == 0 || kv_fp8 == 1) && p.done_cnt != nullptr) {
+          if (kv_fp8 == 0) {
+            if (fast_i32) {
+              hipLaunchKernelGGL(
+                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, true, 0, true>),
+                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+            } else {
+              hipLaunchKernelGGL(
+                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, false, 0, true>),
+                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+            }
           } else {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, false, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+            if (fast_i32) {
+              hipLaunchKernelGGL(
+                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, true, 1, true>),
+                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+            } else {
+              hipLaunchKernelGGL(
+                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, false, 1, true>),
+                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+            }
           }
           return (int)hipGetLastError();
         }
@@ -6443,18 +6583,30 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
               dim3(1, p.nq, p.max_q_len * 4), dim3(64), 0, s, p);
         }
         return (int)hipGetLastError();
-      } else if (p.bs <= 4 && kv_fp8 == 0 && p.done_cnt != nullptr) {
-        // 1-launch fused 32x32x8 T_PAR=128 dynamic-packed Stage 1+2 for bs=2..4 BF16 KV!
+      } else if (p.bs <= 4 && (kv_fp8 == 0 || kv_fp8 == 1) && p.done_cnt != nullptr) {
+        // 1-launch fused 32x32x8 T_PAR=128 dynamic-packed Stage 1+2 for bs=2..4 BF16 or FP8 KV!
         p.num_splits = 152;
         const int n_qg = p.nq / 4;
-        if (fast_i32) {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, true, 0, true>),
-              dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+        if (kv_fp8 == 0) {
+          if (fast_i32) {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, true, 0, true>),
+                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+          } else {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, false, 0, true>),
+                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+          }
         } else {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, false, 0, true>),
-              dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+          if (fast_i32) {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, true, 1, true>),
+                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+          } else {
+            hipLaunchKernelGGL(
+                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, false, 1, true>),
+                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
+          }
         }
         return (int)hipGetLastError();
       } else if (p.bs <= 3) {
