@@ -4209,4 +4209,58 @@ void test_gpu_verify_sampler_single_gpu(
         cand_tokens_in, sp_inout, out_acc_lens, out_tokens);
 }
 
+__global__ void __launch_bounds__(64, 1)
+decode_gate_set_kernel(uint32_t* __restrict__ flag, uint32_t value) {
+    if (threadIdx.x == 0 && flag != nullptr) {
+        asm volatile("global_store_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)\n"
+                     : : "v"(flag), "v"(value) : "memory");
+    }
+}
+
+__global__ void __launch_bounds__(64, 1)
+bulk_phase_gate_wait_kernel(
+    const uint32_t* __restrict__ decode_active_flag, uint32_t max_spin_us, uint64_t* __restrict__ gate_stats) {
+    if (threadIdx.x != 0 || decode_active_flag == nullptr) return;
+    uint32_t v = 0u;
+    asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)\n"
+                 : "=v"(v) : "v"(decode_active_flag) : "memory");
+    if (v == 0u) {
+        if (gate_stats) atomicAdd(reinterpret_cast<unsigned long long*>(gate_stats + 3), 1ULL);
+        return;
+    }
+    // MI325X s_memrealtime ticks at 100 MHz (100 cycles / us)
+    const uint64_t max_cyc = static_cast<uint64_t>(max_spin_us) * 100ULL;
+    const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
+    uint64_t elapsed = 0ULL;
+    bool timed_out = false;
+    while (v != 0u) {
+        __builtin_amdgcn_s_sleep(16);
+        asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)\n"
+                     : "=v"(v) : "v"(decode_active_flag) : "memory");
+        elapsed = __builtin_amdgcn_s_memrealtime() - t0;
+        if (max_cyc > 0ULL && elapsed >= max_cyc) {
+            timed_out = true;
+            break;
+        }
+    }
+    if (gate_stats) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(gate_stats + 0), 1ULL);
+        atomicAdd(reinterpret_cast<unsigned long long*>(gate_stats + 1), static_cast<unsigned long long>(elapsed));
+        if (timed_out) atomicAdd(reinterpret_cast<unsigned long long*>(gate_stats + 2), 1ULL);
+    }
+}
+
+void decode_gate_set(uint32_t* flag, uint32_t value, hipStream_t stream) {
+    if (!flag) return;
+    hipLaunchKernelGGL(decode_gate_set_kernel, dim3(1), dim3(64), 0, stream, flag, value);
+}
+
+void bulk_phase_gate_wait(
+    const uint32_t* decode_active_flag, uint32_t max_spin_us, uint64_t* gate_stats, hipStream_t stream) {
+    if (!decode_active_flag) return;
+    hipLaunchKernelGGL(
+        bulk_phase_gate_wait_kernel, dim3(1), dim3(64), 0, stream,
+        decode_active_flag, max_spin_us, gate_stats);
+}
+
 }  // namespace laminar::gpu

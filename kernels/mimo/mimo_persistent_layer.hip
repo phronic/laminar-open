@@ -1198,7 +1198,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
     const int n_idle = n_wgs - total_gu;
     if (b >= total_gu) {
       b_dn = b - total_gu;
-    } else if (total_gu > 304 && total_gu <= 608) {
+    } else if (n_wgs == 608 && total_gu > 304 && total_gu <= 608) {
       const int n_col = total_gu - 304;
       if (b >= n_col && b < 304) b_dn = n_idle + (b - n_col);
       else if (b < n_col) b_dn = n_idle + (304 - n_col) + b;
@@ -1206,7 +1206,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
     } else {
       b_dn = n_idle + b;
     }
-  } else if (total_gu > n_wgs && total_gu < n_wgs + 304) {
+  } else if (n_wgs == 608 && total_gu > n_wgs && total_gu < n_wgs + 304) {
     const int n_w2 = total_gu - n_wgs;
     const int n_lt = 304 - n_w2;
     const int n_ovf = (n_w2 > 2 * n_lt) ? (n_w2 - 2 * n_lt) : 0;

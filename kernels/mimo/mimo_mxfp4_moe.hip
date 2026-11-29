@@ -2377,9 +2377,10 @@ struct V17Params {
   int atomic_mode; // 0=down+reduce, 1=Option A (BF16 pk atomic -> out), 2=Option B (FP32 atomic -> acc_f32 + cvt), 3=Option C (FP16 pk atomic -> acc_f16 + cvt)
   float* acc_f32;  // [M, H] fp32 (mode 2) or fp16 (mode 3) scratch (zero-initialized, re-zeroed by cvt epilogue)
   int skip_quant_x; // 1 = xq_eo/xs_eo already populated by fused caller (skip v17_quant_x_eo_kernel)
-  int force_m_blk;  // 0 = auto, 16 / 32 / 64 = force tile size
+  int force_m_blk;  // Bits 0..7 = 0(auto)/16/32/64; bit 8 (0x100) = NT/MALL-bypass weight loads for m64 Bulk MoE.
+  const uint32_t* yield_flag; // Optional [1] system-coherent decode_active flag: NT m64 WGs yield <25us before HBM loads!
 };
-
+static_assert(sizeof(V17Params) == 232, "V17Params size mismatch");
 constexpr int V17_AW_STREAM = 2;   // nt (L1-resident within WG, streaming L2/HBM for small-M single-tile experts)
 constexpr int V17_AW_CACHED = 0;   // L1+L2 cached (for M_BLK=64 where M-waves share L1 and multi-tile experts share L2!)
 constexpr int V17_AW = V17_AW_STREAM;
@@ -3038,9 +3039,8 @@ v17_gu_m16_kernel(V17Params p) {
 //   - Interleaved Gate+Up with LDS-latency hiding (a0/a1 issued before FP4 decode)
 //   - XCD-local tile-grouped swizzle (16 tiles/group -> keeps weights + A hot in 4 MB L2)
 //   - 2x parallel BF16-staged epilogue with 64-bit coalesced inter_q stores
-__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
-__attribute__((amdgpu_waves_per_eu(4, 6)))
-v17_gu_m64_kernel(V17Params p) {
+template <int AW_HINT>
+__device__ __forceinline__ void v17_gu_m64_impl(const V17Params& p) {
   constexpr int NB_H128 = H / 128;   // 32
   constexpr int NB_H256 = H / 256;   // 16
   constexpr int NB_I128 = I / 128;   // 4 (TP4), 2 (TP8), 16 (EP4)
@@ -3051,6 +3051,25 @@ v17_gu_m64_kernel(V17Params p) {
   const int total_wgs = nt * NB_I128;
   const int pid = blockIdx.x;
   if (pid >= total_wgs) return;
+
+  if constexpr (AW_HINT == V17_AW_STREAM) {
+    if (p.yield_flag != nullptr) {
+      if (threadIdx.x == 0) {
+        uint32_t yv = 0u;
+        asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)"
+                     : "=v"(yv) : "v"(p.yield_flag) : "memory");
+        if (yv != 0u) {
+          const uint64_t yt0 = __builtin_amdgcn_s_memrealtime();
+          while (yv != 0u && (__builtin_amdgcn_s_memrealtime() - yt0) < 2500000ULL) {
+            __builtin_amdgcn_s_sleep(32);
+            asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)"
+                         : "=v"(yv) : "v"(p.yield_flag) : "memory");
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
 
   const int xcd = pid & 7, loc = pid >> 3;
   const int sw_pid = xcd * (total_wgs >> 3) + min(xcd, total_wgs & 7) + loc;
@@ -3108,10 +3127,10 @@ v17_gu_m64_kernel(V17Params p) {
         ? (v4i){(int)(0x7c787470u - d * 0x08080808u), (int)(0x6c686000u - d * 0x08080800u), -1, 0}
         : (v4i){0, 0, 0, 0};
   }
-  v4i wg = BLD(rw, (uint32_t)(lane * 16 + 256), V17_AW_CACHED);
-  v4i wu = BLD(rw, (uint32_t)(lane * 16 + 1280), V17_AW_CACHED);
-  uint32_t sg = (uint32_t)BLD1(rw, (uint32_t)(lane16 * 4), V17_AW_CACHED);
-  uint32_t su = (uint32_t)BLD1(rw, (uint32_t)(lane16 * 4 + 64), V17_AW_CACHED);
+  v4i wg = BLD(rw, (uint32_t)(lane * 16 + 256), AW_HINT);
+  v4i wu = BLD(rw, (uint32_t)(lane * 16 + 1280), AW_HINT);
+  uint32_t sg = (uint32_t)BLD1(rw, (uint32_t)(lane16 * 4), AW_HINT);
+  uint32_t su = (uint32_t)BLD1(rw, (uint32_t)(lane16 * 4 + 64), AW_HINT);
   __syncthreads();
 
   v4f g[4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
@@ -3160,10 +3179,10 @@ v17_gu_m64_kernel(V17Params p) {
         const uint32_t nblk  = (uint32_t)((nk >> 1) * 4352);
         const uint32_t nwsub = (uint32_t)((nk & 1) * 2048);
         const uint32_t nssub = (uint32_t)((nk & 1) * 128);
-        wg = BLD(rw, nblk + nwsub + (uint32_t)(lane * 16 + 256), V17_AW_CACHED);
-        wu = BLD(rw, nblk + nwsub + (uint32_t)(lane * 16 + 1280), V17_AW_CACHED);
-        sg = (uint32_t)BLD1(rw, nblk + nssub + (uint32_t)(lane16 * 4), V17_AW_CACHED);
-        su = (uint32_t)BLD1(rw, nblk + nssub + (uint32_t)(lane16 * 4 + 64), V17_AW_CACHED);
+        wg = BLD(rw, nblk + nwsub + (uint32_t)(lane * 16 + 256), AW_HINT);
+        wu = BLD(rw, nblk + nwsub + (uint32_t)(lane * 16 + 1280), AW_HINT);
+        sg = (uint32_t)BLD1(rw, nblk + nssub + (uint32_t)(lane16 * 4), AW_HINT);
+        su = (uint32_t)BLD1(rw, nblk + nssub + (uint32_t)(lane16 * 4 + 64), AW_HINT);
       }
 
       pg[0] = mfma_fp8(v14_pack64(a0[0], a0[1]), dg0, pg[0]);
@@ -3259,6 +3278,18 @@ v17_gu_m64_kernel(V17Params p) {
           (uint32_t)((size_t)slot * (NB_I128 * 32 * 4)) + iq_col_off, 0, 0);
     }
   }
+}
+
+__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+__attribute__((amdgpu_waves_per_eu(4, 6)))
+v17_gu_m64_kernel(V17Params p) {
+  v17_gu_m64_impl<V17_AW_CACHED>(p);
+}
+
+__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+__attribute__((amdgpu_waves_per_eu(4, 6)))
+v17_gu_m64_nt_kernel(V17Params p) {
+  v17_gu_m64_impl<V17_AW_STREAM>(p);
 }
 
 // V17 GU M_BLK=32, N_BLK=32 (512T = 8 waves = 2 M-waves (16 rows each) x 2 N-waves (16 cols each) x 2 K-splits!):
@@ -4197,10 +4228,8 @@ v17_dn_m16_f16_atomic_kernel(V17Params p) {
 //   - N_BLK=256 cuts WGs/tile in half (16 vs 32 -> 2x less inter_q traffic!)
 //   - A*B transposed MFMA: 1 E8M0 scale unpack per (wave, kb) + 1:4 decode:MFMA ratio
 //   - Wave-local LDS epilogue transpose + preloaded slots/tw -> 100% coalesced 128-bit streaming stores!
-template <bool V16_PAIR, int ATOMIC_MODE = 0>
-__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
-__attribute__((amdgpu_waves_per_eu(4, 6)))
-v17_dn_m64_kernel(V17Params p) {
+template <bool V16_PAIR, int ATOMIC_MODE, int AW_HINT>
+__device__ __forceinline__ void v17_dn_m64_impl(const V17Params& p) {
   constexpr int NB_I   = I / 128;      // 4 (TP4), 2 (TP8), 16 (EP4)
   constexpr int NB_I32 = I / 32;       // 16 (TP4), 8 (TP8), 64 (EP4)
   constexpr int N_N    = H / 256;      // 16
@@ -4209,6 +4238,25 @@ v17_dn_m64_kernel(V17Params p) {
   const int total_wgs = nt * N_N;
   const int pid = blockIdx.x;
   if (pid >= total_wgs) return;
+
+  if constexpr (AW_HINT == V17_AW_STREAM) {
+    if (p.yield_flag != nullptr) {
+      if (threadIdx.x == 0) {
+        uint32_t yv = 0u;
+        asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)"
+                     : "=v"(yv) : "v"(p.yield_flag) : "memory");
+        if (yv != 0u) {
+          const uint64_t yt0 = __builtin_amdgcn_s_memrealtime();
+          while (yv != 0u && (__builtin_amdgcn_s_memrealtime() - yt0) < 2500000ULL) {
+            __builtin_amdgcn_s_sleep(32);
+            asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)"
+                         : "=v"(yv) : "v"(p.yield_flag) : "memory");
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
 
   const int xcd = pid & 7, loc = pid >> 3;
   const int sw_pid = xcd * (total_wgs >> 3) + min(xcd, total_wgs & 7) + loc;
@@ -4274,15 +4322,15 @@ v17_dn_m64_kernel(V17Params p) {
   v4i w0, w1;
   uint32_t s0, s1;
   if constexpr (V16_PAIR) {
-    w0 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(lane * 16), soff0, V17_AW_CACHED);
-    w1 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(1024 + lane * 16), soff0, V17_AW_CACHED);
-    s0 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S0_OFF + (uint32_t)(lane16 * 4), soff0, V17_AW_CACHED);
-    s1 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S1_OFF + (uint32_t)(lane16 * 4), soff0, V17_AW_CACHED);
+    w0 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(lane * 16), soff0, AW_HINT);
+    w1 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(1024 + lane * 16), soff0, AW_HINT);
+    s0 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S0_OFF + (uint32_t)(lane16 * 4), soff0, AW_HINT);
+    s1 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S1_OFF + (uint32_t)(lane16 * 4), soff0, AW_HINT);
   } else {
-    w0 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(lane * 16), soff0, V17_AW_CACHED);
-    w1 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(lane * 16), soff1, V17_AW_CACHED);
-    s0 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024 + lane16 * 4), soff0, V17_AW_CACHED);
-    s1 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024 + lane16 * 4), soff1, V17_AW_CACHED);
+    w0 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(lane * 16), soff0, AW_HINT);
+    w1 = __builtin_amdgcn_raw_buffer_load_b128(rws, (uint32_t)(lane * 16), soff1, AW_HINT);
+    s0 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024 + lane16 * 4), soff0, AW_HINT);
+    s1 = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024 + lane16 * 4), soff1, AW_HINT);
   }
   __syncthreads();
 
@@ -4302,15 +4350,15 @@ v17_dn_m64_kernel(V17Params p) {
       a_pf = BLD(ra, a_base_off + nk * 128u, 0);
       if (a_c == 0) is_pf = BLD(ris, is_base_off + nk * 16u, 0);
       if constexpr (V16_PAIR) {
-        w0_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 2048u + (uint32_t)(lane * 16), soff0, V17_AW_CACHED);
-        w1_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 2048u + 1024u + (uint32_t)(lane * 16), soff0, V17_AW_CACHED);
-        s0_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S0_OFF + (nk * 16u + (uint32_t)lane16) * 4u, soff0, V17_AW_CACHED);
-        s1_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S1_OFF + (nk * 16u + (uint32_t)lane16) * 4u, soff0, V17_AW_CACHED);
+        w0_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 2048u + (uint32_t)(lane * 16), soff0, AW_HINT);
+        w1_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 2048u + 1024u + (uint32_t)(lane * 16), soff0, AW_HINT);
+        s0_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S0_OFF + (nk * 16u + (uint32_t)lane16) * 4u, soff0, AW_HINT);
+        s1_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, S1_OFF + (nk * 16u + (uint32_t)lane16) * 4u, soff0, AW_HINT);
       } else {
-        w0_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 1024u + (uint32_t)(lane * 16), soff0, V17_AW_CACHED);
-        w1_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 1024u + (uint32_t)(lane * 16), soff1, V17_AW_CACHED);
-        s0_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024) + (nk * 16u + (uint32_t)lane16) * 4u, soff0, V17_AW_CACHED);
-        s1_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024) + (nk * 16u + (uint32_t)lane16) * 4u, soff1, V17_AW_CACHED);
+        w0_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 1024u + (uint32_t)(lane * 16), soff0, AW_HINT);
+        w1_pf = __builtin_amdgcn_raw_buffer_load_b128(rws, nk * 1024u + (uint32_t)(lane * 16), soff1, AW_HINT);
+        s0_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024) + (nk * 16u + (uint32_t)lane16) * 4u, soff0, AW_HINT);
+        s1_pf = (uint32_t)__builtin_amdgcn_raw_buffer_load_b32(rws, (uint32_t)(NB_I * 1024) + (nk * 16u + (uint32_t)lane16) * 4u, soff1, AW_HINT);
       }
     }
 
@@ -4521,6 +4569,36 @@ v17_dn_m64_kernel(V17Params p) {
     emit16(16, c0_1, c1_1);
     emit16(32, c0_2, c1_2);
     emit16(48, c0_3, c1_3);
+  }
+}
+
+template <bool V16_PAIR, int ATOMIC_MODE = 0>
+__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+__attribute__((amdgpu_waves_per_eu(4, 6)))
+v17_dn_m64_kernel(V17Params p) {
+  v17_dn_m64_impl<V16_PAIR, ATOMIC_MODE, V17_AW_CACHED>(p);
+}
+
+template <bool V16_PAIR, int ATOMIC_MODE = 0>
+__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512)))
+__attribute__((amdgpu_waves_per_eu(4, 6)))
+v17_dn_m64_nt_kernel(V17Params p) {
+  v17_dn_m64_impl<V16_PAIR, ATOMIC_MODE, V17_AW_STREAM>(p);
+}
+
+template <int ATOMIC_MODE>
+static inline void launch_v17_dn_m64(const V17Params& p, bool nt_weights, hipStream_t s) {
+  const dim3 grid(p.max_tiles * (H / 256));
+  if (nt_weights) {
+    if (p.v16_pair) {
+      hipLaunchKernelGGL((v17_dn_m64_nt_kernel<true, ATOMIC_MODE>), grid, dim3(512), 0, s, p);
+    } else {
+      hipLaunchKernelGGL((v17_dn_m64_nt_kernel<false, ATOMIC_MODE>), grid, dim3(512), 0, s, p);
+    }
+  } else if (p.v16_pair) {
+    hipLaunchKernelGGL((v17_dn_m64_kernel<true, ATOMIC_MODE>), grid, dim3(512), 0, s, p);
+  } else {
+    hipLaunchKernelGGL((v17_dn_m64_kernel<false, ATOMIC_MODE>), grid, dim3(512), 0, s, p);
   }
 }
 
@@ -4738,8 +4816,9 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
   }
   // 3. Bucket & tile sort: M_BLK=16 for M <= 256, M_BLK=32 for 256 < M <= 1024, M_BLK=64 for M > 1024 (overrideable via force_m_blk)
   const int n_slots = vp.M * mimo_moe::TOPK;
-  const bool use_m32_tp8 = (mimo_moe::I == 256) && (vp.M >= 160) && (vp.M <= 1024) && (vp.force_m_blk == 0);
-  int m_blk = vp.force_m_blk;
+  const bool nt_weights = ((vp.force_m_blk & 0x100) != 0);
+  int m_blk = (vp.force_m_blk & 0xFF);
+  const bool use_m32_tp8 = (mimo_moe::I == 256) && (vp.M >= 160) && (vp.M <= 1024) && (m_blk == 0);
   if (m_blk != 16 && m_blk != 32 && m_blk != 64) {
     // Live MI325X TP4 profiling: m_blk=16 is fastest up to M=512 (bs=64: 16 avg toks/expert),
     // and m_blk=64 is ~1.5x faster than m_blk=32 at M>=1024!
@@ -4878,49 +4957,29 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
           vp.ids, vp.exp_off, vp.sorted_slots, n_slots);
     }
     const int max_t = vp.max_tiles;
-    hipLaunchKernelGGL(
-        mimo_moe::v17_gu_m64_kernel, dim3(max_t * (mimo_moe::I / 128)), dim3(512), 0, s, vp);
+    const dim3 gu_grid(max_t * (mimo_moe::I / 128));
+    if (nt_weights) {
+      hipLaunchKernelGGL(mimo_moe::v17_gu_m64_nt_kernel, gu_grid, dim3(512), 0, s, vp);
+    } else {
+      hipLaunchKernelGGL(mimo_moe::v17_gu_m64_kernel, gu_grid, dim3(512), 0, s, vp);
+    }
     if (am == 1) {
       (void)hipMemsetAsync(vp.out, 0, (size_t)vp.M * mimo_moe::H * sizeof(uint16_t), s);
-      if (vp.v16_pair) {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<true, 1>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      } else {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<false, 1>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      }
+      mimo_moe::launch_v17_dn_m64<1>(vp, nt_weights, s);
     } else if (am == 2) {
-      if (vp.v16_pair) {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<true, 2>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      } else {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<false, 2>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      }
+      mimo_moe::launch_v17_dn_m64<2>(vp, nt_weights, s);
       hipLaunchKernelGGL(
           mimo_moe::v17_f32_to_bf16_zero_kernel, dim3(vp.M), dim3(256), 0, s,
           vp.acc_f32, vp.out, vp.M);
     } else if (am == 3 || am == 4) {
-      if (vp.v16_pair) {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<true, 3>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      } else {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<false, 3>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      }
+      mimo_moe::launch_v17_dn_m64<3>(vp, nt_weights, s);
       if (am == 3) {
         hipLaunchKernelGGL(
             mimo_moe::v17_f16_to_bf16_zero_kernel, dim3(vp.M), dim3(256), 0, s,
             reinterpret_cast<uint16_t*>(vp.acc_f32), vp.out, vp.M);
       }
     } else {
-      if (vp.v16_pair) {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<true, 0>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      } else {
-        hipLaunchKernelGGL(
-            (mimo_moe::v17_dn_m64_kernel<false, 0>), dim3(max_t * (mimo_moe::H / 256)), dim3(512), 0, s, vp);
-      }
+      mimo_moe::launch_v17_dn_m64<0>(vp, nt_weights, s);
     }
   }
 

@@ -105,9 +105,11 @@ public:
         int chunk_end,
         bool is_last_chunk,
         int max_layers,
-        ExecutionLane lane = ExecutionLane::FullChip) {
+        ExecutionLane lane = ExecutionLane::FullChip,
+        bool enable_phase_gate = false) {
         (void)max_layers;
         (void)lane;
+        (void)enable_phase_gate;
         req.prefill_layer_cursor = 0;
         return {true, prefill_chunk(req, chunk_start, chunk_end, is_last_chunk, true)};
     }
@@ -150,8 +152,9 @@ public:
     /// GPU graph launch; returns false if fallback to synchronous path is required, e.g. penalties).
     virtual bool spec_decode_batch_launch_async(
         const std::vector<GenerationRequest*>& reqs, int burst_steps,
-        const ElasticSpecPlan* elastic_plan = nullptr) {
-        (void)reqs; (void)burst_steps; (void)elastic_plan;
+        const ElasticSpecPlan* elastic_plan = nullptr,
+        ExecutionLane lane = ExecutionLane::FullChip) {
+        (void)reqs; (void)burst_steps; (void)elastic_plan; (void)lane;
         return false;
     }
 

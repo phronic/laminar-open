@@ -23,24 +23,193 @@ struct LaminarConfig;
 
 /// Hardware execution lane selected by the scheduler / dual-queue orchestrator.
 enum class ExecutionLane : int {
-    FullChip = 0,        // All GPU CUs (pure decode OR pure prefill -> 100% peak bandwidth/compute)
-    SpatialExpress = 1,  // Disjoint high-priority CU mask (e.g. 228/304 CUs) while SpatialBulk runs concurrently
-    SpatialBulk = 2,     // Disjoint background CU mask (e.g. 76/304 CUs) for concurrent bulk prefill
+    FullChip = 0,            // All GPU CUs (pure decode OR pure prefill -> 100% peak bandwidth/compute)
+    SpatialExpress = 1,      // Primary disjoint high-priority CU mask (e.g. 266/304 CUs = 7 XCDs: 0 wave quantization!)
+    SpatialBulk = 2,         // Primary disjoint background CU mask (e.g. 38/304 CUs = 1 non-peer XCD)
+    SpatialExpressWide = 3,  // Wide-bulk disjoint decode CU mask (e.g. 228/304 CUs = 6 peer XCDs)
+    SpatialBulkWide = 4,     // Wide-bulk disjoint background CU mask (e.g. 76/304 CUs = full 2-XCD non-peer AID)
 };
 
-/// Startup auto-profiled spatial CU-mask plan discovered by `hw_profiler.hpp`.
+/// Startup auto-profiled per-GPU spatial CU-mask & 3-axis contention plan from `hw_profiler.hpp`.
 struct SpatialPartitionPlan {
     bool valid = false;
     int total_cus = 0;
     int decode_cus = 0;
     int bulk_cus = 0;
-    int mask_words = 0;                   // ceil(total_cus / 32), <= 16
-    uint32_t decode_mask[16] = {};        // Disjoint CU bitmask for SpatialExpress
-    uint32_t bulk_mask[16] = {};          // Disjoint CU bitmask for SpatialBulk
-    double decode_overhead = 1.0;         // conc_decode_ms / solo_decode_ms (target <= 1.15)
-    double overlap_ratio = 1.0;           // (solo_dec + solo_bulk) / conc_total_ms (target >= 1.15)
+    int mask_words = 0;                          // ceil(total_cus / 32), <= 16
+    uint32_t decode_mask[16] = {};               // GPU 0 primary mask (backward-compat summary)
+    uint32_t bulk_mask[16] = {};
+    uint32_t decode_mask_per_gpu[8][16] = {};    // Per-GPU disjoint non-peer AID masks!
+    uint32_t bulk_mask_per_gpu[8][16] = {};
+    double decode_overhead = 1.0;                // Compute-phase conc_decode_ms / solo_decode_ms
+    double overlap_ratio = 1.0;                  // Compute-phase (solo_dec + solo_bulk) / conc_total_ms
+    // Secondary wide-bulk split (e.g. 228+76 CUs = 6+2 XCDs)
+    bool wide_valid = false;
+    int wide_decode_cus = 0;
+    int wide_bulk_cus = 0;
+    uint32_t wide_decode_mask_per_gpu[8][16] = {};
+    uint32_t wide_bulk_mask_per_gpu[8][16] = {};
+    double wide_decode_overhead = 1.0;
+    double wide_overlap_ratio = 1.0;
+    // Real 3-axis contention measurements (Compute / HBM+MALL / xGMI)
+    double compute_dec_ovh = 1.0;
+    double hbm_dec_ovh = 1.0;
+    double hbm_nt_dec_ovh = 1.0;
+    double xgmi_dec_ovh = 1.0;
+    bool nt_bypass_helps_mall = false;
+    bool gate_hbm_phase_during_decode = false;   // Gate Bulk MoE when decode_active == 1
+    bool gate_xgmi_phase_during_decode = false;  // Gate Bulk Prefill-AR when decode_active == 1
 };
 
+/// Operating mode of the rolling online Dual-Queue Contention Controller.
+enum class DualQueueMode : int {
+    CooperativeFullChip = 0,     // 304-CU Zero-Save cooperative 4-layer time-slicing
+    SpatialPhaseGated = 1,       // Primary 7+1 split (266+38 CUs) + GPU-side phase gate on MoE/AR
+    SpatialWidePhaseGated = 2,   // Wide-bulk 6+2 split (228+76 CUs) + GPU-side phase gate on MoE/AR
+    SpatialUngated = 3,          // Compute-bound workload: free spatial overlap with zero gating
+};
+
+inline const char* dual_queue_mode_name(DualQueueMode m) {
+    switch (m) {
+        case DualQueueMode::CooperativeFullChip: return "cooperative_fullchip";
+        case DualQueueMode::SpatialPhaseGated: return "spatial_phase_gated";
+        case DualQueueMode::SpatialWidePhaseGated: return "spatial_wide_phase_gated";
+        case DualQueueMode::SpatialUngated: return "spatial_ungated";
+    }
+    return "unknown";
+}
+
+/// Rolling closed-loop phase-aware Dual-Queue controller (model-agnostic!).
+/// Replaces binary permanent throttling with hysteresis + periodic re-probe across
+/// solo & batched decode regimes, using real per-step decode latency and startup 3-axis probes.
+struct DualQueueController {
+    DualQueueMode mode = DualQueueMode::CooperativeFullChip;
+    bool initialized = false;
+    bool wide_available = false;
+    bool startup_needs_gate = true;
+    bool xgmi_contended = false;        // True if startup 3-axis profiler measured xGMI cliff (xgmi_dec_ovh > 1.80)
+    // Separate EMAs for solo (bs==1) and batched (bs==2..32) so batch step latencies never pollute solo baseline!
+    double fullchip_solo_ms = 0.0;
+    double spatial_solo_ms = 0.0;
+    double fullchip_batch_ms = 0.0;
+    double spatial_batch_ms = 0.0;
+    double prefill_ms_per_layer_ema = 0.0;
+    int spatial_samples_since_switch = 0;
+    int coop_steps_since_fallback = 0;
+    int mode_switches = 0;
+    int reprobe_count = 0;
+    static constexpr int kReprobeInterval = 32;  // Re-probe spatial every 32 cooperative mixed steps (when not xGMI-cliffed)
+
+    void init_from_plan(const SpatialPartitionPlan& sp) {
+        if (initialized) return;
+        initialized = true;
+        wide_available = sp.wide_valid;
+        startup_needs_gate = sp.gate_hbm_phase_during_decode || sp.gate_xgmi_phase_during_decode;
+        xgmi_contended = (sp.xgmi_dec_ovh > 1.80);
+        if (!sp.valid || xgmi_contended) {
+            // Hardware 3-axis profiler proved TP4 xGMI contention cliff (e.g. 3.5x on MI325X):
+            // use Zero-Save Latency-Budgeted Cooperative FullChip (304 CUs, 0 xGMI collision, 0 calibration spikes!).
+            mode = DualQueueMode::CooperativeFullChip;
+        } else if (!startup_needs_gate && sp.compute_dec_ovh <= 1.20) {
+            mode = DualQueueMode::SpatialUngated;
+        } else {
+            mode = DualQueueMode::SpatialPhaseGated;
+        }
+    }
+
+    /// Select execution lanes for a mixed Mode 2 step given active decode batch size & bulk token count.
+    void select_lanes(
+        const SpatialPartitionPlan& sp, int decode_bs, int bulk_rem_tokens,
+        ExecutionLane& out_dec_lane, ExecutionLane& out_bulk_lane, bool& out_phase_gate) const {
+        if (!sp.valid || mode == DualQueueMode::CooperativeFullChip) {
+            out_dec_lane = ExecutionLane::FullChip;
+            out_bulk_lane = ExecutionLane::FullChip;
+            out_phase_gate = false;
+            return;
+        }
+        out_phase_gate = (mode != DualQueueMode::SpatialUngated);
+        // Keep solo & small batches (decode_bs < 16, where M <= 64 invokes 264/276-WG cooperative kernels)
+        // strictly on Primary (>= 276 CUs for 1-wave co-residency!); use Wide-Bulk (224+80 CUs) ONLY when
+        // wide_decode_cus >= 276 OR decode_bs in [16..32] (where M > 64 uses pure FP8 GEMM + V17 MoE!).
+        const bool wide_safe_for_all = (sp.wide_decode_cus >= 276);
+        bool use_wide = sp.wide_valid &&
+                        ((decode_bs >= 16 && decode_bs <= 32) ||
+                         (wide_safe_for_all &&
+                          (mode == DualQueueMode::SpatialWidePhaseGated ||
+                           (mode == DualQueueMode::SpatialUngated && bulk_rem_tokens >= 4096))));
+        out_dec_lane = use_wide ? ExecutionLane::SpatialExpressWide : ExecutionLane::SpatialExpress;
+        out_bulk_lane = use_wide ? ExecutionLane::SpatialBulkWide : ExecutionLane::SpatialBulk;
+    }
+
+    /// Dynamic Latency-Budget Layer-Slice Controller: keeps every Mode 2 prefill slice within
+    /// a tight ITL budget (~5.5 ms solo / ~9.0 ms batched) regardless of prompt length (1K..16K)!
+    void observe_prefill_slice(int layers_done, double slice_ms) {
+        if (layers_done <= 0 || slice_ms <= 0.05) return;
+        const double mpl = slice_ms / static_cast<double>(layers_done);
+        prefill_ms_per_layer_ema =
+            (prefill_ms_per_layer_ema < 0.02) ? mpl : (0.70 * prefill_ms_per_layer_ema + 0.30 * mpl);
+    }
+
+    int compute_budget_slice_layers(int decode_bs, int default_slice_layers, int num_layers) const {
+        const int def = std::clamp(default_slice_layers, 1, std::max(1, num_layers));
+        if (prefill_ms_per_layer_ema < 0.05) {
+            // Cold start before first slice measurement: keep solo extra snappy (2-3 layers)!
+            return (decode_bs <= 1) ? std::min(def, 3) : def;
+        }
+        const double target_ms = (decode_bs <= 1) ? 5.5 : 9.0;
+        int est = static_cast<int>(std::lround(target_ms / prefill_ms_per_layer_ema));
+        return std::clamp(est, 1, std::min(8, std::max(1, num_layers)));
+    }
+
+    /// Observe a completed decode step and adapt mode with hysteresis + periodic re-probe.
+    void observe_decode(int decode_bs, ExecutionLane lane, double step_ms, bool bulk_active) {
+        if (step_ms <= 0.05) return;
+        const bool is_solo = (decode_bs <= 1);
+        double& fc_ema = is_solo ? fullchip_solo_ms : fullchip_batch_ms;
+        double& sp_ema = is_solo ? spatial_solo_ms : spatial_batch_ms;
+        if (lane == ExecutionLane::FullChip) {
+            if (!bulk_active) {
+                fc_ema = (fc_ema < 0.05) ? step_ms : (0.80 * fc_ema + 0.20 * step_ms);
+            } else if (mode == DualQueueMode::CooperativeFullChip && !xgmi_contended) {
+                // Periodic re-probe on HBM-only fallbacks (skipped when startup profiler proved hardware xGMI cliff!)
+                if (++coop_steps_since_fallback >= kReprobeInterval) {
+                    coop_steps_since_fallback = 0;
+                    spatial_samples_since_switch = 0;
+                    sp_ema = 0.0;
+                    mode = DualQueueMode::SpatialPhaseGated;
+                    ++reprobe_count;
+                    ++mode_switches;
+                }
+            }
+        } else {
+            sp_ema = (sp_ema < 0.05) ? step_ms : (0.75 * sp_ema + 0.25 * step_ms);
+            ++spatial_samples_since_switch;
+            if (spatial_samples_since_switch >= 4 && fc_ema > 0.3) {
+                const double ratio = sp_ema / fc_ema;
+                if (mode == DualQueueMode::SpatialUngated && ratio > 1.35) {
+                    // Ungated overlap hurting decode -> engage GPU-side phase gate!
+                    mode = DualQueueMode::SpatialPhaseGated;
+                    spatial_samples_since_switch = 0;
+                    sp_ema = 0.0;
+                    ++mode_switches;
+                } else if ((mode == DualQueueMode::SpatialPhaseGated || mode == DualQueueMode::SpatialWidePhaseGated) &&
+                           ratio > 1.50) {
+                    // Even phase-gated spatial exceeds 1.50x -> fall back cleanly to Cooperative FullChip (with re-probe!)
+                    mode = DualQueueMode::CooperativeFullChip;
+                    spatial_samples_since_switch = 0;
+                    coop_steps_since_fallback = 0;
+                    ++mode_switches;
+                } else if (mode == DualQueueMode::SpatialPhaseGated && wide_available &&
+                           ratio <= 1.15 && spatial_samples_since_switch >= 8) {
+                    // Headroom available: promote to Wide-Bulk for higher concurrent prefill speed!
+                    mode = DualQueueMode::SpatialWidePhaseGated;
+                    spatial_samples_since_switch = 0;
+                    ++mode_switches;
+                }
+            }
+        }
+    }
+};
 /// Mandatory engine capability contract every `ModelPackage` MUST declare via `capabilities()`.
 /// Adding a new model forces explicit opt-in / wiring to every Laminar 3.0 optimization.
 struct EngineCapabilities {

@@ -99,7 +99,8 @@ public:
         int chunk_end,
         bool is_last_chunk,
         int max_layers,
-        ExecutionLane lane = ExecutionLane::FullChip) override;
+        ExecutionLane lane = ExecutionLane::FullChip,
+        bool enable_phase_gate = false) override;
 
     bool is_bulk_slice_running() const override;
     void sync_bulk_slice() override;
@@ -113,7 +114,8 @@ public:
         const std::vector<GenerationRequest*>& reqs, int burst_steps) override;
     bool spec_decode_batch_launch_async(
         const std::vector<GenerationRequest*>& reqs, int burst_steps,
-        const ElasticSpecPlan* elastic_plan = nullptr) override;
+        const ElasticSpecPlan* elastic_plan = nullptr,
+        ExecutionLane lane = ExecutionLane::FullChip) override;
     std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override;
     bool spec_decode_batch_continue_async(int burst_steps) override;
     bool has_inflight_batch() const override { return inflight_batch_.active; }
@@ -282,6 +284,23 @@ private:
         int32_t* moe_v17_num_tiles = nullptr;
         float* moe_v17_acc_f32 = nullptr;   // [8192, 4096] FP16/FP32 atomic accumulator (MB-A / full-M)
         float* moe_v17_acc_f32_b = nullptr; // [8192, 4096] second FP16 atomic accumulator for 2-MB overlap
+        // Dedicated SpatialBulk MoE & DFlash ctx scratch (isolated from TP4 bs=2..32 Mega-Graph!)
+        int32_t* bulk_moe_ids = nullptr;
+        float* bulk_moe_tw = nullptr;
+        float* bulk_moe_router_part = nullptr;
+        uint32_t* bulk_moe_xq_v17 = nullptr;
+        float* bulk_moe_xs_v17 = nullptr;
+        uint32_t* bulk_moe_inter_q_v17 = nullptr;
+        float* bulk_moe_inter_s_v17 = nullptr;
+        int32_t* bulk_moe_sorted_slots = nullptr;
+        int32_t* bulk_moe_tile_exp = nullptr;
+        int32_t* bulk_moe_tile_beg = nullptr;
+        int32_t* bulk_moe_tile_cnt = nullptr;
+        int32_t* bulk_moe_exp_cnt = nullptr;
+        int32_t* bulk_moe_exp_off = nullptr;
+        int32_t* bulk_moe_num_tiles = nullptr;
+        float* bulk_moe_acc_f32 = nullptr;
+        uint16_t* bulk_df_flat_kv = nullptr;
         uint32_t* pflags = nullptr;
 
         // Model weights
@@ -600,13 +619,14 @@ private:
         int lid_end = 48,
         bool use_bulk_streams = false,
         bool skip_init_upload = false,
-        ExecutionLane lane = ExecutionLane::FullChip);
+        ExecutionLane lane = ExecutionLane::FullChip,
+        bool enable_phase_gate = false);
     void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false, int stream_sel = -1);
     int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
     void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
     void capture_or_launch_draft_graph(int B, int draft_block_size);
-    void capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode);
-    void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan = nullptr);
+    void capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode, ExecutionLane lane = ExecutionLane::FullChip);
+    void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan = nullptr, ExecutionLane lane = ExecutionLane::FullChip);
     void invalidate_gpu_resident_batch_state();
     void run_dflash_draft_batch(
         const std::vector<GenerationRequest*>& reqs,
@@ -749,6 +769,8 @@ private:
         bool active = false;
         bool is_dp4 = false;
         bool last_is_dp4 = false;
+        ExecutionLane lane = ExecutionLane::FullChip;
+        ExecutionLane last_lane = ExecutionLane::FullChip;
         int B = 0;
         int B_pad = 0;
         int burst_steps = 0;

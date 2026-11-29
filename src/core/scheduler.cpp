@@ -62,6 +62,11 @@ std::string sanitize_utf8(std::string_view s) {
     return out;
 }
 
+bool has_no_penalties(const SamplingParams& sampling) {
+    return sampling.repetition_penalty == 1.0f && sampling.presence_penalty == 0.0f &&
+           sampling.frequency_penalty == 0.0f;
+}
+
 }  // namespace
 
 namespace {
@@ -429,8 +434,16 @@ bool LaminarScheduler::step_once() {
     bool has_batchable_short_prefill = false;
     bool has_piggyback_eligible_prefill = false;
     int active_dec_count = 0;
+    const EngineCapabilities caps = model_.capabilities();
+    const SpatialPartitionPlan sp_plan = cfg_.enable_spatial_partition && caps.spatial_dual_queue
+                                             ? model_.spatial_plan() : SpatialPartitionPlan{};
+    const bool spatial_enabled = cfg_.enable_spatial_partition && caps.spatial_dual_queue && sp_plan.valid;
+    const auto spatial_tp_batch = [&](int n) {
+        return n >= 2 && n <= 32 && !(caps.dp_ep_gpu_resident && n >= caps.dp_ep_min_bs && n <= caps.dp_ep_max_bs);
+    };
     {
         std::lock_guard<std::mutex> lk(mu_);
+        dq_ctrl_.init_from_plan(sp_plan);
         active_dec_count = static_cast<int>(decoding_.size());
         if (has_prefill) {
             int short_cnt = 0;
@@ -465,13 +478,9 @@ bool LaminarScheduler::step_once() {
                                           ((short_cnt >= 2) || (!has_decode && short_cnt >= 1));
         }
     }
-    // Query engine execution contract (100% model-agnostic!):
-    const EngineCapabilities caps = model_.capabilities();
-    const SpatialPartitionPlan sp_plan = model_.spatial_plan();
-    const bool spatial_dual_q =
-        cfg_.enable_spatial_partition && caps.spatial_dual_queue && sp_plan.valid && !spatial_throttled_by_hbm_;
+    const bool spatial_mode = spatial_enabled && dq_ctrl_.mode != DualQueueMode::CooperativeFullChip;
     const bool bulk_running = model_.is_bulk_slice_running();
-    const int max_dec_turns = ((spatial_dual_q || cfg_.mode2_concurrent_streams) && bulk_running) ? 4 : 1;
+    const int max_dec_turns = ((spatial_mode || cfg_.mode2_concurrent_streams) && bulk_running) ? 4 : 1;
     bool run_decode = has_decode &&
                       (!has_prefill || bulk_running ||
                        (cfg_.enable_piggyback && model_.supports_piggyback() && has_piggyback_eligible_prefill &&
@@ -658,10 +667,29 @@ bool LaminarScheduler::step_once() {
         //    Zero-CPU GPU-Resident Mega-Graph Multi-Step Burst + 1-Step-Ahead Async Shadow Streaming!
         const bool solo_greedy_aql =
             (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
-             reqs_raw[0]->sampling.repetition_penalty == 1.0f &&
-             reqs_raw[0]->sampling.presence_penalty == 0.0f &&
-             reqs_raw[0]->sampling.frequency_penalty == 0.0f &&
-             model_.supports_dflash());
+             has_no_penalties(reqs_raw[0]->sampling) && model_.supports_dflash());
+        const int dec_n = static_cast<int>(reqs_raw.size());
+        const bool gpu_batch = !solo_greedy_aql && model_.supports_dflash() && dec_n <= 256 &&
+                               model_.supports_gpu_resident_batch(reqs_raw);
+        ExecutionLane dec_lane = ExecutionLane::FullChip;
+        if (spatial_enabled && bulk_running && (solo_greedy_aql || (gpu_batch && spatial_tp_batch(dec_n)))) {
+            ExecutionLane bulk_lane;
+            bool phase_gate;
+            dq_ctrl_.select_lanes(sp_plan, dec_n, solo_greedy_aql ? active_bulk_tokens_ : 0,
+                                  dec_lane, bulk_lane, phase_gate);
+            // A promotion or batch-size change takes effect at the *next* bulk slice.
+            if (bulk_lane != active_bulk_lane_ && dec_lane != ExecutionLane::FullChip) {
+                if (active_bulk_lane_ == ExecutionLane::SpatialBulkWide) dec_lane = ExecutionLane::SpatialExpressWide;
+                else if (active_bulk_lane_ == ExecutionLane::SpatialBulk) dec_lane = ExecutionLane::SpatialExpress;
+                else dec_lane = ExecutionLane::FullChip;
+            }
+        }
+        if (bulk_running && dec_lane == ExecutionLane::FullChip) {
+            model_.sync_bulk_slice();
+        }
+        // Cooperative slices finish synchronously; pending prefill still counts as mixed for the re-probe timer.
+        const bool mixed_decode = bulk_running ||
+            (spatial_enabled && dq_ctrl_.mode == DualQueueMode::CooperativeFullChip && has_prefill);
 
         if (solo_greedy_aql) {
             auto* req = reqs_raw[0];
@@ -669,33 +697,11 @@ bool LaminarScheduler::step_once() {
             if (has_prefill) burst = 1;  // Fine cadence while bulk prefill is active (or spatial concurrent!)
             int rem = req->sampling.max_tokens - static_cast<int>(req->output_token_ids.size());
             if (rem <= max_blk_reserve) burst = 1;
-            // Elastic Spatial Lane selection: use strictly disjoint SpatialExpress CUs when a bulk slice
-            // is running concurrently, and full-chip 304 CUs when no bulk prefill is active!
-            ExecutionLane dec_lane = (spatial_dual_q && bulk_running)
-                                         ? ExecutionLane::SpatialExpress
-                                         : ExecutionLane::FullChip;
             StepOutput out = model_.spec_decode_step(*req, burst, dec_lane);
-            if (out.step_ms > 0.1) {
-                if (dec_lane == ExecutionLane::FullChip) {
-                    fullchip_dec_ms_ema_ = (fullchip_dec_ms_ema_ < 0.1) ? out.step_ms
-                                                                        : (0.8 * fullchip_dec_ms_ema_ + 0.2 * out.step_ms);
-                } else if (dec_lane == ExecutionLane::SpatialExpress) {
-                    spatial_dec_ms_ema_ = (spatial_dec_ms_ema_ < 0.1) ? out.step_ms
-                                                                      : (0.8 * spatial_dec_ms_ema_ + 0.2 * out.step_ms);
-                    ++spatial_probe_samples_;
-                    if (spatial_probe_samples_ >= 3 && fullchip_dec_ms_ema_ > 0.5 &&
-                        spatial_dec_ms_ema_ > 1.75 * fullchip_dec_ms_ema_) {
-                        spatial_throttled_by_hbm_ = true;
-                        std::fprintf(stderr,
-                            "[laminar] Closed-loop HBM controller: SpatialExpress dec=%.2fms vs FullChip=%.2fms (%.2fx > 1.75x) "
-                            "-> auto-switching Mode 2 to Zero-Save Cooperative Full-Chip (304 CUs)!\n",
-                            spatial_dec_ms_ema_, fullchip_dec_ms_ema_, spatial_dec_ms_ema_ / fullchip_dec_ms_ema_);
-                    }
-                }
-            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 last_decode_step_ms_ = out.step_ms;
+                if (spatial_enabled || !bulk_running) dq_ctrl_.observe_decode(1, dec_lane, out.step_ms, mixed_decode);
             }
             handle_new_tokens(req->request_id, out);
         } else if (model_.supports_dflash() && reqs_raw.size() <= 256) {
@@ -791,16 +797,16 @@ bool LaminarScheduler::step_once() {
                 return std::clamp(std::min(target, max_by_rem), 1, max_b);
             };
 
-            if (model_.supports_gpu_resident_batch(reqs_raw)) {
+            if (gpu_batch) {
                 int burst = compute_safe_burst(reqs_raw, has_prefill);
-                if (model_.spec_decode_batch_launch_async(reqs_raw, burst, elastic_ptr)) {
+                if (model_.spec_decode_batch_launch_async(reqs_raw, burst, elastic_ptr, dec_lane)) {
                     constexpr int kMaxShadowRounds = 32;
                     for (int round = 0; round < kMaxShadowRounds; ++round) {
                         auto outputs = model_.spec_decode_batch_collect_async();
 
                         bool can_shadow_continue = false;
                         int next_burst = 1;
-                        if (!stop_.load() && round + 1 < kMaxShadowRounds) {
+                        if (!bulk_running && !stop_.load() && round + 1 < kMaxShadowRounds) {
                             bool has_new_work = false;
                             {
                                 std::lock_guard<std::mutex> lk(mu_);
@@ -847,17 +853,24 @@ bool LaminarScheduler::step_once() {
                             }
                         }
 
-                        for (const auto& [rid, out] : outputs) {
-                            {
-                                std::lock_guard<std::mutex> lk(mu_);
-                                last_decode_step_ms_ = out.step_ms;
+                        // A collected burst reports the same per-step latency for every request.
+                        // Count it once, against the lane used by this launch and its shadow continuations.
+                        if (!outputs.empty()) {
+                            const double step_ms = outputs.begin()->second.step_ms;
+                            std::lock_guard<std::mutex> lk(mu_);
+                            last_decode_step_ms_ = step_ms;
+                            if (spatial_tp_batch(dec_n) && (spatial_enabled || !bulk_running)) {
+                                dq_ctrl_.observe_decode(dec_n, dec_lane, step_ms, mixed_decode);
                             }
+                        }
+                        for (const auto& [rid, out] : outputs) {
                             handle_new_tokens(rid, out);
                         }
 
                         if (!can_shadow_continue) break;
                     }
                 } else {
+                    if (dec_lane != ExecutionLane::FullChip) model_.sync_bulk_slice();
                     auto outputs = model_.spec_decode_batch(reqs_raw);
                     for (const auto& [rid, out] : outputs) {
                         {
@@ -1006,35 +1019,47 @@ bool LaminarScheduler::step_once() {
     req_sp->prefill_slice_chunk_end = c1;
     bool is_last = (c1 >= req_sp->prompt_len());
 
-    int slice_layers = (has_decode && cfg_.prefill_slice_layers > 0 && cfg_.prefill_slice_layers < 48)
-                           ? cfg_.prefill_slice_layers
-                           : 48;
-    // Spatial Dual-Queue: when solo greedy decode is active alongside bulk prefill and auto-profiled
-    // disjoint CU masks are ready, run bulk slices asynchronously on `ExecutionLane::SpatialBulk`!
-    bool solo_greedy_active = false;
-    if (has_decode && spatial_dual_q) {
+    int active_dec_n = 0;
+    if (has_decode) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (decoding_.size() == 1) {
-            auto dit = active_.find(decoding_[0]);
-            if (dit != active_.end() && dit->second.req->sampling.is_greedy() &&
-                dit->second.req->sampling.repetition_penalty == 1.0f &&
-                dit->second.req->sampling.presence_penalty == 0.0f &&
-                dit->second.req->sampling.frequency_penalty == 0.0f) {
-                solo_greedy_active = true;
-            }
+        active_dec_n = static_cast<int>(decoding_.size());
+    }
+    const int model_layers = (caps.num_layers > 0) ? caps.num_layers : 48;
+    int slice_layers = (has_decode && cfg_.prefill_slice_layers > 0 && cfg_.prefill_slice_layers < model_layers)
+                           ? dq_ctrl_.compute_budget_slice_layers(active_dec_n, cfg_.prefill_slice_layers, model_layers)
+                           : model_layers;
+    ExecutionLane pf_lane = ExecutionLane::FullChip;
+    bool phase_gate = false;
+    if (has_decode && spatial_enabled && slice_layers < model_layers && model_.supports_dflash()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int dec_n = static_cast<int>(decoding_.size());
+        const bool spatial_eligible = (dec_n == 1 || spatial_tp_batch(dec_n)) &&
+            std::all_of(decoding_.begin(), decoding_.end(), [&](const std::string& id) {
+                const auto it = active_.find(id);
+                if (it == active_.end()) return false;
+                const auto& sampling = it->second.req->sampling;
+                return has_no_penalties(sampling) && (dec_n != 1 || sampling.is_greedy());
+            });
+        if (spatial_eligible) {
+            ExecutionLane dec_lane;
+            dq_ctrl_.select_lanes(sp_plan, dec_n, c1 - c0, dec_lane, pf_lane, phase_gate);
+            phase_gate = phase_gate && cfg_.enable_bulk_phase_gate;
         }
     }
-    ExecutionLane pf_lane = (has_decode && solo_greedy_active && slice_layers < 48)
-                                ? ExecutionLane::SpatialBulk
-                                : ExecutionLane::FullChip;
-    auto [chunk_done, out] = model_.prefill_chunk_sliced(*req_sp, c0, c1, is_last, slice_layers, pf_lane);
+    const int prev_layer_cursor = req_sp->prefill_layer_cursor;
+    auto [chunk_done, out] = model_.prefill_chunk_sliced(*req_sp, c0, c1, is_last, slice_layers, pf_lane, phase_gate);
+    active_bulk_lane_ = pf_lane;
+    active_bulk_tokens_ = c1 - c0;
+    const int layers_adv = req_sp->prefill_layer_cursor - prev_layer_cursor;
+    if (pf_lane == ExecutionLane::FullChip && layers_adv > 0) {
+        dq_ctrl_.observe_prefill_slice(layers_adv, out.step_ms);
+    }
     if (!chunk_done) {
         // Intermediate layer slice completed -> yield back to step_once() so Express Decode preempts immediately!
         std::lock_guard<std::mutex> lk(mu_);
         last_prefill_chunk_ms_ = out.step_ms;
         return true;
     }
-
     req_sp->h2d_layer_consumer_id = -1;
     req_sp->h2d_layer_fence_id = 0;
     req_sp->prefill_cursor = c1;
@@ -1142,6 +1167,15 @@ Json LaminarScheduler::snapshot_metrics() const {
     j["piggyback_prefill_tokens_total"] = piggyback_prefill_tokens_total_;
     j["last_decode_step_ms"] = last_decode_step_ms_;
     j["last_prefill_chunk_ms"] = last_prefill_chunk_ms_;
+    j["dual_queue_mode"] = dual_queue_mode_name(dq_ctrl_.mode);
+    j["dual_queue_switches"] = dq_ctrl_.mode_switches;
+    j["dual_queue_reprobes"] = dq_ctrl_.reprobe_count;
+    j["fullchip_solo_ms"] = dq_ctrl_.fullchip_solo_ms;
+    j["spatial_solo_ms"] = dq_ctrl_.spatial_solo_ms;
+    j["fullchip_batch_ms"] = dq_ctrl_.fullchip_batch_ms;
+    j["spatial_batch_ms"] = dq_ctrl_.spatial_batch_ms;
+    j["dual_queue_xgmi_contended"] = dq_ctrl_.xgmi_contended;
+    j["prefill_ms_per_layer_ema"] = dq_ctrl_.prefill_ms_per_layer_ema;
     j["queue_waiting"] = waiting_.size();
     j["queue_prefilling"] = prefilling_.size();
     j["queue_decoding"] = decoding_.size();

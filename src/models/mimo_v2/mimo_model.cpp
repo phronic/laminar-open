@@ -1158,10 +1158,15 @@ void MiMoV2ModelPackage::load() {
     if (aql_->spatial_cu_mask_valid()) {
         const auto& sp = aql_->spatial_plan();
         std::fprintf(stderr,
-                     "[laminar] 4-GPU AQL Switch initialized (Startup XCC/AID + Spatial Auto-Profile = %.1f ms, "
-                     "Spatial CU-Mask=%d+%d/%d CUs, dec_ovh=%.2fx, overlap=%.2fx)\n",
-                     aql_->profile_ms(), sp.decode_cus, sp.bulk_cus, sp.total_cus,
-                     sp.decode_overhead, sp.overlap_ratio);
+                     "[laminar] 4-GPU AQL Switch initialized (Startup XCC/AID + 3-Axis Spatial Auto-Profile = %.1f ms, "
+                     "Primary=%d+%d CUs [Wide=%d+%d CUs], comp_ovh=%.2fx, hbm_ovh=%.2fx, hbm_nt=%.2fx, xgmi_ovh=%.2fx, "
+                     "nt_mall=%s, gate_hbm=%s, gate_xgmi=%s)\n",
+                     aql_->profile_ms(), sp.decode_cus, sp.bulk_cus,
+                     sp.wide_valid ? sp.wide_decode_cus : 0, sp.wide_valid ? sp.wide_bulk_cus : 0,
+                     sp.compute_dec_ovh, sp.hbm_dec_ovh, sp.hbm_nt_dec_ovh, sp.xgmi_dec_ovh,
+                     sp.nt_bypass_helps_mall ? "on" : "off",
+                     sp.gate_hbm_phase_during_decode ? "on" : "off",
+                     sp.gate_xgmi_phase_during_decode ? "on" : "off");
     } else {
         std::fprintf(stderr, "[laminar] 4-GPU AQL Switch initialized (Startup XCC/AID Auto-Profile = %.1f ms)\n",
                      aql_->profile_ms());
@@ -1713,6 +1718,23 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.moe_v17_num_tiles = g_alloc<int32_t>(1, g.allocs);
         g.moe_v17_acc_f32 = g_alloc<float>(static_cast<size_t>(ws_rows) * H_DIM, g.allocs, true);
         g.moe_v17_acc_f32_b = g_alloc<float>(static_cast<size_t>(ws_rows) * H_DIM, g.allocs, true);
+        // Dedicated SpatialBulk MoE & DFlash ctx scratch (100% isolated from TP4 bs=2..32 Mega-Graph!)
+        g.bulk_moe_ids = g_alloc<int32_t>(ws_rows * 8, g.allocs);
+        g.bulk_moe_tw = g_alloc<float>(ws_rows * 8, g.allocs);
+        g.bulk_moe_router_part = g_alloc<float>(4 * ws_rows * 256, g.allocs);
+        g.bulk_moe_xq_v17 = g_alloc<uint32_t>(static_cast<size_t>(ws_rows) * (H_DIM / 4), g.allocs);
+        g.bulk_moe_xs_v17 = g_alloc<float>(static_cast<size_t>(ws_rows) * (H_DIM / 128), g.allocs);
+        g.bulk_moe_inter_q_v17 = g_alloc<uint32_t>(static_cast<size_t>(ws_rows) * 8 * (MOE_INTER_TP4 / 4), g.allocs);
+        g.bulk_moe_inter_s_v17 = g_alloc<float>(static_cast<size_t>(ws_rows) * 8 * (MOE_INTER_TP4 / 32), g.allocs);
+        g.bulk_moe_sorted_slots = g_alloc<int32_t>(static_cast<size_t>(ws_rows) * 8, g.allocs);
+        g.bulk_moe_tile_exp = g_alloc<int32_t>(max_t_ws, g.allocs);
+        g.bulk_moe_tile_beg = g_alloc<int32_t>(max_t_ws, g.allocs);
+        g.bulk_moe_tile_cnt = g_alloc<int32_t>(max_t_ws, g.allocs);
+        g.bulk_moe_exp_cnt = g_alloc<int32_t>(256, g.allocs, true);
+        g.bulk_moe_exp_off = g_alloc<int32_t>(256, g.allocs);
+        g.bulk_moe_num_tiles = g_alloc<int32_t>(1, g.allocs);
+        g.bulk_moe_acc_f32 = g_alloc<float>(static_cast<size_t>(ws_rows) * H_DIM, g.allocs, true);
+        g.bulk_df_flat_kv = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * 2560, g.allocs);
         g.pflags = g_alloc<uint32_t>(48 * 4096, g.allocs, true);
 
         g.lm_bf16_logits = g_alloc<uint16_t>(static_cast<size_t>(1024) * shard_rows, g.allocs);
@@ -3089,10 +3111,13 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                  M_tgt, M_tgt - 1);
 
     const int sp_dec_cus = aql_->spatial_cu_mask_valid() ? aql_->spatial_plan().decode_cus : 0;
-    const int n_progs = (sp_dec_cus >= 132) ? 2 : 1;  // prog 0 = FullChip (608 WGs), prog 1 = SpatialExpress (<= 2*dec_cus WGs)
+    const int sp_wide_cus = aql_->spatial_wide_valid() ? aql_->spatial_plan().wide_decode_cus : 0;
+    const int n_progs = (sp_dec_cus >= 132) ? ((sp_wide_cus >= 132) ? 3 : 2) : 1;
     for (int pi = 0; pi < n_progs; ++pi) {
-    const int prog_sel = (pi == 0) ? 0 : 2;
-    const int pers_wgs = (pi == 0) ? 608 : std::min(608, std::max(264, (sp_dec_cus * 2) & ~7));
+    const int prog_sel = (pi == 0) ? 0 : ((pi == 1) ? 2 : 3);
+    const int active_cus = (pi == 0) ? 304 : ((pi == 1) ? sp_dec_cus : sp_wide_cus);
+    // Grid-match persistent MoE (exact 2 waves on 266 / 228 CUs!) & split-KV full attention
+    const int pers_wgs = (pi == 0) ? 608 : std::min(608, std::max(264, (active_cus * 2) & ~7));
     const int full_splits = (pi == 0) ? 152 : std::max(32, std::min(152, (pers_wgs / 4)));
     for (int r = 0; r < 4; ++r) {
         auto& g = gpus_[r];
@@ -3102,10 +3127,15 @@ void MiMoV2ModelPackage::build_express_aql_program() {
             aql_->add_op(r, kid, &arg, static_cast<int>(sizeof(arg)), gx, gy, gz, wg, prog_sel, cov5, bar,
                          acq, rt::HSA_FENCE_AGENT);
         };
+        // On SpatialExpress lanes (prog_sel 2 or 3): flip GPU-side decode_active flag to 1 (<0.4 us)
+        // so SpatialBulk's phase gate yields ONLY before HBM/xGMI-heavy MoE & Prefill-AR!
+        if (pi > 0 && aql_->decode_gate_flag(r) != nullptr) {
+            rt::DecodeGateArgs dg_set{aql_->decode_gate_flag(r), 1u, 0u};
+            add(rt::K_GLUE_DECODE_GATE_WRITE, dg_set, 1, 1, 1, 64, 0, false);
+        }
         // 0) Embed gather [M_tgt, 4096] into dedicated Express scratch (100% isolated from Bulk Prefill!)
         rt::EmbedGatherArgs eg{g.cand_tokens, g.embed_w, g.exp_resid_a, M_tgt, H_DIM};
         add(rt::K_GLUE_EMBED_GATHER, eg, static_cast<uint32_t>(M_tgt), 1, 1, 256, 32);
-
         // 1) Layer 0 (Full Attn + Dense MLP)
         const auto& l0 = g.layers[0];
         rt::MoearQkvParams mq0{};
@@ -3496,6 +3526,10 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 add(rt::K_GLUE_CHAIN16_COMBINE, comb, 3, 1, 1, 256, static_cast<int>(sizeof(comb)));
             }
         }
+        if (pi > 0 && aql_->decode_gate_flag(r) != nullptr) {
+            rt::DecodeGateArgs dg_clr{aql_->decode_gate_flag(r), 0u, 0u};
+            add(rt::K_GLUE_DECODE_GATE_WRITE, dg_clr, 1, 1, 1, 64, 0, true);
+        }
     }
     }  // end pi (FullChip + SpatialExpress)
     aql_->finalize_programs();
@@ -3872,22 +3906,32 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
     int lid_end,
     bool use_bulk_streams,
     bool skip_init_upload,
-    ExecutionLane lane) {
+    ExecutionLane lane,
+    bool enable_phase_gate) {
     static const int env_pf_2mb = []() {
         const char* s = std::getenv("LAMINAR_PREFILL_2MB");
         return s ? std::atoi(s) : 1;
     }();
+    const bool is_spatial_wide = (lane == ExecutionLane::SpatialBulkWide && aql_->spatial_wide_valid());
+    const bool is_spatial_pri = (lane == ExecutionLane::SpatialBulk && aql_->spatial_cu_mask_valid());
+    const bool is_spatial_bulk = is_spatial_wide || is_spatial_pri;
     const int m0_raw = (M >= 1024) ? ((M / 2) & ~511) : ((M / 2) & ~127);
     const int m0 = std::min(MAX_MOE_V17_ROWS, std::max(M - MAX_MOE_V17_ROWS, m0_raw));
     const int m1 = M - m0;
-    // Only enable 2-MB MoE split when M >= 2048 (below 2048, splitting duplicates 256-expert weight HBM reads!)
-    const bool use_2mb = (env_pf_2mb != 0) && (M >= 2048 && m0 >= 128 && m1 >= 128 && m0 <= MAX_MOE_V17_ROWS && m1 <= MAX_MOE_V17_ROWS);
-    const bool is_spatial_bulk = (lane == ExecutionLane::SpatialBulk && aql_->spatial_cu_mask_valid());
+    // Disable dual-stream 2-MB inside narrow spatial bulk CU masks (38/76 CUs): avoids AR/MoE CU fighting
+    // AND yields a crisp Compute-Phase (QKV/FMHA/O-proj) -> Gate -> BW/xGMI-Phase (O-AR/MoE/MoE-AR) boundary!
+    const bool use_2mb = (!is_spatial_bulk) && (env_pf_2mb != 0) &&
+                         (M >= 2048 && m0 >= 128 && m1 >= 128 && m0 <= MAX_MOE_V17_ROWS && m1 <= MAX_MOE_V17_ROWS);
     const bool use_bulk_ws = use_bulk_streams || is_spatial_bulk;
+    const int bulk_lane_cus = is_spatial_wide ? aql_->spatial_plan().wide_bulk_cus
+                                              : (is_spatial_pri ? aql_->spatial_plan().bulk_cus : 304);
     // Cap cooperative prefill_ar grid to <= bulk CUs when running on spatially partitioned bulk lane (deadlock-free!)
-    const int max_spatial_ar = is_spatial_bulk ? std::max(32, std::min(64, aql_->spatial_plan().bulk_cus & ~7)) : 128;
+    const int max_spatial_ar = is_spatial_bulk ? std::max(16, std::min(64, (bulk_lane_cus & ~3))) : 128;
     const int ar_wgs = std::min(max_spatial_ar, (M >= 4096) ? 128 : 64);
     const int ar_mode = 2;  // Hardware FP8 blk128 RS+AG (~256 us @ 4K, ~497 us @ 8K)
+    const bool use_aid_ar = (!is_spatial_bulk && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
+    const bool use_nt_moe = (is_spatial_bulk && aql_->spatial_plan().nt_bypass_helps_mall);
+    const bool do_phase_gate = (is_spatial_bulk && enable_phase_gate && cfg_.enable_bulk_phase_gate);
     static const bool prof_pf = (std::getenv("LAMINAR_PROFILE_PF") != nullptr);
     auto pf_t0 = std::chrono::steady_clock::now();
     const int total_kv = (bs == 1) ? chunk_end : kv_offsets_host[bs];
@@ -3897,14 +3941,13 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
     const bool is_first_slice = (lid_start == 0);
 
     auto get_comp = [&](int r) {
-        if (is_spatial_bulk) return aql_->lane_stream(r, ExecutionLane::SpatialBulk);
+        if (is_spatial_bulk) return aql_->lane_stream(r, lane);
         return use_bulk_streams ? aql_->bulk_stream(r) : aql_->stream(r);
     };
     auto get_comm = [&](int r) {
-        if (is_spatial_bulk) return aql_->lane_comm_stream(r, ExecutionLane::SpatialBulk);
+        if (is_spatial_bulk) return aql_->lane_comm_stream(r, lane);
         return use_bulk_streams ? aql_->bulk_comm_stream(r) : aql_->comm_stream(r);
     };
-
     // Direct BF16 contiguous K/V scratch mode: ALWAYS used when kv_fp8_ OR swa_ring_pool_!
     // Freshly computed K/V are written directly to pf_k_contig/pf_v_contig in BF16 alongside
     // quantized FP8 (or BF16) cache writes, and ONLY cached prefix tokens are gathered+dequantized!
@@ -3962,6 +4005,10 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
         p.mode = ar_mode; p.grid_wgs = ar_wgs; p.hidden = H_DIM; p.eps = EPS;
         p.fused_op = fused_op; p.in_is_f16_x4 = in_is_f16_x4;
         p.out_fp8 = out_fp8; p.out_fp8_s = out_fp8_s;
+        if (use_aid_ar) {
+            p.routing_mode = 1;
+            for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+        }
         int rc = aql_->launch_prefill_ar(p, st);
         if (rc != 0) throw std::runtime_error("launch_prefill_ar failed (rc=" + std::to_string(rc) + ")");
     };
@@ -3976,19 +4023,29 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
         const int max_t = std::min(ns, NUM_EXPERTS + ns / m_blk + 1);
         rt::V17MoeParams v17{};
         v17.x = x_in; v17.router_w = lw.router_w; v17.router_bias = lw.router_b;
-        v17.ids = g.moe_ids; v17.tw = g.moe_tw; v17.router_part = g.moe_router_part;
+        v17.ids = is_spatial_bulk ? g.bulk_moe_ids : g.moe_ids;
+        v17.tw = is_spatial_bulk ? g.bulk_moe_tw : g.moe_tw;
+        v17.router_part = is_spatial_bulk ? g.bulk_moe_router_part : g.moe_router_part;
         v17.xq_eo = xq_buf; v17.xs_eo = xs_buf;
         v17.w13_p = lw.w13_v14; v17.w2_p = lw.w2_v14;
-        v17.inter_q = g.moe_inter_q_v17; v17.inter_s = g.moe_inter_s_v17;
+        v17.inter_q = is_spatial_bulk ? g.bulk_moe_inter_q_v17 : g.moe_inter_q_v17;
+        v17.inter_s = is_spatial_bulk ? g.bulk_moe_inter_s_v17 : g.moe_inter_s_v17;
         v17.down = g.moe_down_buf; v17.out = out_buf;
-        v17.sorted_slots = g.moe_v17_sorted_slots; v17.tile_exp = g.moe_v17_tile_exp;
-        v17.tile_beg = g.moe_v17_tile_beg; v17.tile_cnt = g.moe_v17_tile_cnt;
-        v17.exp_cnt = g.moe_v17_exp_cnt; v17.exp_off = g.moe_v17_exp_off; v17.num_tiles = g.moe_v17_num_tiles;
+        v17.sorted_slots = is_spatial_bulk ? g.bulk_moe_sorted_slots : g.moe_v17_sorted_slots;
+        v17.tile_exp = is_spatial_bulk ? g.bulk_moe_tile_exp : g.moe_v17_tile_exp;
+        v17.tile_beg = is_spatial_bulk ? g.bulk_moe_tile_beg : g.moe_v17_tile_beg;
+        v17.tile_cnt = is_spatial_bulk ? g.bulk_moe_tile_cnt : g.moe_v17_tile_cnt;
+        v17.exp_cnt = is_spatial_bulk ? g.bulk_moe_exp_cnt : g.moe_v17_exp_cnt;
+        v17.exp_off = is_spatial_bulk ? g.bulk_moe_exp_off : g.moe_v17_exp_off;
+        v17.num_tiles = is_spatial_bulk ? g.bulk_moe_num_tiles : g.moe_v17_num_tiles;
         v17.M = rows; v17.with_router = 1; v17.v16_pair = 1; v17.max_tiles = max_t;
         v17.ep_start = 0; v17.ep_end = NUM_EXPERTS;
         v17.atomic_mode = (atomic_mode_override >= 0) ? atomic_mode_override : ((rows >= 256) ? 4 : 0);
-        v17.acc_f32 = acc_buf ? acc_buf : g.moe_v17_acc_f32;
+        v17.acc_f32 = acc_buf ? acc_buf : (is_spatial_bulk ? g.bulk_moe_acc_f32 : g.moe_v17_acc_f32);
         v17.skip_quant_x = skip_quant_x ? 1 : 0;
+        // Non-temporal (NT) weight loads bypass MALL + wave-granular in-kernel yield pauses Bulk MoE within ~25us of Express Decode!
+        v17.force_m_blk = (use_nt_moe || do_phase_gate) ? 0x100 : 0;
+        v17.yield_flag = do_phase_gate ? aql_->decode_gate_flag(r) : nullptr;
         if (aql_->launch_moe_v17(v17, st) != 0) throw std::runtime_error("launch_moe_v17 (2mb prefill) failed");
     };
 
@@ -4394,22 +4451,33 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
                 auto& g = gpus_[r];
                 hipStream_t s_comp = get_comp(r);
                 uint16_t* cur_res = (par == 0) ? g.pf_res0 : g.pf_res1;
+                // Phase A end: compute-bound O-proj GEMM runs freely in parallel with Express Decode!
                 run_oproj_slice(r, lid, g.bulk_attn_out, g.bulk_o_tmp, M, s_comp, MAX_PREFILL_CHUNK);
+                // GPU-Side Phase Gate: yield ONLY before HBM+xGMI-heavy (O-AR + MoE + MoE-AR) while Decode is active!
+                if (do_phase_gate) {
+                    gpu::bulk_phase_gate_wait(aql_->decode_gate_flag(r), 25000u, aql_->decode_gate_stats(r), s_comp);
+                }
                 const bool use_f16_direct = (!is_dense && M >= 256);
+                uint32_t* xq_b = is_spatial_bulk ? g.bulk_moe_xq_v17 : g.moe_xq_v17;
+                float* xs_b = is_spatial_bulk ? g.bulk_moe_xs_v17 : g.moe_xs_v17;
+                float* acc_b = is_spatial_bulk ? g.bulk_moe_acc_f32 : g.moe_v17_acc_f32;
                 if (is_dense) {
                     launch_pfar(r, g.bulk_o_tmp, g.pf_ffn_in, cur_res, g.pf_res_attn,
                                 g.layers[lid].post_norm, M, 3, g.pf_norm0_fp8, g.pf_norm0_fp8_s, s_comp);
                     run_dense_slice(r, g.pf_ffn_in, g.pf_norm0_fp8, g.pf_norm0_fp8_s, g.pf_moe_out, M, s_comp, MAX_PREFILL_CHUNK);
                 } else {
                     launch_pfar(r, g.bulk_o_tmp, g.pf_ffn_in, cur_res, g.pf_res_attn,
-                                g.layers[lid].post_norm, M, 4, g.moe_xq_v17, g.moe_xs_v17, s_comp);
-                    run_moe_slice(r, lid, g.pf_ffn_in, g.pf_moe_out, M, g.moe_xq_v17, g.moe_xs_v17, true,
-                                  g.moe_v17_acc_f32, use_f16_direct ? 4 : 0, s_comp);
+                                g.layers[lid].post_norm, M, 4, xq_b, xs_b, s_comp);
+                    run_moe_slice(r, lid, g.pf_ffn_in, g.pf_moe_out, M, xq_b, xs_b, true,
+                                  acc_b, use_f16_direct ? 4 : 0, s_comp);
                 }
                 uint16_t* nxt_res = (par == 0) ? g.pf_res1 : g.pf_res0;
                 uint8_t* nxt_norm_fp8 = (par == 0) ? g.pf_norm1_fp8 : g.pf_norm0_fp8;
                 float* nxt_norm_fp8_s = (par == 0) ? g.pf_norm1_fp8_s : g.pf_norm0_fp8_s;
-                const uint16_t* ar_src = use_f16_direct ? reinterpret_cast<const uint16_t*>(g.moe_v17_acc_f32) : g.pf_moe_out;
+                const uint16_t* ar_src = use_f16_direct ? reinterpret_cast<const uint16_t*>(acc_b) : g.pf_moe_out;
+                if (do_phase_gate) {
+                    gpu::bulk_phase_gate_wait(aql_->decode_gate_flag(r), 25000u, aql_->decode_gate_stats(r), s_comp);
+                }
                 if (lid + 1 < NUM_LAYERS) {
                     launch_pfar(r, ar_src, nullptr, g.pf_res_attn, nxt_res,
                                 g.layers[lid + 1].in_norm, M, 3, nxt_norm_fp8, nxt_norm_fp8_s, s_comp, use_f16_direct ? 1 : 0);
@@ -4517,12 +4585,17 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
                 p.ctl = from_bulk ? g.bulk_pfar_ctl : g.pfar_ctl; p.rank = r; p.tp = 4; p.numel = cm * H_DIM;
                 p.mode = 2; p.grid_wgs = 128; p.hidden = H_DIM; p.eps = EPS; p.fused_op = 3;
                 p.out_fp8 = xfp8; p.out_fp8_s = xfp8s;
+                if (cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid()) {
+                    p.routing_mode = 1;
+                    for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                }
                 if (aql_->launch_prefill_ar(p, st) != 0) throw std::runtime_error("launch_prefill_ar (dflash fc) failed");
                 const int align_c = (cm >= 2048) ? 512 : 128;
                 int cm_pad = (cm >= 512 && ((cm + align_c - 1) & ~(align_c - 1)) <= (MAX_PREFILL_CHUNK - c0)) ? ((cm + align_c - 1) & ~(align_c - 1)) : cm;
+                uint16_t* fk_dst = from_bulk ? g.bulk_df_flat_kv : g.df_flat_kv;
                 if (aql_->gemm_fp8_scaled_nt(r, cm_pad, 2560, H_DIM, xfp8, xfp8s,
                                              g.df_flat_kv_fp8, g.df_flat_kv_fp8_s,
-                                             g.df_flat_kv + static_cast<size_t>(c0) * 2560, st, use_bulk_st) != 0) {
+                                             fk_dst + static_cast<size_t>(c0) * 2560, st, use_bulk_st) != 0) {
                     throw std::runtime_error("gemm_fp8_scaled_nt (dflash flat_kv) failed");
                 }
             }
@@ -4577,11 +4650,16 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
             p.ctl = from_bulk ? g.bulk_pfar_ctl : g.pfar_ctl; p.rank = r; p.tp = 4; p.numel = M * H_DIM;
             p.mode = (M >= 64) ? 2 : 0; p.grid_wgs = ar_wgs; p.hidden = H_DIM; p.eps = EPS; p.fused_op = 3;
             p.out_fp8 = xfp8; p.out_fp8_s = xfp8s;
+            if (cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid()) {
+                p.routing_mode = 1;
+                for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+            }
             if (aql_->launch_prefill_ar(p, st) != 0) throw std::runtime_error("launch_prefill_ar (dflash fc medium) failed");
             int m_pad = (M <= 128) ? 128 : ((M <= 256) ? 256 : 512);
             if (m_pad > MAX_PREFILL_CHUNK) m_pad = M;
+            uint16_t* fk_dst = from_bulk ? g.bulk_df_flat_kv : g.df_flat_kv;
             if (aql_->gemm_fp8_scaled_nt(r, from_bulk ? m_pad : M, 2560, H_DIM, xfp8, xfp8s,
-                                         g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st, use_bulk_st) != 0) {
+                                         g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, fk_dst, st, use_bulk_st) != 0) {
                 throw std::runtime_error("gemm_fp8_scaled_nt (dflash flat_kv medium) failed");
             }
         }
@@ -4599,7 +4677,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
             vc5[i] = g.df_v[i];
         }
         gpu::dflash_ctx_kv_scatter(
-            g.df_flat_kv, kn5, g.cs_swa, from_bulk ? g.bulk_pos : g.dyn_pos,
+            from_bulk ? g.bulk_df_flat_kv : g.df_flat_kv, kn5, g.cs_swa, from_bulk ? g.bulk_pos : g.dyn_pos,
             from_bulk ? g.bulk_loc : g.dyn_loc, kc5, vc5,
             2 * 128, 2 * 128, M, EPS, DFLASH_V_SCALE, st);
     }
@@ -4657,7 +4735,7 @@ StepOutput MiMoV2ModelPackage::prefill_chunk(
 
 std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
     GenerationRequest& req, int chunk_start, int chunk_end, bool is_last_chunk, int max_layers,
-    ExecutionLane lane) {
+    ExecutionLane lane, bool enable_phase_gate) {
     auto t0 = std::chrono::steady_clock::now();
     sync_bulk_slice();  // Ensure any previously launched async bulk slice finished before starting next slice
 
@@ -4667,10 +4745,12 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
     const bool is_chunk_done = (lid_end >= NUM_LAYERS);
     const bool resuming = (lid_start > 0 && bulk_active_rid_ == req.request_id &&
                            bulk_active_chunk_start_ == chunk_start && bulk_active_chunk_end_ == chunk_end);
-    const bool is_spatial_bulk = (lane == ExecutionLane::SpatialBulk && aql_->spatial_cu_mask_valid());
+    const bool is_spatial_bulk =
+        (lane == ExecutionLane::SpatialBulk && aql_->spatial_cu_mask_valid()) ||
+        (lane == ExecutionLane::SpatialBulkWide && aql_->spatial_wide_valid());
     const bool use_bulk_st = (!is_chunk_done || resuming || is_spatial_bulk);
     auto get_pf_st = [&](int r) {
-        if (is_spatial_bulk) return aql_->lane_stream(r, ExecutionLane::SpatialBulk);
+        if (is_spatial_bulk) return aql_->lane_stream(r, lane);
         return use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r);
     };
     if (!resuming) {
@@ -4792,34 +4872,39 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
         bulk_pf_prefix_count_ = static_cast<int>(bulk_pf_pfx_slots_.size());
         bulk_pf_swa_prefix_count_ = static_cast<int>(bulk_pf_swa_pfx_slots_.size());
     }
-    // Zero-Save Mode 2 runs EVERY chunk (both full 16K and spatial/layer-sliced!) through run_prefill_2mb_overlapped
-    // using dedicated bulk_* scratch + direct-contig SWA ring/FP8 KV support (ZERO D2D save/restore!)
-    run_prefill_2mb_overlapped(
-        M, chunk_start, chunk_end, bulk_kv_slots_host_.data(),
-        bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_slots_host_.data(),
-        (h2d_handle.consumer_id >= 0) ? &h2d_handle : nullptr,
-        /*bs=*/1, nullptr, nullptr, M, chunk_end,
-        bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_offs_,
-        (kv_fp8_ || swa_ring_pool_) ? (bulk_pf_contig_idx_.empty() ? reinterpret_cast<const int32_t*>(1) : bulk_pf_contig_idx_.data()) : nullptr,
-        bulk_pf_pfx_slots_.empty() ? nullptr : bulk_pf_pfx_slots_.data(),
-        bulk_pf_pfx_dst_.empty() ? nullptr : bulk_pf_pfx_dst_.data(),
-        (kv_fp8_ || swa_ring_pool_) ? bulk_pf_prefix_count_ : 0,
-        bulk_pf_swa_pfx_slots_.empty() ? nullptr : bulk_pf_swa_pfx_slots_.data(),
-        bulk_pf_swa_pfx_dst_.empty() ? nullptr : bulk_pf_swa_pfx_dst_.data(),
-        (kv_fp8_ || swa_ring_pool_) ? bulk_pf_swa_prefix_count_ : 0,
-        /*lid_start=*/lid_start, /*lid_end=*/lid_end,
-        /*use_bulk_streams=*/use_bulk_st,
-        /*skip_init_upload=*/resuming,
-        /*lane=*/lane);
+    const bool split_dflash_tail =
+        (lid_start < NUM_LAYERS && is_chunk_done && max_layers < NUM_LAYERS && has_dflash_ && M >= 1024);
+    if (lid_start < NUM_LAYERS) {
+        // Zero-Save Mode 2 runs EVERY chunk (both full 16K and spatial/layer-sliced!) through run_prefill_2mb_overlapped
+        // using dedicated bulk_* scratch + direct-contig SWA ring/FP8 KV support (ZERO D2D save/restore!)
+        run_prefill_2mb_overlapped(
+            M, chunk_start, chunk_end, bulk_kv_slots_host_.data(),
+            bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_slots_host_.data(),
+            (h2d_handle.consumer_id >= 0) ? &h2d_handle : nullptr,
+            /*bs=*/1, nullptr, nullptr, M, chunk_end,
+            bulk_swa_slots_host_.empty() ? nullptr : bulk_swa_offs_,
+            (kv_fp8_ || swa_ring_pool_) ? (bulk_pf_contig_idx_.empty() ? reinterpret_cast<const int32_t*>(1) : bulk_pf_contig_idx_.data()) : nullptr,
+            bulk_pf_pfx_slots_.empty() ? nullptr : bulk_pf_pfx_slots_.data(),
+            bulk_pf_pfx_dst_.empty() ? nullptr : bulk_pf_pfx_dst_.data(),
+            (kv_fp8_ || swa_ring_pool_) ? bulk_pf_prefix_count_ : 0,
+            bulk_pf_swa_pfx_slots_.empty() ? nullptr : bulk_pf_swa_pfx_slots_.data(),
+            bulk_pf_swa_pfx_dst_.empty() ? nullptr : bulk_pf_swa_pfx_dst_.data(),
+            (kv_fp8_ || swa_ring_pool_) ? bulk_pf_swa_prefix_count_ : 0,
+            /*lid_start=*/lid_start, /*lid_end=*/lid_end,
+            /*use_bulk_streams=*/use_bulk_st,
+            /*skip_init_upload=*/resuming,
+            /*lane=*/lane,
+            /*enable_phase_gate=*/enable_phase_gate);
+    }
 
-    if (!is_chunk_done) {
-        req.prefill_layer_cursor = lid_end;
+    if (!is_chunk_done || split_dflash_tail) {
+        req.prefill_layer_cursor = lid_end;  // == NUM_LAYERS when yielding right before DFlash ctx KV tail!
         if (is_spatial_bulk || (cfg_.mode2_concurrent_streams && use_bulk_st)) {
             // True Spatial/Concurrent Dual-Queue Mode: return immediately while bulk slice executes on disjoint CUs!
-            // Express AQL decode on SpatialExpress HSA queue uses isolated exp_* buffers & runs simultaneously!
+            // Record exact bulk lane so Express Decode pairs strictly with its disjoint complement!
             bulk_slice_inflight_ = true;
+            bulk_slice_lane_ = is_spatial_bulk ? lane : ExecutionLane::FullChip;
         } else {
-            // Zero-Save Cooperative Layer-Sliced mode: wait ONLY on this slice's event (ZERO D2D copies!)
             for (int r = 0; r < 4; ++r) {
                 (void)hipSetDevice(r);
                 (void)hipEventSynchronize(gpus_[r].ev_bulk_slice_done);
@@ -6088,7 +6173,7 @@ bool MiMoV2ModelPackage::supports_gpu_resident_batch(const std::vector<Generatio
 }
 
 void MiMoV2ModelPackage::sync_gpu_resident_batch_state(
-    const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan) {
+    const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan, ExecutionLane lane) {
     const int B = static_cast<int>(reqs.size());
     bool need_meta_upload = (B != resident_active_b_);
     std::vector<int> slots_to_upload_b;
@@ -6176,7 +6261,7 @@ void MiMoV2ModelPackage::sync_gpu_resident_batch_state(
         if (stage_off + static_cast<size_t>(len) > pinned_batch_.slot_stage_cap) {
             for (int r = 0; r < 4; ++r) {
                 (void)hipSetDevice(r);
-                (void)hipStreamSynchronize(aql_->stream(r));
+                (void)hipStreamSynchronize(aql_->lane_stream(r, lane));
             }
             stage_off = 0;
         }
@@ -6184,7 +6269,7 @@ void MiMoV2ModelPackage::sync_gpu_resident_batch_state(
         std::memcpy(dst_stage, reqs[b]->kv_slot_ids.data() + off, static_cast<size_t>(len) * sizeof(int32_t));
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            hipStream_t st = aql_->stream(r);
+            hipStream_t st = aql_->lane_stream(r, lane);
             (void)hipMemcpyAsync(
                 gpus_[r].br_req_to_token + static_cast<size_t>(b) * max_pos_ + off,
                 dst_stage,
@@ -6196,7 +6281,7 @@ void MiMoV2ModelPackage::sync_gpu_resident_batch_state(
     // Upload tiny pinned control arrays (skip prefix/cand/sp completely on steady-state continuation!)
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        hipStream_t st = aql_->stream(r);
+        hipStream_t st = aql_->lane_stream(r, lane);
         auto& g = gpus_[r];
         (void)hipMemcpyAsync(g.br_step_idx, pinned_batch_.step_zero, sizeof(int32_t), hipMemcpyHostToDevice, st);
         if (need_meta_upload) {
@@ -6209,13 +6294,21 @@ void MiMoV2ModelPackage::sync_gpu_resident_batch_state(
     }
 }
 
-void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode) {
+void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(
+    int B_pad, int block_size, int head_mode, ExecutionLane lane) {
     const int W = std::clamp(block_size, 2, 8);
     const int K = W - 1;
     const int M = B_pad * W;
     const int n_sel = B_pad * K;
-    const int key = (B_pad * 32 + W) * 4 + head_mode;
+    const bool is_sp_wide = (lane == ExecutionLane::SpatialExpressWide && aql_->spatial_wide_valid());
+    const bool is_sp_pri  = (lane == ExecutionLane::SpatialExpress && aql_->spatial_cu_mask_valid());
+    const bool is_spatial_exp = is_sp_wide || is_sp_pri;
+    const ExecutionLane eff_lane = is_sp_wide ? ExecutionLane::SpatialExpressWide
+                                              : (is_sp_pri ? ExecutionLane::SpatialExpress : ExecutionLane::FullChip);
+    const int lane_k = is_sp_wide ? 2 : (is_sp_pri ? 1 : 0);
+    const int key = ((B_pad * 32 + W) * 4 + head_mode) * 4 + lane_k;
     auto& slot = mega_step_graphs_[key];
+    const bool use_aid_ar = (!is_spatial_exp && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
 
     static const int env_fp8_min = []() {
         const char* s = std::getenv("LAMINAR_FP8_HI_MIN");
@@ -6234,8 +6327,11 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
 
         for (int r = r0; r < r1; ++r) {
             (void)hipSetDevice(r);
-            hipStream_t st = aql_->stream(r);
+            hipStream_t st = aql_->lane_stream(r, eff_lane);
             auto& g = gpus_[r];
+            if (is_spatial_exp && aql_->decode_gate_flag(r) != nullptr) {
+                gpu::decode_gate_set(aql_->decode_gate_flag(r), 1u, st);
+            }
 
             // ================================================================
             // STAGE 0: Build Verify Inputs on GPU (SWA Ring + Dynamic W!)
@@ -6280,6 +6376,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                         pf.mode = 2; pf.grid_wgs = pf_ar_wgs; pf.hidden = H_DIM; pf.eps = EPS;
                         pf.fused_op = 3; pf.in_is_f16_x4 = pend_moe_f16 ? 1 : 0;
                         pf.out_fp8 = g.pf_x_fp8; pf.out_fp8_s = g.pf_x_fp8_s;
+                        if (use_aid_ar) { pf.routing_mode = 1; for (int x = 0; x < 8; ++x) pf.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x]; }
                         if (aql_->launch_prefill_ar(pf, st) != 0) throw std::runtime_error("mega fp8_hi moear failed");
                     } else {
                         (void)hipMemcpyAsync(g.resid_b, g.resid_a, static_cast<size_t>(M) * H_DIM * 2, hipMemcpyDeviceToDevice, st);
@@ -6392,6 +6489,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                         } else {
                             pf.fused_op = 2;
                         }
+                        if (use_aid_ar) { pf.routing_mode = 1; for (int x = 0; x < 8; ++x) pf.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x]; }
                         if (aql_->launch_prefill_ar(pf, st) != 0) throw std::runtime_error("mega fp8_hi o_ar failed");
                     } else {
                         rt::XgpuOParams xo{};
@@ -6462,6 +6560,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
             pf.ctl = g.pfar_ctl; pf.rank = r; pf.tp = 4; pf.numel = M * H_DIM;
             pf.mode = 0; pf.grid_wgs = ar_wgs; pf.hidden = H_DIM; pf.eps = EPS;
             pf.fused_op = 1; pf.in_is_f16_x4 = pend_moe_f16 ? 1 : 0;
+            if (use_aid_ar) { pf.routing_mode = 1; for (int x = 0; x < 8; ++x) pf.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x]; }
             if (aql_->launch_prefill_ar(pf, st) != 0) throw std::runtime_error("mega final prefill_ar failed");
             const int final_aux = aux_slot_for_layer(NUM_LAYERS - 1);
             if (final_aux >= 0) gpu::capture_aux_slot(g.resid_a, g.aux_cat, final_aux, M, H_DIM, st);
@@ -6477,12 +6576,12 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                     vhp.rank = r; vhp.tp = 4; vhp.bs = M; vhp.topk = 1;
                     if (aql_->launch_draft_head(vhp, st) != 0) throw std::runtime_error("mega verify draft_head failed");
                 } else {
-                    gpu::gemm_bf16_nt(aql_->blas(r), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
+                    gpu::gemm_bf16_nt(aql_->lane_blas(r, eff_lane), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
                     gpu::shard_argmax_bf16(g.lm_bf16_logits, r * g.shard_rows, g.shard_rows, M,
                                            g.argmax_vals, g.argmax_ids, st);
                 }
             } else {
-                gpu::gemm_bf16_nt(aql_->blas(r), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
+                gpu::gemm_bf16_nt(aql_->lane_blas(r, eff_lane), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
                 gpu::shard_topk64_lse_bf16(
                     g.lm_bf16_logits, g.stoch_inv_t, g.stoch_draft_toks,
                     r * g.shard_rows, g.shard_rows, M,
@@ -6526,7 +6625,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                 } else {
                     const float alpha = 1.0f, beta = 0.0f;
                     rocblas_gemm_ex(
-                        aql_->blas(r), rocblas_operation_transpose, rocblas_operation_none,
+                        aql_->lane_blas(r, eff_lane), rocblas_operation_transpose, rocblas_operation_none,
                         H_DIM, M, 5120, &alpha,
                         g.df_fc_bf16, rocblas_datatype_bf16_r, 5120,
                         g.aux_cat + r * 5120, rocblas_datatype_bf16_r, 5 * H_DIM,
@@ -6719,13 +6818,16 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                 g.br_ctl, r, B_pad, W, (n_sel <= 96), g.br_active_b,
                 g.batch_df_next, g.argmax_vals, g.argmax_ids,
                 g.br_cand_tokens, g.br_sp, g.br_step_idx, g.br_final_drafts, st);
+            if (is_spatial_exp && aql_->decode_gate_flag(r) != nullptr) {
+                gpu::decode_gate_set(aql_->decode_gate_flag(r), 0u, st);
+            }
         }
     };
 
     if (!slot.captured) {
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            hipStream_t st = aql_->stream(r);
+            hipStream_t st = aql_->lane_stream(r, eff_lane);
             auto& g = gpus_[r];
             const auto& l0 = g.layers[0];
             const auto& l1 = g.layers[1];
@@ -6740,7 +6842,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                 (void)aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s, l0.dn_fp8, l0.dn_fp8_s, g.dense_out, st);
             }
             if (head_mode == 2 || (head_mode == 1 && M > 64)) {
-                gpu::gemm_bf16_nt(aql_->blas(r), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
+                gpu::gemm_bf16_nt(aql_->lane_blas(r, eff_lane), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
             }
             if (M > 16) {
                 if (M >= 64) {
@@ -6748,7 +6850,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
                 } else {
                     const float alpha = 1.0f, beta = 0.0f;
                     rocblas_gemm_ex(
-                        aql_->blas(r), rocblas_operation_transpose, rocblas_operation_none,
+                        aql_->lane_blas(r, eff_lane), rocblas_operation_transpose, rocblas_operation_none,
                         H_DIM, M, 5120, &alpha,
                         g.df_fc_bf16, rocblas_datatype_bf16_r, 5120,
                         g.aux_cat + r * 5120, rocblas_datatype_bf16_r, 5 * H_DIM,
@@ -6775,7 +6877,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
         bool ok = true;
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            hipStream_t st = aql_->stream(r);
+            hipStream_t st = aql_->lane_stream(r, eff_lane);
             (void)hipStreamSynchronize(st);
             if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) { ok = false; break; }
             emit_body(r);
@@ -6798,7 +6900,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int block_
     }
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        (void)hipGraphLaunch(slot.exec[r], aql_->stream(r));
+        (void)hipGraphLaunch(slot.exec[r], aql_->lane_stream(r, eff_lane));
     }
 }
 
@@ -7058,8 +7160,14 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
                     for (int q = 0; q < 4; ++q) ep_c.ipc[q] = aql_->ep4_ipcs()[q];
                     for (int x = 0; x < 8; ++x) ep_c.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
                     ep_c.ep_y_in = g.ep4_y_out; ep_c.ids_local = g.moe_ids; ep_c.y_local_out = g.ep4_local_out;
-                    if (aql_->launch_ep4_combine_bf16(ep_c, disp_grid, st) != 0) {
-                        throw std::runtime_error("dp4 mega ep4_combine_bf16 failed");
+                    if (cfg_.enable_ep4_fp8_combine) {
+                        if (aql_->launch_ep4_combine_fp8(ep_c, disp_grid, st) != 0) {
+                            throw std::runtime_error("dp4 mega ep4_combine_fp8 failed");
+                        }
+                    } else {
+                        if (aql_->launch_ep4_combine_bf16(ep_c, disp_grid, st) != 0) {
+                            throw std::runtime_error("dp4 mega ep4_combine_bf16 failed");
+                        }
                     }
                 }
             }
@@ -7226,15 +7334,32 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
 
 bool MiMoV2ModelPackage::spec_decode_batch_launch_async(
     const std::vector<GenerationRequest*>& reqs, int burst_steps,
-    const ElasticSpecPlan* elastic_plan) {
-    sync_bulk_slice();
+    const ElasticSpecPlan* elastic_plan, ExecutionLane lane) {
     if (inflight_batch_.active) return false;
     const int B = static_cast<int>(reqs.size());
     burst_steps = std::clamp(burst_steps, 1, MAX_GPU_BURST);
-    if (!supports_gpu_resident_batch(reqs)) return false;
+    if (!supports_gpu_resident_batch(reqs)) {
+        sync_bulk_slice();
+        return false;
+    }
 
     const bool use_dp4 = (dp4_ep4_ready_ && B >= cfg_.dp4_ep4_min_bs && B <= 256);
-
+    ExecutionLane eff_lane = ExecutionLane::FullChip;
+    if (!use_dp4 && B <= 32) {
+        if (lane == ExecutionLane::SpatialExpressWide && aql_->spatial_wide_valid()) {
+            eff_lane = ExecutionLane::SpatialExpressWide;
+        } else if (lane == ExecutionLane::SpatialExpress && aql_->spatial_cu_mask_valid()) {
+            eff_lane = ExecutionLane::SpatialExpress;
+        }
+    }
+    // Strict spatial CU-mask pairing invariant: SpatialExpress pairs ONLY with SpatialBulk,
+    // SpatialExpressWide pairs ONLY with SpatialBulkWide; drain bulk before any FullChip or mismatch!
+    const bool bulk_pairs_ok =
+        (eff_lane == ExecutionLane::SpatialExpress && bulk_slice_lane_ == ExecutionLane::SpatialBulk) ||
+        (eff_lane == ExecutionLane::SpatialExpressWide && bulk_slice_lane_ == ExecutionLane::SpatialBulkWide);
+    if (eff_lane == ExecutionLane::FullChip || (bulk_slice_inflight_ && !bulk_pairs_ok)) {
+        sync_bulk_slice();
+    }
     int W = (elastic_plan && elastic_plan->max_w >= 2)
                 ? std::clamp(elastic_plan->max_w, 2, 8)
                 : std::clamp(choose_batch_block_size(reqs), 3, 8);
@@ -7387,15 +7512,15 @@ bool MiMoV2ModelPackage::spec_decode_batch_launch_async(
     const int B_pad = pick_graph_bucket(B);
     ensure_kv_on_tp4_batch(reqs);
     ++tp4_batch_steps_total_;
-    sync_gpu_resident_batch_state(reqs, elastic_plan);
+    sync_gpu_resident_batch_state(reqs, elastic_plan, eff_lane);
 
     for (int s = 0; s < burst_steps; ++s) {
-        capture_or_launch_mega_step_graph(B_pad, W, head_mode);
+        capture_or_launch_mega_step_graph(B_pad, W, head_mode, eff_lane);
     }
 
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        hipStream_t st = aql_->stream(r);
+        hipStream_t st = aql_->lane_stream(r, eff_lane);
         auto& g = gpus_[r];
         if (r == 0) {
             (void)hipMemcpyAsync(
@@ -7424,6 +7549,7 @@ bool MiMoV2ModelPackage::spec_decode_batch_launch_async(
 
     inflight_batch_.active = true;
     inflight_batch_.is_dp4 = false;
+    inflight_batch_.lane = eff_lane;
     inflight_batch_.B = B;
     inflight_batch_.B_pad = B_pad;
     inflight_batch_.burst_steps = burst_steps;
@@ -7570,6 +7696,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     }
     inflight_batch_.active = false;
     inflight_batch_.last_is_dp4 = false;
+    inflight_batch_.last_lane = inflight_batch_.lane;
     inflight_batch_.last_B = B;
     inflight_batch_.last_B_pad = inflight_batch_.B_pad;
     inflight_batch_.last_head_mode = head_mode;
@@ -7656,6 +7783,9 @@ bool MiMoV2ModelPackage::spec_decode_batch_continue_async(int burst_steps) {
         return true;
     }
 
+    const ExecutionLane cont_lane = inflight_batch_.last_lane;
+    // Re-enter full scheduler lane selection whenever bulk state changes around spatial batches!
+    if (cont_lane != ExecutionLane::FullChip || is_bulk_slice_running()) return false;
     for (int b = 0; b < B; ++b) {
         if (!resident_slots_[b].gpu_synced) return false;
         if (resident_slots_[b].uploaded_kv_slots < inflight_batch_.last_end_prefix_lens[b] + W * (burst_steps + 1)) {
@@ -7670,7 +7800,7 @@ bool MiMoV2ModelPackage::spec_decode_batch_continue_async(int burst_steps) {
         (void)hipMemcpyAsync(gpus_[r].br_step_idx, pinned_batch_.step_zero, sizeof(int32_t), hipMemcpyHostToDevice, aql_->stream(r));
     }
     for (int s = 0; s < burst_steps; ++s) {
-        capture_or_launch_mega_step_graph(B_pad, W, head_mode);
+        capture_or_launch_mega_step_graph(B_pad, W, head_mode, ExecutionLane::FullChip);
     }
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
@@ -9974,10 +10104,22 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     const size_t dh_ipc_b = aql_->draft_head_ipc_bytes();
     const size_t dh_part_b = aql_->draft_head_part_bytes();
     const size_t va_done_u32 = 4 * 16 * (16 + MAX_BS_X_SPLITS * 16);
+    // Resolve Express lane & enforce strict disjoint CU-mask pairing with any in-flight SpatialBulk slice!
+    ExecutionLane eff_lane = ExecutionLane::FullChip;
+    if (lane == ExecutionLane::SpatialExpressWide && aql_->spatial_wide_valid()) {
+        eff_lane = ExecutionLane::SpatialExpressWide;
+    } else if ((lane == ExecutionLane::SpatialExpress || lane == ExecutionLane::SpatialExpressWide) &&
+               aql_->spatial_cu_mask_valid()) {
+        eff_lane = ExecutionLane::SpatialExpress;
+    }
+    const bool bulk_pairs_ok =
+        (eff_lane == ExecutionLane::SpatialExpress && bulk_slice_lane_ == ExecutionLane::SpatialBulk) ||
+        (eff_lane == ExecutionLane::SpatialExpressWide && bulk_slice_lane_ == ExecutionLane::SpatialBulkWide);
+    if (eff_lane == ExecutionLane::FullChip || (bulk_slice_inflight_ && !bulk_pairs_ok)) {
+        sync_bulk_slice();
+    }
+    const bool use_spatial_exp = (eff_lane != ExecutionLane::FullChip);
     // Drain all 4 primary streams before resetting shared IPC flags on exp_stream(r)!
-    const bool use_spatial_exp = (lane == ExecutionLane::SpatialExpress && aql_->spatial_cu_mask_valid());
-    // Drain all 4 primary streams before resetting shared IPC flags on exp_stream(r)!
-    // (When running on SpatialExpress alongside an inflight SpatialBulk slice, primary stream(r) is already idle!)
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
         (void)hipStreamSynchronize(aql_->stream(r));
@@ -9986,7 +10128,7 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     const int32_t init_vr = M_tgt;
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        hipStream_t st = use_spatial_exp ? aql_->lane_stream(r, ExecutionLane::SpatialExpress) : aql_->exp_stream(r);
+        hipStream_t st = use_spatial_exp ? aql_->lane_stream(r, eff_lane) : aql_->exp_stream(r);
         auto& g = gpus_[r];
         // 1-launch (~15 us) flag-only IPC + dh_part reset on dedicated HIGH-prio Express stream!
         gpu::reset_ipc_flags_fast(
@@ -10044,10 +10186,10 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     }
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        (void)hipStreamSynchronize(use_spatial_exp ? aql_->lane_stream(r, ExecutionLane::SpatialExpress) : aql_->exp_stream(r));
+        (void)hipStreamSynchronize(use_spatial_exp ? aql_->lane_stream(r, eff_lane) : aql_->exp_stream(r));
     }
-    // Fire 4-GPU Zero-CU HSA/AQL Packet Switch Burst on FullChip (304 CUs) or SpatialExpress (228 CUs)!
-    double elapsed_ms = aql_->run_express_burst(burst_steps, use_spatial_exp ? ExecutionLane::SpatialExpress : ExecutionLane::FullChip);
+    // Fire 4-GPU Zero-CU HSA/AQL Packet Switch Burst on FullChip (304), SpatialExpress (266), or SpatialExpressWide (228)!
+    double elapsed_ms = aql_->run_express_burst(burst_steps, eff_lane);
     (void)hipSetDevice(0);
     int32_t steps_done = 0;
     (void)hipMemcpy(&steps_done, gpus_[0].step_cnt, 4, hipMemcpyDeviceToHost);
@@ -10120,6 +10262,9 @@ Json MiMoV2ModelPackage::runtime_info() const {
     j["kv_hotswitch_tp4_to_dp4"] = kv_hotswitch_tp4_to_dp4_;
     j["kv_hotswitch_dp4_to_tp4"] = kv_hotswitch_dp4_to_tp4_;
     j["enable_spatial_partition"] = cfg_.enable_spatial_partition;
+    j["enable_bulk_phase_gate"] = cfg_.enable_bulk_phase_gate;
+    j["enable_prefill_ar_aid"] = cfg_.enable_prefill_ar_aid;
+    j["enable_ep4_fp8_combine"] = cfg_.enable_ep4_fp8_combine;
     j["enable_elastic_spec"] = cfg_.enable_elastic_spec;
     j["enable_expert_weaving"] = cfg_.enable_expert_weaving;
     j["enable_targeted_verify_i8"] = cfg_.enable_targeted_verify_i8;
@@ -10136,6 +10281,27 @@ Json MiMoV2ModelPackage::runtime_info() const {
         j["spatial_bulk_cus"] = sp.bulk_cus;
         j["spatial_decode_overhead"] = sp.decode_overhead;
         j["spatial_overlap_ratio"] = sp.overlap_ratio;
+        j["spatial_wide_valid"] = sp.wide_valid;
+        j["spatial_wide_decode_cus"] = sp.wide_decode_cus;
+        j["spatial_wide_bulk_cus"] = sp.wide_bulk_cus;
+        j["spatial_wide_decode_overhead"] = sp.wide_decode_overhead;
+        j["spatial_wide_overlap_ratio"] = sp.wide_overlap_ratio;
+        j["spatial_compute_dec_ovh"] = sp.compute_dec_ovh;
+        j["spatial_hbm_dec_ovh"] = sp.hbm_dec_ovh;
+        j["spatial_hbm_nt_dec_ovh"] = sp.hbm_nt_dec_ovh;
+        j["spatial_xgmi_dec_ovh"] = sp.xgmi_dec_ovh;
+        j["spatial_nt_bypass_helps_mall"] = sp.nt_bypass_helps_mall;
+        j["spatial_gate_hbm_phase"] = sp.gate_hbm_phase_during_decode;
+        j["spatial_gate_xgmi_phase"] = sp.gate_xgmi_phase_during_decode;
+        if (aql_->decode_gate_stats(0) != nullptr) {
+            uint64_t gs[4]{};
+            (void)hipSetDevice(0);
+            (void)hipMemcpy(gs, aql_->decode_gate_stats(0), sizeof(gs), hipMemcpyDeviceToHost);
+            j["bulk_gate_waits"] = static_cast<int64_t>(gs[0]);
+            j["bulk_gate_wait_ms"] = static_cast<double>(gs[1]) / 100000.0;  // 100 MHz s_memrealtime -> ms
+            j["bulk_gate_timeouts"] = static_cast<int64_t>(gs[2]);
+            j["bulk_gate_fast_passes"] = static_cast<int64_t>(gs[3]);
+        }
         Json maps = Json::array();
         for (int g = 0; g < 4; ++g) {
             Json row = Json::array();

@@ -101,6 +101,7 @@ enum KernelId : int {
     K_MOEAR_QKV_SWA_M16_AR_IDS_FP8 = 78,
     K_DRAFT_HEAD_I8_1K_V2 = 79,
     K_TV_I8_VERIFY_NORES = 80,
+    K_GLUE_DECODE_GATE_WRITE = 81,
 };
 
 // ---------------------------------------------------------------------------
@@ -449,8 +450,9 @@ struct V17MoeParams {
     float* acc_f32;
     int skip_quant_x;
     int force_m_blk;
+    const uint32_t* yield_flag;
 };
-static_assert(sizeof(V17MoeParams) == 224);
+static_assert(sizeof(V17MoeParams) == 232);
 
 struct PrefillArParams {
     uint8_t* ipc[4];
@@ -465,8 +467,17 @@ struct PrefillArParams {
     int fused_op, in_is_f16_x4;
     void* out_fp8;
     float* out_fp8_s;
+    int routing_mode;       // 0 = uniform, 1 = AID-localized XCC Stage-1 RS push (FullChip only!)
+    int xcc_peer_map[8];    // Per-GPU physical XCC -> peer rank (-1 = local AID)
 };
-static_assert(sizeof(PrefillArParams) == 136);
+static_assert(sizeof(PrefillArParams) == 176);
+
+struct DecodeGateArgs {
+    uint32_t* flag;
+    uint32_t value;
+    uint32_t _pad;
+};
+static_assert(sizeof(DecodeGateArgs) == 16);
 
 struct Ep4IpcBuf {
     uint8_t* disp_fp8;
@@ -620,27 +631,38 @@ public:
     bool ep4_aid_routing_valid() const { return ep4_aid_routing_valid_; }
     const SpatialPartitionPlan& spatial_plan() const { return spatial_plan_; }
     bool spatial_cu_mask_valid() const { return spatial_plan_.valid; }
+    bool spatial_wide_valid() const { return spatial_plan_.wide_valid; }
+    uint32_t* decode_gate_flag(int gpu) const { return d_decode_active_[gpu]; }
+    uint64_t* decode_gate_stats(int gpu) const { return d_gate_stats_[gpu]; }
     hipStream_t stream(int gpu) const { return streams_[gpu]; }
     hipStream_t comm_stream(int gpu) const { return comm_streams_[gpu]; }
     hipStream_t exp_stream(int gpu) const { return exp_streams_[gpu]; }
     hipStream_t bulk_stream(int gpu) const { return bulk_streams_[gpu]; }
     hipStream_t bulk_comm_stream(int gpu) const { return bulk_comm_streams_[gpu]; }
     hipStream_t lane_stream(int gpu, ExecutionLane lane) const {
+        if (lane == ExecutionLane::SpatialBulkWide && spatial_wide_bulk_streams_[gpu]) return spatial_wide_bulk_streams_[gpu];
+        if (lane == ExecutionLane::SpatialExpressWide && spatial_wide_exp_streams_[gpu]) return spatial_wide_exp_streams_[gpu];
         if (lane == ExecutionLane::SpatialBulk && spatial_bulk_streams_[gpu]) return spatial_bulk_streams_[gpu];
         if (lane == ExecutionLane::SpatialExpress && spatial_exp_streams_[gpu]) return spatial_exp_streams_[gpu];
-        return (lane == ExecutionLane::SpatialBulk) ? bulk_streams_[gpu] : streams_[gpu];
+        if (lane == ExecutionLane::SpatialBulk || lane == ExecutionLane::SpatialBulkWide) return bulk_streams_[gpu];
+        return streams_[gpu];
     }
     hipStream_t lane_comm_stream(int gpu, ExecutionLane lane) const {
+        if (lane == ExecutionLane::SpatialBulkWide && spatial_wide_bulk_comm_streams_[gpu]) return spatial_wide_bulk_comm_streams_[gpu];
         if (lane == ExecutionLane::SpatialBulk && spatial_bulk_comm_streams_[gpu]) return spatial_bulk_comm_streams_[gpu];
-        return (lane == ExecutionLane::SpatialBulk) ? bulk_comm_streams_[gpu] : comm_streams_[gpu];
+        if (lane == ExecutionLane::SpatialBulk || lane == ExecutionLane::SpatialBulkWide) return bulk_comm_streams_[gpu];
+        return comm_streams_[gpu];
     }
     rocblas_handle blas(int gpu) const { return blas_[gpu]; }
     rocblas_handle bulk_blas(int gpu) const { return bulk_blas_[gpu]; }
     rocblas_handle lane_blas(int gpu, ExecutionLane lane) const {
+        if (lane == ExecutionLane::SpatialBulkWide && spatial_wide_bulk_blas_[gpu]) return spatial_wide_bulk_blas_[gpu];
+        if (lane == ExecutionLane::SpatialExpressWide && spatial_wide_exp_blas_[gpu]) return spatial_wide_exp_blas_[gpu];
         if (lane == ExecutionLane::SpatialBulk && spatial_bulk_blas_[gpu]) return spatial_bulk_blas_[gpu];
-        return (lane == ExecutionLane::SpatialBulk) ? bulk_blas_[gpu] : blas_[gpu];
+        if (lane == ExecutionLane::SpatialExpress && spatial_exp_blas_[gpu]) return spatial_exp_blas_[gpu];
+        if (lane == ExecutionLane::SpatialBulk || lane == ExecutionLane::SpatialBulkWide) return bulk_blas_[gpu];
+        return blas_[gpu];
     }
-    hipblasLtHandle_t blaslt(int gpu) const { return blaslt_[gpu]; }
     void* lt_workspace(int gpu) const { return lt_ws_[gpu]; }
     size_t lt_workspace_bytes() const { return lt_ws_bytes_; }
     void reset_programs();
@@ -751,6 +773,7 @@ private:
     void (*fn_full4g_get_ep4_ipc_)(int, Ep4IpcBuf*) = nullptr;
     void (*fn_full4g_get_xcc_peer_map_)(int, int*) = nullptr;
     void (*fn_full4g_get_spatial_plan_)(void*) = nullptr;
+    void (*fn_full4g_get_decode_gate_ptrs_)(uint32_t**, uint64_t**) = nullptr;
     void (*fn_full4g_reset_)() = nullptr;
     int (*fn_full4g_add_op_)(int, int, int, const void*, int, int, uint32_t, uint32_t, uint32_t, uint16_t, int, int, int) = nullptr;
     int (*fn_full4g_finalize_)() = nullptr;
@@ -809,12 +832,20 @@ private:
     hipStream_t exp_streams_[4]{};
     hipStream_t bulk_streams_[4]{};
     hipStream_t bulk_comm_streams_[4]{};
+    uint32_t* d_decode_active_[4]{};
+    uint64_t* d_gate_stats_[4]{};
     hipStream_t spatial_exp_streams_[4]{};
     hipStream_t spatial_bulk_streams_[4]{};
     hipStream_t spatial_bulk_comm_streams_[4]{};
+    hipStream_t spatial_wide_exp_streams_[4]{};
+    hipStream_t spatial_wide_bulk_streams_[4]{};
+    hipStream_t spatial_wide_bulk_comm_streams_[4]{};
     rocblas_handle blas_[4]{};
     rocblas_handle bulk_blas_[4]{};
+    rocblas_handle spatial_exp_blas_[4]{};
     rocblas_handle spatial_bulk_blas_[4]{};
+    rocblas_handle spatial_wide_exp_blas_[4]{};
+    rocblas_handle spatial_wide_bulk_blas_[4]{};
     hipblasLtHandle_t blaslt_[4]{};
     void* lt_ws_[4]{};
     void* bulk_lt_ws_[4]{};

@@ -30,10 +30,13 @@ struct LaminarConfig {
     bool enable_prefix_cache = true;
     int prefill_chunk_size = 16384;
     int prefill_slice_layers = 4;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
-    int mode2_prefill_chunk_size = 8192;  // Mode 2 bulk prefill chunk size in tokens when decode is active
+    int mode2_prefill_chunk_size = 4096;  // Mode 2 bulk prefill chunk size in tokens when decode is active
     bool mode2_concurrent_streams = false;// Legacy unmasked concurrent streams (superseded by auto spatial_partition)
     bool enable_spatial_partition = true; // Auto-profiled HSA CU-Mask spatial concurrent prefill + decode
     int spatial_decode_cus = 0;           // 0 = auto-profiled optimal split; >0 = explicit decode CU count
+    bool enable_bulk_phase_gate = true;   // Gate bandwidth-heavy prefill phases during spatial decode
+    bool enable_prefill_ar_aid = true;    // AID-aware prefill all-reduce routing
+    bool enable_ep4_fp8_combine = true;   // Send FP8 expert outputs during EP4 combine
     bool enable_elastic_spec = true;      // Per-request ragged Elastic-W speculation inside GPU-Resident Mega-Graph
     bool enable_expert_weaving = true;    // Online MoE expert-affinity DP/EP placement & batch weaving
     float dflash_prob_prune_tau = 0.112f; // L0 DFlash cumulative probability pre-trim threshold (0 = disabled)

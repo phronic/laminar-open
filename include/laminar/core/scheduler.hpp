@@ -75,6 +75,9 @@ private:
     std::vector<std::string> decoding_;
     std::unordered_map<std::string, ActiveState> active_;
     int decode_turns_since_prefill_ = 0;
+    // Keep decode on the complementary mask until the in-flight slice finishes.
+    ExecutionLane active_bulk_lane_ = ExecutionLane::FullChip;
+    int active_bulk_tokens_ = 0;
 
     // Metrics
     std::chrono::steady_clock::time_point started_at_ = std::chrono::steady_clock::now();
@@ -93,13 +96,7 @@ private:
     int64_t piggyback_prefill_tokens_total_ = 0;
     double last_decode_step_ms_ = 0.0;
     double last_prefill_chunk_ms_ = 0.0;
-    // Online closed-loop memory-hierarchy contention controller for Spatial Dual-Queue:
-    // compares real `spatial_dec_ms_ema_` vs `fullchip_dec_ms_ema_` and auto-switches
-    // to Zero-Save Cooperative Full-Chip slicing if HBM3e/xGMI bandwidth saturates!
-    double fullchip_dec_ms_ema_ = 0.0;
-    double spatial_dec_ms_ema_ = 0.0;
-    int spatial_probe_samples_ = 0;
-    bool spatial_throttled_by_hbm_ = false;
+    DualQueueController dq_ctrl_;
     std::vector<std::string> last_woven_batch_ids_;
 };
 

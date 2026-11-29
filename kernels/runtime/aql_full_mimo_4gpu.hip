@@ -970,6 +970,22 @@ fluid_step_advance_kernel(StepAdvanceArgs a) {
     a.step_counter[0] = step + 1;
 }
 
+// GPU-side Phase Gate Writer (<0.4 us, 1 WG x 64T, zero buffer_wbl2, system-coherent sc0+sc1).
+// Express AQL programs write 1u at start and 0u at end so SpatialBulk's phase gate yields ONLY
+// before HBM/xGMI-heavy phases (MoE, Prefill AR) while compute-bound FMHA/GEMMs overlap freely!
+struct DecodeGateArgs {
+    uint32_t* flag;
+    uint32_t value;
+    uint32_t _pad;
+};
+extern "C" __global__ void __launch_bounds__(64, 1)
+fluid_decode_gate_write_kernel(DecodeGateArgs a) {
+    if (threadIdx.x == 0 && a.flag != nullptr) {
+        asm volatile("global_store_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)\n"
+                     : : "v"(a.flag), "v"(a.value) : "memory");
+    }
+}
+
 // ======================================================================================
 // Low-level HSA AQL Queue & Wave64-Parallel Packet Emission Infrastructure
 // ======================================================================================
@@ -1075,6 +1091,7 @@ struct FullMimoKernelTable {
     KernelDesc verify_attn_split_s2;
     KernelDesc glue_chain16_stage2_pre;
     KernelDesc glue_chain16_combine;
+    KernelDesc glue_decode_gate_write;
 };
 
 // Static Packet Descriptor (compiled once at init into HBM3e — GPU controller blasts the ENTIRE
@@ -1372,10 +1389,13 @@ static KernelDesc load_kd(hsa_executable_t exe, hsa_agent_t gpu, const char* sym
 struct FullMimoSwitchCtx {
     RuntimeHwPlan plan;
     hsa_agent_t gpu[NGPU];
-    hsa_queue_t *q_exp[NGPU], *q_exp_spatial[NGPU], *q_blk[NGPU];
-    hsa_signal_t sig_exp[NGPU], sig_exp_spatial[NGPU], sig_blk[NGPU];
-    AqlQueueDev dq_exp[NGPU], dq_exp_spatial[NGPU], dq_blk[NGPU];
+    hsa_queue_t *q_exp[NGPU], *q_exp_spatial[NGPU], *q_exp_spatial_wide[NGPU], *q_blk[NGPU];
+    hsa_signal_t sig_exp[NGPU], sig_exp_spatial[NGPU], sig_exp_spatial_wide[NGPU], sig_blk[NGPU];
+    AqlQueueDev dq_exp[NGPU], dq_exp_spatial[NGPU], dq_exp_spatial_wide[NGPU], dq_blk[NGPU];
     bool spatial_q_valid = false;
+    bool spatial_wide_q_valid = false;
+    uint32_t* d_decode_active[NGPU]{};  // Per-GPU [1] uint32 system-coherent decode-active flag
+    uint64_t* d_gate_stats[NGPU]{};     // Per-GPU [4] uint64: [0]=waits, [1]=wait_cyc, [2]=timeouts, [3]=passes
     FullMimoKernelTable kt[NGPU];
     hipStream_t streams[NGPU];
     uint32_t* ctrl_bar[NGPU];
@@ -1383,13 +1403,14 @@ struct FullMimoSwitchCtx {
     // Per-GPU device program buffers (exp_ops + blk_ops + HBM3e kernarg pool!)
     AqlOpDesc* d_exp_ops[NGPU];
     AqlOpDesc* d_blk_ops[NGPU];
-    KernArgSlot* d_ka_pool[NGPU]; // 1024 slots × 768B = 768 KB in HBM3e per GPU!
+    KernArgSlot* d_ka_pool[NGPU]; // 4096 slots × 768B = 3.0 MB in HBM3e per GPU!
     int n_exp_ops[NGPU];
     int n_blk_ops[NGPU];
     int ka_used[NGPU];
     std::vector<AqlOpDesc> h_exp_ops[NGPU];
     std::vector<AqlOpDesc> h_blk_ops[NGPU];
     std::vector<AqlOpDesc> h_sp_exp_ops[NGPU];
+    std::vector<AqlOpDesc> h_sp_exp_wide_ops[NGPU];
     Ep4IpcBuf ep4_ipc[NGPU];
     // Dedicated 1-op kernarg slot + scratch op per GPU for standalone full4g_run_tp4_ar_bf16()
     // (never collides with d_ka_pool[g] / h_exp_ops[g] / h_blk_ops[g]!).
@@ -1483,6 +1504,7 @@ enum FluidKernelId : int {
     K_MOEAR_QKV_SWA_M16_AR_IDS_FP8 = 78,
     K_DRAFT_HEAD_I8_1K_V2 = 79,
     K_TV_I8_VERIFY_NORES = 80,
+    K_GLUE_DECODE_GATE_WRITE = 81,
 };
 static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
     switch (kid) {
@@ -1567,6 +1589,7 @@ static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
         case K_MOEAR_QKV_SWA_M16_AR_IDS_FP8:  return kt.moear_qkv_swa_m16_ar_ids_fp8;
         case K_DRAFT_HEAD_I8_1K_V2:           return kt.draft_head_i8_1k_v2;
         case K_TV_I8_VERIFY_NORES:            return kt.tv_i8_verify_nores;
+        case K_GLUE_DECODE_GATE_WRITE:        return kt.glue_decode_gate_write;
         default: return {};
     }
 }
@@ -1617,18 +1640,32 @@ extern "C" int full4g_init(
         gf->gpu[g] = gpus.devs[g];
         make_q(gf->gpu[g], &gf->q_exp[g], &gf->sig_exp[g], &gf->dq_exp[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
         make_q(gf->gpu[g], &gf->q_exp_spatial[g], &gf->sig_exp_spatial[g], &gf->dq_exp_spatial[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
+        make_q(gf->gpu[g], &gf->q_exp_spatial_wide[g], &gf->sig_exp_spatial_wide[g], &gf->dq_exp_spatial_wide[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
         make_q(gf->gpu[g], &gf->q_blk[g], &gf->sig_blk[g], &gf->dq_blk[g], HSA_AMD_QUEUE_PRIORITY_LOW);
+        (void)hipMalloc(&gf->d_decode_active[g], 64);
+        (void)hipMemset(gf->d_decode_active[g], 0, 64);
+        (void)hipMalloc(&gf->d_gate_stats[g], 64);
+        (void)hipMemset(gf->d_gate_stats[g], 0, 64);
         if (gf->plan.spatial_cu_mask_valid && gf->plan.spatial_cu_mask_words > 0) {
+            // Apply GPU g's OWN per-rank non-peer AID mask (zero cross-rank xGMI PHY collision!)
             hsa_status_t st_e = hsa_amd_queue_cu_set_mask(
                 gf->q_exp_spatial[g],
                 static_cast<uint32_t>(gf->plan.spatial_cu_mask_words * 32),
-                gf->plan.spatial_decode_mask);
+                gf->plan.spatial_decode_mask_per_gpu[g]);
             hsa_status_t st_b = hsa_amd_queue_cu_set_mask(
                 gf->q_blk[g],
                 static_cast<uint32_t>(gf->plan.spatial_cu_mask_words * 32),
-                gf->plan.spatial_bulk_mask);
+                gf->plan.spatial_bulk_mask_per_gpu[g]);
             if (g == 0) gf->spatial_q_valid = (st_e == HSA_STATUS_SUCCESS && st_b == HSA_STATUS_SUCCESS);
             else gf->spatial_q_valid = gf->spatial_q_valid && (st_e == HSA_STATUS_SUCCESS && st_b == HSA_STATUS_SUCCESS);
+        }
+        if (gf->plan.spatial_wide_valid && gf->plan.spatial_cu_mask_words > 0) {
+            hsa_status_t st_w = hsa_amd_queue_cu_set_mask(
+                gf->q_exp_spatial_wide[g],
+                static_cast<uint32_t>(gf->plan.spatial_cu_mask_words * 32),
+                gf->plan.spatial_wide_decode_mask_per_gpu[g]);
+            if (g == 0) gf->spatial_wide_q_valid = (st_w == HSA_STATUS_SUCCESS);
+            else gf->spatial_wide_q_valid = gf->spatial_wide_q_valid && (st_w == HSA_STATUS_SUCCESS);
         }
         hsa_executable_t e_mq   = load_elf(gf->gpu[g], moear_qkv_elf);
         hsa_executable_t e_va   = load_elf(gf->gpu[g], verify_attn_elf);
@@ -1733,6 +1770,7 @@ extern "C" int full4g_init(
         kt.verify_attn_split_s2         = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_split_stage2ENS_6ParamsE.kd");
         kt.glue_chain16_stage2_pre      = lk(e_glue, "fluid_chain16_stage2_pre_kernel.kd");
         kt.glue_chain16_combine         = lk(e_glue, "fluid_chain16_combine_kernel.kd");
+        kt.glue_decode_gate_write       = lk(e_glue, "fluid_decode_gate_write_kernel.kd");
 
         // Allocate HBM3e kernarg pool (4096 slots × 768B = 3.0 MB/GPU) & program op tables
         (void)hipMalloc(&gf->d_exp_ops[g], 4096 * sizeof(AqlOpDesc));
@@ -1803,8 +1841,24 @@ struct SpatialPlanAbi {
     int mask_words;
     uint32_t decode_mask[16];
     uint32_t bulk_mask[16];
+    uint32_t decode_mask_per_gpu[8][16];
+    uint32_t bulk_mask_per_gpu[8][16];
     double decode_overhead;
     double overlap_ratio;
+    int wide_valid;
+    int wide_decode_cus;
+    int wide_bulk_cus;
+    uint32_t wide_decode_mask_per_gpu[8][16];
+    uint32_t wide_bulk_mask_per_gpu[8][16];
+    double wide_decode_overhead;
+    double wide_overlap_ratio;
+    double compute_dec_ovh;
+    double hbm_dec_ovh;
+    double hbm_nt_dec_ovh;
+    double xgmi_dec_ovh;
+    int nt_bypass_helps_mall;
+    int gate_hbm_phase_during_decode;
+    int gate_xgmi_phase_during_decode;
 };
 
 extern "C" void full4g_get_spatial_plan(SpatialPlanAbi* out) {
@@ -1820,15 +1874,45 @@ extern "C" void full4g_get_spatial_plan(SpatialPlanAbi* out) {
         out->decode_mask[w] = gf->plan.spatial_decode_mask[w];
         out->bulk_mask[w] = gf->plan.spatial_bulk_mask[w];
     }
+    for (int g = 0; g < 8; ++g) {
+        for (int w = 0; w < 16; ++w) {
+            out->decode_mask_per_gpu[g][w] = gf->plan.spatial_decode_mask_per_gpu[g][w];
+            out->bulk_mask_per_gpu[g][w] = gf->plan.spatial_bulk_mask_per_gpu[g][w];
+            out->wide_decode_mask_per_gpu[g][w] = gf->plan.spatial_wide_decode_mask_per_gpu[g][w];
+            out->wide_bulk_mask_per_gpu[g][w] = gf->plan.spatial_wide_bulk_mask_per_gpu[g][w];
+        }
+    }
     out->decode_overhead = gf->plan.spatial_decode_overhead;
     out->overlap_ratio = gf->plan.spatial_overlap_ratio;
+    out->wide_valid = (gf->plan.spatial_wide_valid && gf->spatial_wide_q_valid) ? 1 : 0;
+    out->wide_decode_cus = gf->plan.spatial_wide_decode_cus;
+    out->wide_bulk_cus = gf->plan.spatial_wide_bulk_cus;
+    out->wide_decode_overhead = gf->plan.spatial_wide_decode_overhead;
+    out->wide_overlap_ratio = gf->plan.spatial_wide_overlap_ratio;
+    out->compute_dec_ovh = gf->plan.spatial_compute_dec_ovh;
+    out->hbm_dec_ovh = gf->plan.spatial_hbm_dec_ovh;
+    out->hbm_nt_dec_ovh = gf->plan.spatial_hbm_nt_dec_ovh;
+    out->xgmi_dec_ovh = gf->plan.spatial_xgmi_dec_ovh;
+    out->nt_bypass_helps_mall = gf->plan.nt_bypass_helps_mall ? 1 : 0;
+    out->gate_hbm_phase_during_decode = gf->plan.gate_hbm_phase_during_decode ? 1 : 0;
+    out->gate_xgmi_phase_during_decode = gf->plan.gate_xgmi_phase_during_decode ? 1 : 0;
 }
+
+extern "C" void full4g_get_decode_gate_ptrs(uint32_t** out_flags, uint64_t** out_stats) {
+    if (!gf) return;
+    for (int g = 0; g < NGPU; ++g) {
+        if (out_flags) out_flags[g] = gf->d_decode_active[g];
+        if (out_stats) out_stats[g] = gf->d_gate_stats[g];
+    }
+}
+
 extern "C" void full4g_reset_programs() {
     if (!gf) return;
     for (int g = 0; g < NGPU; ++g) {
         gf->h_exp_ops[g].clear();
         gf->h_blk_ops[g].clear();
         gf->h_sp_exp_ops[g].clear();
+        gf->h_sp_exp_wide_ops[g].clear();
         gf->ka_used[g] = 0;
         gf->n_exp_ops[g] = 0;
         gf->n_blk_ops[g] = 0;
@@ -1874,6 +1958,7 @@ extern "C" int full4g_add_op(
     op.rel_scope = uint16_t(rel_scope);
     if (is_blk == 1) gf->h_blk_ops[g].push_back(op);
     else if (is_blk == 2) gf->h_sp_exp_ops[g].push_back(op);
+    else if (is_blk == 3) gf->h_sp_exp_wide_ops[g].push_back(op);
     else gf->h_exp_ops[g].push_back(op);
     return 0;
 }
@@ -2036,18 +2121,25 @@ static void host_emit_aql_program(
 
 extern "C" int full4g_run_express_burst_ex(int n_steps, int use_spatial, double* out_elapsed_ms) {
     if (!gf || n_steps <= 0) return -1;
-    const bool sp = (use_spatial != 0 && gf->spatial_q_valid);
-    hsa_queue_t** qs = sp ? gf->q_exp_spatial : gf->q_exp;
-    hsa_signal_t* sigs = sp ? gf->sig_exp_spatial : gf->sig_exp;
+    const bool sp_wide = (use_spatial == 2 && gf->spatial_wide_q_valid);
+    const bool sp_pri  = ((use_spatial == 1 || (use_spatial == 2 && !sp_wide)) && gf->spatial_q_valid);
+    hsa_queue_t** qs = sp_wide ? gf->q_exp_spatial_wide : (sp_pri ? gf->q_exp_spatial : gf->q_exp);
+    hsa_signal_t* sigs = sp_wide ? gf->sig_exp_spatial_wide : (sp_pri ? gf->sig_exp_spatial : gf->sig_exp);
     static const bool prof = (std::getenv("LAMINAR_PROFILE_AQL") != nullptr);
     if (__builtin_expect(prof && n_steps == 1, 0)) {
-        const size_t n_ops = gf->h_exp_ops[0].size();
+        const auto& ops0 = (sp_wide && !gf->h_sp_exp_wide_ops[0].empty()) ? gf->h_sp_exp_wide_ops[0] :
+                           (sp_pri && !gf->h_sp_exp_ops[0].empty())       ? gf->h_sp_exp_ops[0] :
+                                                                            gf->h_exp_ops[0];
+        const size_t n_ops = ops0.size();
         std::vector<std::pair<double, int>> times;
         times.reserve(n_ops);
         for (size_t i = 0; i < n_ops; ++i) {
             auto ts0 = std::chrono::steady_clock::now();
             for (int g = 0; g < NGPU; ++g) {
-                host_emit_aql_program(qs[g], sigs[g], &gf->h_exp_ops[g][i], 1, 1);
+                const auto& gops = (sp_wide && !gf->h_sp_exp_wide_ops[g].empty()) ? gf->h_sp_exp_wide_ops[g] :
+                                   (sp_pri && !gf->h_sp_exp_ops[g].empty())       ? gf->h_sp_exp_ops[g] :
+                                                                                    gf->h_exp_ops[g];
+                host_emit_aql_program(qs[g], sigs[g], &gops[i], 1, 1);
             }
             for (int g = 0; g < NGPU; ++g) {
                 hsa_signal_wait_scacquire(sigs[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
@@ -2067,9 +2159,12 @@ extern "C" int full4g_run_express_burst_ex(int n_steps, int use_spatial, double*
         return 0;
     }
     auto t0 = std::chrono::steady_clock::now();
-    const bool sp_prog = (use_spatial != 0 && gf->spatial_q_valid && !gf->h_sp_exp_ops[0].empty());
     for (int g = 0; g < NGPU; ++g) {
-        host_emit_aql_program(qs[g], sigs[g], sp_prog ? gf->h_sp_exp_ops[g] : gf->h_exp_ops[g], n_steps);
+        const std::vector<AqlOpDesc>& ops =
+            (sp_wide && !gf->h_sp_exp_wide_ops[g].empty()) ? gf->h_sp_exp_wide_ops[g] :
+            (sp_pri && !gf->h_sp_exp_ops[g].empty())       ? gf->h_sp_exp_ops[g] :
+                                                             gf->h_exp_ops[g];
+        host_emit_aql_program(qs[g], sigs[g], ops, n_steps);
     }
     for (int g = 0; g < NGPU; ++g) {
         hsa_signal_wait_scacquire(sigs[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);

@@ -53,6 +53,12 @@ void print_usage() {
         "  --prefill-slice-layers <N>    Mode 2 layers per prefill slice while decode active (default: 2)\n"
         "  --mode2-chunk-size <N>        Mode 2 bulk prefill chunk size in tokens (default: 8192)\n"
         "  --mode2-concurrent-streams    Enable concurrent LOW-prio bulk + HIGH-prio express streams\n"
+        "  --enable-bulk-phase-gate      Gate bandwidth-heavy prefill phases during decode (default: on)\n"
+        "  --disable-bulk-phase-gate     Run bulk phases without the decode gate\n"
+        "  --enable-prefill-ar-aid       Use AID-aware routing for prefill all-reduce (default: on)\n"
+        "  --disable-prefill-ar-aid      Use standard prefill all-reduce routing\n"
+        "  --enable-ep4-fp8-combine      Use FP8 for EP4 expert-output combine (default: on)\n"
+        "  --disable-ep4-fp8-combine     Disable FP8 for EP4 expert-output combine\n"
         "  --disable-piggyback           Disable chunked-prefill piggybacking onto active decode\n"
         "  --piggyback-max-tokens <N>    Max prefill tokens piggybacked onto decode step (default: 512)\n"
         "  --piggyback-max-decode-seqs <N> Max active decode seqs for piggybacking (default: 32)\n"
@@ -138,6 +144,12 @@ int main(int argc, char** argv) {
         else if (a == "--mode2-concurrent-streams") cfg.mode2_concurrent_streams = true;
         else if (a == "--disable-spatial-partition") cfg.enable_spatial_partition = false;
         else if (a == "--spatial-decode-cus") cfg.spatial_decode_cus = std::stoi(need_val("--spatial-decode-cus"));
+        else if (a == "--enable-bulk-phase-gate") cfg.enable_bulk_phase_gate = true;
+        else if (a == "--disable-bulk-phase-gate") cfg.enable_bulk_phase_gate = false;
+        else if (a == "--enable-prefill-ar-aid") cfg.enable_prefill_ar_aid = true;
+        else if (a == "--disable-prefill-ar-aid") cfg.enable_prefill_ar_aid = false;
+        else if (a == "--enable-ep4-fp8-combine") cfg.enable_ep4_fp8_combine = true;
+        else if (a == "--disable-ep4-fp8-combine") cfg.enable_ep4_fp8_combine = false;
         else if (a == "--disable-elastic-spec") cfg.enable_elastic_spec = false;
         else if (a == "--disable-expert-weaving") cfg.enable_expert_weaving = false;
         else if (a == "--dflash-prune-tau") cfg.dflash_prob_prune_tau = std::stof(need_val("--dflash-prune-tau"));

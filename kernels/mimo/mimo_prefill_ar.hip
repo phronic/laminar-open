@@ -66,7 +66,7 @@ struct Params {
   const uint16_t* resid;     // Optional input residual BF16 [M, H] (nullptr = disabled)
   uint16_t* out_resid;       // Optional output residual BF16 [M, H] (may alias resid; nullptr -> write to resid if resid!=null)
   const uint16_t* gamma;     // Optional RMSNorm weight BF16 [H] (nullptr = no RMSNorm)
-  unsigned* ctl;             // [64] uint32: ctl[0]=epoch (init 1), ctl[1]=wg_done_cnt (init 0), ctl[63]=guard_trips
+  unsigned* ctl;             // [64] uint32: [0]=epoch (init 1), [1]=wg_done_cnt, [8..15]=RS cursors, [63]=guard_trips
   int rank;                  // This rank [0..tp-1]
   int tp;                    // Runtime TP degree (== TP)
   int numel;                 // Total BF16 elements (must be divisible by 128, <= MAX_ELEMS)
@@ -80,7 +80,12 @@ struct Params {
   int in_is_f16_x4;          // 1 = input `x` is FP16 scaled by 0.25 (from V17 atomic_mode=4 acc_f16): decode *4.0f & zero in-place!
   void* out_fp8;             // fused_op==3: uint8_t[M, H] per-row FP8; fused_op==4: uint32_t[M, H/128, 32] blk128 FP8-eo
   float* out_fp8_s;          // fused_op==3: float[M] per-row scales;   fused_op==4: float[M, H/128] blk128 scales
+  int routing_mode;          // 0 = uniform, 1 = AID-localized RS push (FullChip all-AIDs only)
+  int xcc_peer_map[8];       // Physical XCC -> remote peer rank (-1 = local AID)
 };
+static_assert(sizeof(Params) == (TP == 4 ? 176 : 208), "PrefillArParams size mismatch");
+
+__device__ __forceinline__ int rs_cursor_base(unsigned ep) { return 8 + (ep & 1u) * 4; }
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
   const unsigned long long a = (unsigned long long)p;
@@ -658,6 +663,41 @@ __device__ __forceinline__ void store_add_resid_16(
   }
 }
 
+// Drain one destination without waiting for work from any other WG. A logical
+// tile owns exactly the same chunk and flag as blockIdx.x in the uniform path.
+template <int MODE>
+__device__ __forceinline__ void drain_rs_peer(
+    const Params& p, int peer, unsigned ep, size_t rs_base, int total_units,
+    int blks_per_row, int n_wgs, volatile int& claimed_tile) {
+  const int tid = threadIdx.x;
+  const int lane8 = tid & 7;
+  int start, count;
+  rank_slice(total_units, 4, peer, start, count);
+  const auto dst = rsrc(p.ipc[peer] + rs_base + (size_t)p.rank * PEER_STRIDE);
+  unsigned* cursor = p.ctl + rs_cursor_base(ep) + peer;
+  for (;;) {
+    if (tid == 0) claimed_tile = (int)atomic_inc_llc(cursor);
+    bar();
+    const int tile = __builtin_amdgcn_readfirstlane(claimed_tile);
+    if (tile >= n_wgs) {
+      bar();  // All waves must consume this claim before reusing LDS for another peer.
+      break;
+    }
+
+    int beg, end;
+    wg_chunk(count, n_wgs, tile, beg, end);
+    for (int lb = beg * blks_per_row + (tid >> 3); lb < end * blks_per_row; lb += 32) {
+      const size_t elem = ((size_t)start * blks_per_row + lb) * BLK + lane8 * 16;
+      float v[16];
+      load_input_16(p.x, elem, v, p.in_is_f16_x4);
+      quant_and_store_16<MODE>(v, dst, lb, lane8);
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();  // All waves' payloads (if any) are visible before publishing the tile.
+    if (tid == 0) BST1((int)ep, dst, (int)FLG_OFF + tile * 64, A_SYS);
+  }
+}
+
 // ============================================================================
 // Single-Launch Fused 2-Stage RS + AG Kernel (Production Multi-GPU Path)
 // MODE: 0 = INT8, 1 = INT10, 2 = FP8 E4M3FNUZ
@@ -688,9 +728,24 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
   uint16_t* const out_res = (p.out_resid != nullptr) ? p.out_resid : const_cast<uint16_t*>(p.resid);
   // --------------------------------------------------------------------------
   // STAGE 1A: Quantize & Push remote peers' slices (RS Scatter)
-  // Interleave peers inside the block loop so ALL (tp-1) xGMI links stay
-  // simultaneously saturated from the very first wave iteration!
+  // Uniform routing interleaves links; AID routing drains the local link first.
   // --------------------------------------------------------------------------
+#if defined(__gfx942__)
+  const bool aid_routing = TP == 4 && tp == 4 && p.routing_mode == 1 && n_wgs >= 4 && (n_wgs & 3) == 0;
+  if (aid_routing) {
+    __shared__ int claimed_tile;
+    unsigned xcc;
+    asm volatile("s_getreg_b32 %0, hwreg(20, 0, 4)" : "=s"(xcc));
+    const int my_peer = xcc < 8 ? p.xcc_peer_map[xcc] : -1;
+    const int first = (unsigned)my_peer < 4 && my_peer != rank ? my_peer : (rank + 1 + wg % 3) & 3;
+    // Every WG visits every remote queue, even if a peer's AID received no WGs.
+#pragma unroll 1
+    for (int d = 0; d < 4; ++d) {
+      const int peer = (first + d) & 3;
+      if (peer != rank) drain_rs_peer<MODE>(p, peer, ep, rs_base, total_units, blks_per_row, n_wgs, claimed_tile);
+    }
+  } else
+#endif
   {
     const int base_u = total_units / tp;
     const int rem_u = total_units - base_u * tp;
@@ -1017,6 +1072,11 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
     if (prev + 1u == (unsigned)n_wgs) {
       const auto r_ctl = rsrc(p.ctl);
       BST1(0, r_ctl, 4, A_SC1);
+#if defined(__gfx942__)
+      if (aid_routing) {
+        BST4(((v4i){0, 0, 0, 0}), r_ctl, rs_cursor_base(ep) * 4, A_SC1);
+      }
+#endif
       asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       BST1((int)(ep + 1u), r_ctl, 0, A_SC1);
     }

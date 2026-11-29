@@ -467,4 +467,13 @@ void reset_ipc_flags_fast(
     uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32,
     hipStream_t stream);
 
+// GPU-side Phase-Aware Dual-Queue Gate (zero host sync, system-coherent sc0+sc1):
+//   - `decode_gate_set`: Express stream sets *flag=1 at step entry, 0 at exit (<0.5 us).
+//   - `bulk_phase_gate_wait`: SpatialBulk stream waits ONLY before BW/xGMI-heavy phases (MoE/AR)
+//     while *flag!=0 (bounded by `max_spin_us` safety timeout); compute-bound FMHA/GEMMs skip gating!
+//   - `gate_stats`: optional [4] uint64_t telemetry: [0]=waits, [1]=wait_cycles(100MHz), [2]=timeouts, [3]=fast_passes.
+void decode_gate_set(uint32_t* flag, uint32_t value, hipStream_t stream);
+void bulk_phase_gate_wait(
+    const uint32_t* decode_active_flag, uint32_t max_spin_us, uint64_t* gate_stats, hipStream_t stream);
+
 }  // namespace laminar::gpu

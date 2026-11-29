@@ -26,8 +26,10 @@
 #include <cstring>
 #include <filesystem>
 #include <png.h>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
+#include <utility>
 #include <unistd.h>
 #include <vector>
 
@@ -819,15 +821,17 @@ void test_dp4_ep4_config_and_kv_state_invariants() {
 }
 void test_fused_fp8_ar_and_v17_abi() {
     // Verify C++ <-> HIP kernel struct ABI sizes and symbol availability for fused FP8-AR & V17 MoE!
-    static_assert(sizeof(rt::PrefillArParams) == 136);
-    static_assert(sizeof(rt::V17MoeParams) == 224);
+    static_assert(sizeof(rt::PrefillArParams) == 176);
+    static_assert(sizeof(rt::V17MoeParams) == 232);
     static_assert(offsetof(rt::PrefillArParams, fused_op) == 108);
     static_assert(offsetof(rt::PrefillArParams, in_is_f16_x4) == 112);
     static_assert(offsetof(rt::PrefillArParams, out_fp8) == 120);
     static_assert(offsetof(rt::PrefillArParams, out_fp8_s) == 128);
+    static_assert(offsetof(rt::PrefillArParams, routing_mode) == 136);
+    static_assert(offsetof(rt::PrefillArParams, xcc_peer_map) == 140);
     static_assert(offsetof(rt::V17MoeParams, skip_quant_x) == 216);
     static_assert(offsetof(rt::V17MoeParams, force_m_blk) == 220);
-
+    static_assert(offsetof(rt::V17MoeParams, yield_flag) == 224);
     namespace fs = std::filesystem;
     fs::path kdir = fs::path("build") / "kernels";
     if (fs::exists(kdir / "liblaminar_prefill_ar.so") && fs::exists(kdir / "liblaminar_tp4_moe.so")) {
@@ -845,7 +849,7 @@ void test_fused_fp8_ar_and_v17_abi() {
         assert(fn_moe_sz() == static_cast<int>(sizeof(rt::V17MoeParams)));
         dlclose(h_moe);
     }
-    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (PrefillArParams=136B, V17MoeParams=224B exact ABI match)\n");
+    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (PrefillArParams=176B, V17MoeParams=232B exact ABI match)\n");
 }
 
 void test_lam_binary_cache_format() {
@@ -1101,7 +1105,8 @@ void test_gpu_verify_sampler_and_shadow_scheduler() {
             return out;
         }
         bool spec_decode_batch_launch_async(const std::vector<GenerationRequest*>& reqs, int burst_steps,
-                                            const ElasticSpecPlan* = nullptr) override {
+                                            const ElasticSpecPlan* = nullptr,
+                                            ExecutionLane = ExecutionLane::FullChip) override {
             inflight_rids_.clear();
             for (auto* r : reqs) inflight_rids_.push_back(r->request_id);
             inflight_burst_ = burst_steps;
@@ -1397,7 +1402,7 @@ public:
     }
     std::pair<bool, StepOutput> prefill_chunk_sliced(
         GenerationRequest& req, int chunk_start, int chunk_end, bool is_last, int max_layers,
-        ExecutionLane /*lane*/ = ExecutionLane::FullChip) override {
+        ExecutionLane = ExecutionLane::FullChip, bool = false) override {
         ++sliced_calls;
         last_slice_chunk_size = std::max(last_slice_chunk_size, chunk_end - chunk_start);
         int next_l = std::min(48, req.prefill_layer_cursor + std::max(1, max_layers));
@@ -1640,14 +1645,98 @@ void test_laminar3_execution_contract() {
     assert(order[0] == 0 && order[1] == 2);
     assert((order[2] == 1 && order[3] == 3) || (order[2] == 3 && order[3] == 1));
 
+    // Startup probe decisions and runtime hysteresis use separate solo and TP batch baselines.
+    {
+        SpatialPartitionPlan plan;
+        plan.valid = plan.wide_valid = true;
+        plan.total_cus = 304;
+        plan.decode_cus = 266;
+        plan.bulk_cus = 24;
+        plan.wide_decode_cus = 224;
+        plan.wide_bulk_cus = 80;
+        plan.compute_dec_ovh = 1.05;
+        plan.hbm_dec_ovh = 1.60;
+        plan.xgmi_dec_ovh = 1.10;
+        plan.gate_hbm_phase_during_decode = true;
+        DualQueueController ctrl;
+        ctrl.init_from_plan(plan);
+        assert(ctrl.mode == DualQueueMode::SpatialPhaseGated);
+        ExecutionLane dec, bulk;
+        bool gate;
+        ctrl.select_lanes(plan, 1, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpress && bulk == ExecutionLane::SpatialBulk && gate);
+        // bs=4 stays on Primary when wide_decode_cus < 276 (M<=64 uses 264-WG xgpu_o); bs=16 uses Wide (224+80)!
+        ctrl.select_lanes(plan, 4, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpress && bulk == ExecutionLane::SpatialBulk && gate);
+        ctrl.select_lanes(plan, 16, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpressWide && bulk == ExecutionLane::SpatialBulkWide && gate);
+
+        ctrl.observe_decode(1, ExecutionLane::FullChip, 4.0, false);
+        ctrl.observe_decode(16, ExecutionLane::FullChip, 8.0, false);
+        for (int i = 0; i < 8; ++i) {
+            assert(ctrl.mode == DualQueueMode::SpatialPhaseGated);
+            ctrl.observe_decode(1, ExecutionLane::SpatialExpress, 4.5, true);
+        }
+        assert(ctrl.mode == DualQueueMode::SpatialWidePhaseGated);
+        ctrl.select_lanes(plan, 1, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpress && bulk == ExecutionLane::SpatialBulk && gate);
+        auto wide_safe = plan;
+        wide_safe.wide_decode_cus = 280;
+        ctrl.select_lanes(wide_safe, 1, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpressWide && bulk == ExecutionLane::SpatialBulkWide && gate);
+        ctrl.select_lanes(plan, 16, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpressWide && bulk == ExecutionLane::SpatialBulkWide && gate);
+        for (int i = 0; i < 4; ++i) ctrl.observe_decode(16, dec, 14.0, true);
+        assert(ctrl.mode == DualQueueMode::CooperativeFullChip && ctrl.mode_switches == 2);
+        assert(ctrl.fullchip_solo_ms == 4.0 && ctrl.spatial_solo_ms == 4.5);
+        assert(ctrl.fullchip_batch_ms == 8.0 && ctrl.spatial_batch_ms == 14.0);
+        ctrl.select_lanes(plan, 16, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::FullChip && bulk == ExecutionLane::FullChip && !gate);
+        for (int i = 1; i < DualQueueController::kReprobeInterval; ++i) ctrl.observe_decode(16, dec, 9.0, true);
+        assert(ctrl.mode == DualQueueMode::CooperativeFullChip && ctrl.reprobe_count == 0);
+        ctrl.observe_decode(16, dec, 9.0, true);
+        assert(ctrl.mode == DualQueueMode::SpatialPhaseGated && ctrl.reprobe_count == 1 && ctrl.mode_switches == 3);
+        assert(ctrl.fullchip_batch_ms == 8.0 && ctrl.spatial_batch_ms == 0.0);
+
+        // Hardware-measured xGMI contention cliff (e.g. 3.5x on TP4 MI325X) selects CooperativeFullChip immediately
+        // with zero destructive re-probes, and latency-budget layer slicing adapts 1..8 layers!
+        auto xgmi_cliff = plan;
+        xgmi_cliff.xgmi_dec_ovh = 3.51;
+        DualQueueController xctrl;
+        xctrl.init_from_plan(xgmi_cliff);
+        assert(xctrl.mode == DualQueueMode::CooperativeFullChip && xctrl.xgmi_contended);
+        for (int i = 0; i < DualQueueController::kReprobeInterval + 4; ++i) {
+            xctrl.observe_decode(1, ExecutionLane::FullChip, 3.8, true);
+        }
+        assert(xctrl.mode == DualQueueMode::CooperativeFullChip && xctrl.reprobe_count == 0);
+        xctrl.observe_prefill_slice(2, 4.4);
+        assert(xctrl.compute_budget_slice_layers(1, 4, 48) == 3);
+        assert(xctrl.compute_budget_slice_layers(8, 4, 48) == 4);
+        xctrl.prefill_ms_per_layer_ema = 0.5;
+        assert(xctrl.compute_budget_slice_layers(1, 4, 48) == 8);
+        xctrl.prefill_ms_per_layer_ema = 5.0;
+        assert(xctrl.compute_budget_slice_layers(1, 4, 48) == 1);
+
+        plan.hbm_dec_ovh = 1.05;
+        plan.gate_hbm_phase_during_decode = false;
+        DualQueueController ungated;
+        ungated.init_from_plan(plan);
+        assert(ungated.mode == DualQueueMode::SpatialUngated);
+        ungated.select_lanes(plan, 1, 512, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpress && bulk == ExecutionLane::SpatialBulk && !gate);
+    }
+
     // 4. Engine-owned Spatial Dual-Queue Lane Contract in LaminarScheduler:
     //    Verifies SpatialBulk + SpatialExpress are BOTH issued concurrently when both queues active,
     //    AND auto-promotes back to FullChip when prefill drains!
     class SpatialMockModel final : public ModelPackage {
     public:
-        SpatialMockModel() {
+        SpatialMockModel(int decode_bs, bool gate_enabled) : decode_bs_(decode_bs), gate_enabled_(gate_enabled) {
             eos_.insert(0);
-            sp_.valid = true; sp_.total_cus = 304; sp_.decode_cus = 228; sp_.bulk_cus = 76;
+            sp_.valid = sp_.wide_valid = true;
+            sp_.total_cus = 304; sp_.decode_cus = 266; sp_.bulk_cus = 38;
+            sp_.wide_decode_cus = 228; sp_.wide_bulk_cus = 76;
+            sp_.gate_hbm_phase_during_decode = true;
             sp_.decode_overhead = 1.02; sp_.overlap_ratio = 1.43;
         }
         std::string model_type() const override { return "mock_spatial"; }
@@ -1685,12 +1774,16 @@ void test_laminar3_execution_contract() {
             return o;
         }
         std::pair<bool, StepOutput> prefill_chunk_sliced(
-            GenerationRequest& req, int, int, bool is_last, int max_layers, ExecutionLane lane) override {
-            if (lane == ExecutionLane::SpatialBulk) ++spatial_bulk_calls;
+            GenerationRequest& req, int, int, bool is_last, int max_layers, ExecutionLane lane, bool gate) override {
+            if (lane != ExecutionLane::FullChip) {
+                assert(lane == (decode_bs_ < 16 ? ExecutionLane::SpatialBulk : ExecutionLane::SpatialBulkWide));
+                ++spatial_bulk_calls;
+            }
+            assert(gate == (lane != ExecutionLane::FullChip && gate_enabled_));
             int next_l = std::min(48, req.prefill_layer_cursor + std::max(1, max_layers));
             if (next_l < 48) {
                 req.prefill_layer_cursor = next_l;
-                bulk_running_ = (lane == ExecutionLane::SpatialBulk);
+                bulk_running_ = (lane != ExecutionLane::FullChip);
                 return {false, StepOutput{}};
             }
             req.prefill_layer_cursor = 0;
@@ -1701,15 +1794,30 @@ void test_laminar3_execution_contract() {
         }
         bool is_bulk_slice_running() const override { return bulk_running_.load(); }
         StepOutput spec_decode_step(GenerationRequest&, int, ExecutionLane lane) override {
-            if (lane == ExecutionLane::SpatialExpress) ++spatial_exp_calls;
-            if (lane == ExecutionLane::FullChip) ++fullchip_exp_calls;
-            bulk_running_ = false;  // Simulate async bulk slice completing while decode ran concurrently!
+            record_decode(lane);
             StepOutput o;
+            o.step_ms = lane == ExecutionLane::FullChip ? 1.0 : 1.25;
             o.next_token_ids = {'E'};
             o.used_aql_switch = true;
             o.spec_steps_executed = 1;
             o.draft_next_tokens = {'a','b','c','d','e','f','g'};
             return o;
+        }
+        bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const override {
+            return reqs.size() >= 2 && reqs.size() <= 32;
+        }
+        bool spec_decode_batch_launch_async(const std::vector<GenerationRequest*>& reqs, int,
+                                            const ElasticSpecPlan*, ExecutionLane lane) override {
+            record_decode(lane);
+            for (auto* r : reqs) {
+                auto& out = pending_[r->request_id];
+                out.next_token_ids = {'B'};
+                out.step_ms = lane == ExecutionLane::FullChip ? 2.0 : 2.5;
+            }
+            return true;
+        }
+        std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override {
+            return std::exchange(pending_, {});
         }
         std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>& reqs) override {
             std::unordered_map<std::string, StepOutput> out;
@@ -1720,11 +1828,24 @@ void test_laminar3_execution_contract() {
         std::atomic<int> spatial_exp_calls{0};
         std::atomic<int> fullchip_exp_calls{0};
     private:
+        void record_decode(ExecutionLane lane) {
+            if (bulk_running_) {
+                assert(lane == (decode_bs_ < 16 ? ExecutionLane::SpatialExpress : ExecutionLane::SpatialExpressWide));
+                ++spatial_exp_calls;
+                bulk_running_ = false;
+            } else {
+                assert(lane == ExecutionLane::FullChip);
+                ++fullchip_exp_calls;
+            }
+        }
+        int decode_bs_;
+        bool gate_enabled_;
+        std::unordered_map<std::string, StepOutput> pending_;
         std::unordered_set<int32_t> eos_;
         SpatialPartitionPlan sp_;
         std::atomic<bool> bulk_running_{false};
     };
-    {
+    for (int decode_bs : {1, 16}) {
         LaminarConfig scfg;
         scfg.kv_pool_tokens = 16384;
         scfg.enable_prefix_cache = false;
@@ -1732,9 +1853,9 @@ void test_laminar3_execution_contract() {
         scfg.enable_piggyback = false;
         scfg.prefill_slice_layers = 8;
         scfg.mode2_prefill_chunk_size = 4096;
-        SpatialMockModel smodel;
+        scfg.enable_bulk_phase_gate = decode_bs == 1;
+        SpatialMockModel smodel(decode_bs, scfg.enable_bulk_phase_gate);
         LaminarScheduler sched(scfg, smodel);
-        sched.start();
         std::atomic<int> done_cnt{0};
         auto mk = [&](const std::string& id, int plen, int mt) {
             auto r = std::make_shared<GenerationRequest>();
@@ -1746,37 +1867,52 @@ void test_laminar3_execution_contract() {
             r->on_delta = [&](const EngineOutputDelta&, bool done) { if (done) done_cnt.fetch_add(1); };
             return r;
         };
-        sched.submit(mk("sp_dec", 32, 10000));
-        auto tw = std::chrono::steady_clock::now();
-        while (sched.snapshot_metrics().at("queue_decoding").as_int() < 1) {
-            assert(std::chrono::steady_clock::now() - tw < std::chrono::seconds(2));
-            std::this_thread::yield();
-        }
-        sched.submit(mk("sp_bulk", 4096, 4));
+        // FIFO admission before start makes both overlap and post-prefill FullChip decode deterministic.
+        for (int b = 0; b < decode_bs; ++b) sched.submit(mk("sp_dec" + std::to_string(b), 32, 24));
+        sched.submit(mk("sp_bulk", 4096, 1));
+        sched.start();
         auto t0 = std::chrono::steady_clock::now();
-        while (done_cnt.load() < 1) {
-            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        while (smodel.fullchip_exp_calls.load() < 1) {
-            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        sched.abort("sp_dec");
-        while (done_cnt.load() < 2) {
+        while (done_cnt.load() < decode_bs + 1) {
             assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         sched.stop();
-        assert(smodel.spatial_bulk_calls.load() >= 6);
-        assert(smodel.spatial_exp_calls.load() >= 1);
-        assert(smodel.fullchip_exp_calls.load() >= 1);  // Auto-promoted back to FullChip once bulk drained!
+        auto metrics = sched.snapshot_metrics();
+        assert(metrics.at("dual_queue_mode").as_string() == "spatial_phase_gated");
+        assert(metrics.at("dual_queue_switches").as_int() == 0 && metrics.at("dual_queue_reprobes").as_int() == 0);
+        assert(metrics.at(decode_bs == 1 ? "fullchip_solo_ms" : "fullchip_batch_ms").as_double() > 0.0);
+        assert(metrics.at(decode_bs == 1 ? "spatial_solo_ms" : "spatial_batch_ms").as_double() > 0.0);
+        const int expected_slices = (decode_bs == 1) ? 16 : 6;
+        assert(smodel.spatial_bulk_calls.load() == expected_slices);
+        assert(smodel.spatial_exp_calls.load() == expected_slices - 1);  // One decode for each non-final slice.
+        assert(smodel.fullchip_exp_calls.load() >= 2); // Before the first slice and after the final slice.
     }
 
     // 5. Live GPU verification of Elastic-W ragged batch_build_verify_inputs_gpu + accumulate_expert_affinity_gpu!
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) == hipSuccess && ndev >= 1) {
-        (void)hipSetDevice(0);
+        auto check_hip = [](hipError_t err) {
+            if (err != hipSuccess) throw std::runtime_error(hipGetErrorString(err));
+        };
+        check_hip(hipSetDevice(0));
+        // In-order launches on one device test both paths without relying on host/GPU timing.
+        uint32_t* d_gate = nullptr;
+        uint64_t* d_stats = nullptr;
+        uint64_t stats[4]{};
+        check_hip(hipMalloc(&d_gate, sizeof(*d_gate)));
+        check_hip(hipMalloc(&d_stats, sizeof(stats)));
+        check_hip(hipMemset(d_stats, 0, sizeof(stats)));
+        check_hip(hipMemset(d_gate, 0xff, sizeof(*d_gate)));
+        gpu::decode_gate_set(d_gate, 0, nullptr);
+        gpu::bulk_phase_gate_wait(d_gate, 200, d_stats, nullptr);
+        check_hip(hipMemcpy(stats, d_stats, sizeof(stats), hipMemcpyDeviceToHost));
+        assert(stats[3] == 1 && stats[0] == 0 && stats[1] == 0 && stats[2] == 0);
+        gpu::decode_gate_set(d_gate, 1, nullptr);
+        gpu::bulk_phase_gate_wait(d_gate, 200, d_stats, nullptr);
+        check_hip(hipMemcpy(stats, d_stats, sizeof(stats), hipMemcpyDeviceToHost));
+        assert(stats[0] == 1 && stats[2] == 1 && stats[1] > 0 && stats[3] == 1);
+        check_hip(hipFree(d_stats));
+        check_hip(hipFree(d_gate));
         constexpr int B_pad = 4, W = 8, max_pos = 64, topk = 8;
         int32_t *d_r2t = nullptr, *d_pref = nullptr, *d_cand = nullptr, *d_act = nullptr, *d_vr = nullptr;
         gpu::GpuSamplingParam* d_sp = nullptr;
