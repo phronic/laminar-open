@@ -173,6 +173,7 @@ struct GenerationRequest {
     FinishReason finish_reason = FinishReason::None;
     int spec_accepted_total = 0;
     int spec_steps_total = 0;
+    double accept_ema = 0.0;            // Live rolling EMA of accepted tokens/step for adaptive K(B)
     std::chrono::steady_clock::time_point created_at = std::chrono::steady_clock::now();
     std::optional<std::chrono::steady_clock::time_point> first_token_at;
     std::atomic<bool> aborted{false};

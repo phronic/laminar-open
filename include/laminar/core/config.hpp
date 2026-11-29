@@ -29,6 +29,9 @@ struct LaminarConfig {
     int prefill_slice_layers = 8;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
     int spec_burst_steps = 4;
     bool enable_dflash = true;
+    bool adaptive_spec = true;
+    int spec_block_size = 0;  // 0 = auto (adaptive K(B)), or fixed block_size in {4, 5, 6, 8, 16}
+    std::string solo_m16_mode = "auto";  // auto | off | direct16 | chained16 | tree16
     bool enable_multimodal = true;
     bool enable_vision = true;
     bool enable_audio = true;

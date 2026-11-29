@@ -76,6 +76,22 @@ enum KernelId : int {
     K_DRAFT_HEAD_BF16_M8 = 56,
     K_GLUE_ADD_RMSNORM = 57,
     K_GLUE_VERIFY_ADVANCE = 58,
+    // Solo M=16 super-speculation kernels (direct16 & chained16!)
+    K_MOEAR_QKV_FAST16_M16_SKIPAR = 59,
+    K_MOEAR_QKV_FAST16_M16_AR_NOID = 60,
+    K_MOEAR_QKV_FAST16_M16_AR_IDS = 61,
+    K_MOEAR_QKV_SWA_M16_AR_NOID = 62,
+    K_MOEAR_QKV_SWA_M16_AR_IDS = 63,
+    K_XGPU_O_FAST16_W8A16_M16 = 64,
+    K_PERSISTENT_LAYER_M16 = 65,
+    K_XGPU_O_FC5120_M16 = 66,
+    K_DRAFT_MLP_1L_M16_NORM = 67,
+    K_DRAFT_MLP_1L_M16_NONORM = 68,
+    K_VERIFY_ATTN_FULL_M16_S1 = 69,
+    K_VERIFY_ATTN_DFLASH_M16_S1 = 70,
+    K_VERIFY_ATTN_SPLIT_S2 = 71,
+    K_GLUE_CHAIN16_STAGE2_PRE = 72,
+    K_GLUE_CHAIN16_COMBINE = 73,
 };
 
 // ---------------------------------------------------------------------------
@@ -502,6 +518,42 @@ struct VerifyAdvanceArgs {
     int64_t* draft_ctx_loc;
     int max_seq;
     int M;
+};
+struct Chain16Stage2PreArgs {
+    const int64_t* draft_next_1;     // [7] stage-1 drafts (slot 6 = 7th draft token -> stage-2 bonus!)
+    const int64_t* prefix_lens;      // [1] prefix_len (after verify)
+    const int32_t* req_to_token;     // [max_seq]
+    const uint16_t* embed_w;         // [vocab, H]
+    int64_t* block_ids_2;            // [8]
+    int64_t* df_pos_2;               // [8]
+    int64_t* df_loc_2;               // [8]
+    int32_t* df_loc_i32_2;           // [8]
+    uint16_t* df_emb_out;            // [8, H]
+    int32_t* df_kv_indptr_2;         // [2] (0, prefix_len + 7)
+    int32_t* df_kv_indices;          // [max_pos] (writes slots [prefix_len .. prefix_len + 7)!)
+    int64_t mask_token_id;
+    int max_seq;
+    int hidden_size;
+};
+struct Chain16CombineArgs {
+    const int64_t* bonus_tokens;     // [1]
+    const int64_t* draft_next_1;     // [7]
+    const int64_t* draft_next_2;     // [7]
+    const int64_t* prefix_lens;      // [1]
+    const int32_t* req_to_token;     // [max_seq]
+    int64_t* cand_tokens_out;        // [15] (or [16])
+    int64_t* positions_out;          // [15]
+    int64_t* locations_out;          // [15]
+    int32_t* locations_i32_out;      // [15]
+    int32_t* qo_indptr_out;          // [2] = {0, target_block_size}
+    int32_t* kv_indptr_out;          // [2] = {0, prefix_len}
+    int32_t* kv_indices_out;         // [max_pos]
+    int32_t* win_kv_indptr_out;      // [2] = {0, min(swa, prefix_len)}
+    int32_t* win_kv_indices_out;     // [256]
+    int32_t* win_kv_offsets_out;     // [1]
+    int max_seq;
+    int target_block_size;           // 15 (1 bonus + 7 + 7)
+    int swa_size;                    // 128
 };
 struct TopkReduceArgs { const uint16_t* down; const int32_t* ids; uint16_t* out; int32_t M; };
 
