@@ -40,10 +40,10 @@ public:
     int vocab_size() const override { return vocab_size_; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_ids_; }
     bool supports_dflash() const override { return has_dflash_; }
+    bool supports_piggyback() const override { return has_dflash_; }
     bool supports_vision() const override { return mm_enc_ && mm_enc_->has_vision(); }
     bool supports_audio() const override { return mm_enc_ && mm_enc_->has_audio(); }
     ModelCacheSpec cache_spec() const override;
-    std::shared_ptr<KVTransferBackend> kv_transfer_backend() const override { return kv_xfer_; }
 
     void load() override;
 
@@ -73,16 +73,21 @@ public:
         bool is_last_chunk,
         int max_layers) override;
 
+    bool is_bulk_slice_running() const override;
+    void sync_bulk_slice() override;
+
     std::unordered_map<std::string, StepOutput> prefill_batch(
         const std::vector<GenerationRequest*>& reqs) override;
 
     std::unordered_map<std::string, StepOutput> spec_decode_batch(
         const std::vector<GenerationRequest*>& reqs) override;
+    std::unordered_map<std::string, StepOutput> spec_decode_and_prefill_batch(
+        const std::vector<GenerationRequest*>& decode_reqs,
+        const std::vector<PiggybackPrefillItem>& prefill_items) override;
     std::unordered_map<std::string, StepOutput> decode_step(
         const std::vector<GenerationRequest*>& reqs) override;
 
     StepOutput spec_decode_step(GenerationRequest& req, int burst_steps = 1) override;
-
     Json runtime_info() const override;
 
 private:
@@ -357,20 +362,54 @@ private:
         hipEvent_t ev_ar_oa = nullptr, ev_ar_ob = nullptr;
         hipEvent_t ev_ma = nullptr, ev_mb = nullptr;
         hipEvent_t ev_ar_ma = nullptr, ev_ar_mb = nullptr;
-        // Mode 2 Preemptive Layer-Sliced Prefill Save Buffers (decoupled from Express AQL resid_a / aux_cat!)
-        uint16_t* bulk_resid_save = nullptr;
-        uint16_t* bulk_pending_save = nullptr;
-        uint16_t* bulk_aux_save = nullptr;
-        int64_t* bulk_pos_save = nullptr;
-        int64_t* bulk_loc_save = nullptr;
-        // Batched DFlash buffers (supports up to bs=64 x 8 = 512 tokens!)
+        hipEvent_t ev_bulk_slice_done = nullptr;
+        // Dedicated Zero-Save Express Decode buffers (isolated from Bulk Prefill pf_* / dyn_* / aux_cat!)
+        // Eliminates ALL bulk_*_save D2D copies on Mode 2 preemption and allows concurrent HIGH/LOW streams.
+        uint16_t* exp_resid_a = nullptr;     // [8, 4096]
+        uint16_t* exp_resid_b = nullptr;     // [8, 4096]
+        uint16_t* exp_norm_buf = nullptr;    // [8, 4096]
+        uint16_t* exp_q_buf = nullptr;       // [8, 16 * 192]
+        uint16_t* exp_attn_out = nullptr;    // [8, 16 * 128]
+        uint16_t* exp_dense_out = nullptr;   // [8, 4096]
+        uint16_t* exp_aux_cat = nullptr;     // [8, 5 * 4096]
+        uint16_t* exp_df_ctx_h = nullptr;    // [8, 4096]
+        uint16_t* exp_df_flat_kv = nullptr;  // [8, 2560]
+        uint16_t* exp_df_emb = nullptr;      // [8, 4096]
+        uint16_t* exp_df_h = nullptr;        // [8, 4096]
+        uint16_t* exp_df_res = nullptr;      // [8, 4096]
+        uint16_t* exp_df_q = nullptr;        // [8, 16 * 128]
+        uint16_t* exp_df_attn = nullptr;     // [8, 16 * 128]
+        int32_t* exp_moe_ids = nullptr;      // [8 * 8]
+        float* exp_moe_tw = nullptr;         // [8 * 8]
+        uint16_t* exp_moe_down_buf = nullptr;// [8 * 8, 4096]
+        // Dedicated Bulk Prefill persistent state (isolated from batched spec_decode_batch!)
+        uint16_t* bulk_q_buf = nullptr;      // [MAX_PREFILL_CHUNK, 16 * 192]
+        uint16_t* bulk_attn_out = nullptr;   // [MAX_PREFILL_CHUNK, 16 * 128]
+        uint16_t* bulk_aux_cat = nullptr;    // [MAX_PREFILL_CHUNK, 5 * 4096]
+        int64_t* bulk_tok_ids = nullptr;     // [MAX_PREFILL_CHUNK]
+        int64_t* bulk_pos = nullptr;         // [MAX_PREFILL_CHUNK]
+        int64_t* bulk_loc = nullptr;         // [MAX_PREFILL_CHUNK]
+        int32_t* bulk_kv_slots = nullptr;    // [max_seq_len * 64]
+        int32_t* bulk_q_offsets = nullptr;   // [128]
+        int32_t* bulk_kv_offsets = nullptr;  // [128]
+        uint8_t* bulk_pfar_ipc_buf = nullptr;// Dedicated Bulk Prefill AR IPC ring
+        uint32_t* bulk_pfar_ctl = nullptr;   // Dedicated Bulk Prefill AR ctl
+        uint8_t* bulk_x_fp8 = nullptr;       // [MAX_PREFILL_CHUNK, 4096]
+        float* bulk_x_fp8_s = nullptr;       // [MAX_PREFILL_CHUNK]
+        uint16_t* bulk_qkv = nullptr;        // [MAX_PREFILL_CHUNK, 3712]
+        uint16_t* bulk_o_tmp = nullptr;      // [MAX_PREFILL_CHUNK, 4096]
+        uint16_t* bulk_dense_gu_tmp = nullptr;  // [MAX_MOE_V17_ROWS, 8192]
+        uint16_t* bulk_dense_act_tmp = nullptr; // [MAX_MOE_V17_ROWS, 4096]
+        // Batched DFlash & Piggyback buffers (supports up to bs=64x8=512 + piggyback up to 1024 total tokens!)
         int32_t* batch_df_sel_idx = nullptr;   // [512]
         int64_t* batch_df_next = nullptr;      // [512]
         int64_t* batch_df_pos = nullptr;       // [512]
         int64_t* batch_df_loc = nullptr;       // [512]
         int32_t* batch_df_loc_i32 = nullptr;   // [512]
+        int32_t* pb_pf_kv_slots = nullptr;     // [max_seq_len * 16]
+        int32_t* pb_pf_q_offsets = nullptr;    // [64]
+        int32_t* pb_pf_kv_offsets = nullptr;   // [64]
     };
-
     void load_all_48_layers_and_dflash();
     void build_express_aql_program();
     void run_layers_fused(
@@ -393,8 +432,12 @@ private:
         const int32_t* q_offsets_host = nullptr,
         const int32_t* kv_offsets_host = nullptr,
         int max_q_len = 0,
-        int max_kv_len = 0);
-    void materialize_dflash_ctx_kv(int M, bool sync_after = true);
+        int max_kv_len = 0,
+        int lid_start = 0,
+        int lid_end = 48,
+        bool use_bulk_streams = false,
+        bool skip_init_upload = false);
+    void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false);
     void capture_or_launch_verify_graph(int B, int head_mode);
     void capture_or_launch_draft_graph(int B);
     void run_dflash_draft_batch(
@@ -402,13 +445,15 @@ private:
         const std::vector<int32_t>& bonus_tokens,
         const std::vector<int>& new_prefix_lens,
         std::vector<std::vector<int32_t>>& out_drafts);
-    std::vector<float> compute_tp4_logits(int B, int row_offset);
+    std::vector<float> compute_tp4_logits(int B, int row_offset, bool from_bulk = false);
     void reset_general_ipc_state();
 
-    // Active Mode 2 layer-sliced prefill state (tracks which request's checkpoint is in bulk_*_save)
+    // Active Mode 2 zero-save layer-sliced prefill state (hidden state stays in bulk pf_res0/1 + bulk_aux_cat!)
     std::string bulk_active_rid_;
-    bool bulk_pending_dense_ = false;
-    bool bulk_pending_moe_ = false;
+    int bulk_active_M_ = 0;
+    int bulk_active_chunk_start_ = 0;
+    int bulk_active_chunk_end_ = 0;
+    bool bulk_slice_inflight_ = false;
     std::vector<int32_t> bulk_kv_slots_host_;
     int32_t bulk_kv_offs_[2]{0, 0};
     int32_t bulk_q_offs_[2]{0, 0};
@@ -441,6 +486,7 @@ private:
     void* vdh_ipc_ptrs_[4]{};
     void* tv_ipc_ptrs_[4]{};
     uint8_t* pfar_ipc_ptrs_[4]{};
+    uint8_t* bulk_pfar_ipc_ptrs_[4]{};
     // Per-bucket HIP Graph cache for bs=2..64 target verify + 5L DFlash (zero CPU launch overhead!)
     struct BatchGraphSlot {
         bool captured = false;

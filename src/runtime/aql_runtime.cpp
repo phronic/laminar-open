@@ -32,9 +32,14 @@ AqlRuntime::~AqlRuntime() {
     for (int g = 0; g < 4; ++g) {
         (void)hipSetDevice(g);
         if (fmha_v3_mod_[g]) (void)hipModuleUnload(fmha_v3_mod_[g]);
+        if (bulk_lt_ws_[g]) (void)hipFree(bulk_lt_ws_[g]);
         if (lt_ws_[g]) (void)hipFree(lt_ws_[g]);
         if (blaslt_[g]) hipblasLtDestroy(blaslt_[g]);
+        if (bulk_blas_[g]) rocblas_destroy_handle(bulk_blas_[g]);
         if (blas_[g]) rocblas_destroy_handle(blas_[g]);
+        if (bulk_comm_streams_[g]) (void)hipStreamDestroy(bulk_comm_streams_[g]);
+        if (bulk_streams_[g]) (void)hipStreamDestroy(bulk_streams_[g]);
+        if (exp_streams_[g]) (void)hipStreamDestroy(exp_streams_[g]);
         if (comm_streams_[g]) (void)hipStreamDestroy(comm_streams_[g]);
         if (streams_[g]) (void)hipStreamDestroy(streams_[g]);
     }
@@ -54,12 +59,20 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     for (int g = 0; g < 4; ++g) {
         (void)hipSetDevice(g);
         (void)hipFree(nullptr);
-        (void)hipStreamCreate(&streams_[g]);
-        (void)hipStreamCreate(&comm_streams_[g]);
+        int prio_lo = 0, prio_hi = 0;
+        (void)hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        (void)hipStreamCreateWithPriority(&streams_[g], hipStreamNonBlocking, prio_hi);
+        (void)hipStreamCreateWithPriority(&comm_streams_[g], hipStreamNonBlocking, prio_hi);
+        (void)hipStreamCreateWithPriority(&exp_streams_[g], hipStreamNonBlocking, prio_hi);
+        (void)hipStreamCreateWithPriority(&bulk_streams_[g], hipStreamNonBlocking, prio_lo);
+        (void)hipStreamCreateWithPriority(&bulk_comm_streams_[g], hipStreamNonBlocking, prio_lo);
         rocblas_create_handle(&blas_[g]);
         rocblas_set_stream(blas_[g], streams_[g]);
+        rocblas_create_handle(&bulk_blas_[g]);
+        rocblas_set_stream(bulk_blas_[g], bulk_streams_[g]);
         hipblasLtCreate(&blaslt_[g]);
         (void)hipMalloc(&lt_ws_[g], lt_ws_bytes_);
+        (void)hipMalloc(&bulk_lt_ws_[g], lt_ws_bytes_);
         for (int p = 0; p < 4; ++p) {
             if (p != g) (void)hipDeviceEnablePeerAccess(p, 0);
         }
@@ -379,7 +392,7 @@ int AqlRuntime::gemm_fp8_scaled_nt(
     int gpu, int M, int N, int K,
     const uint8_t* A_fp8, const float* scale_a,
     const uint8_t* B_fp8, const float* scale_b,
-    uint16_t* C_bf16, hipStream_t s) const {
+    uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws) const {
     if (gpu < 0 || gpu >= 4 || !blaslt_[gpu] || M <= 0 || N <= 0 || K <= 0) return -1;
     hipblasLtMatmulDesc_t desc = nullptr;
     hipblasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
@@ -421,9 +434,10 @@ int AqlRuntime::gemm_fp8_scaled_nt(
     if (!have_algo) {
         rc = -3;
     } else {
+        void* ws = (use_bulk_ws && bulk_lt_ws_[gpu]) ? bulk_lt_ws_[gpu] : lt_ws_[gpu];
         auto st_m = hipblasLtMatmul(
             blaslt_[gpu], desc, &alpha, B_fp8, layA, A_fp8, layB, &beta,
-            C_bf16, layC, C_bf16, layC, &algo, lt_ws_[gpu], lt_ws_bytes_, s);
+            C_bf16, layC, C_bf16, layC, &algo, ws, lt_ws_bytes_, s);
         if (st_m != HIPBLAS_STATUS_SUCCESS) rc = -4;
     }
     hipblasLtMatrixLayoutDestroy(layA);

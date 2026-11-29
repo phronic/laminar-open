@@ -628,6 +628,243 @@ void test_http_server_e2e() {
     std::printf("  [PASS] test_http_server_e2e (health, chat JSON, reasoning, tools, SSE, /tokenize, 400 validation, metrics)\n");
 }
 
+// Mock model verifying Mode 2 zero-save layer-sliced preemption AND chunked-prefill piggybacking onto decode!
+class MixedModeMockModel final : public ModelPackage {
+public:
+    MixedModeMockModel() { eos_.insert(0); }
+    std::string model_type() const override { return "mock_mixed"; }
+    int vocab_size() const override { return 256; }
+    const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+    bool supports_dflash() const override { return true; }
+    bool supports_piggyback() const override { return true; }
+    void load() override {}
+    std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
+        return std::make_unique<ThinkTagReasoningParser>();
+    }
+    std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
+        return std::make_unique<MiMoToolCallParser>();
+    }
+    std::vector<int32_t> encode_text(std::string_view text) const override {
+        std::vector<int32_t> ids;
+        for (unsigned char c : text) if (c != 0) ids.push_back(c);
+        return ids;
+    }
+    std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+        std::string s;
+        for (int32_t id : ids) if (id > 0 && id < 256) s.push_back(static_cast<char>(id));
+        return s;
+    }
+    PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override {
+        return {};
+    }
+    StepOutput prefill_chunk(GenerationRequest&, int, int, bool is_last, bool) override {
+        StepOutput o;
+        if (is_last) o.next_token_ids = {'A'};
+        return o;
+    }
+    std::pair<bool, StepOutput> prefill_chunk_sliced(
+        GenerationRequest& req, int chunk_start, int chunk_end, bool is_last, int max_layers) override {
+        ++sliced_calls;
+        last_slice_chunk_size = std::max(last_slice_chunk_size, chunk_end - chunk_start);
+        int next_l = std::min(48, req.prefill_layer_cursor + std::max(1, max_layers));
+        if (next_l < 48) {
+            req.prefill_layer_cursor = next_l;
+            return {false, StepOutput{}};
+        }
+        req.prefill_layer_cursor = 0;
+        StepOutput o;
+        if (is_last) {
+            o.next_token_ids = {'P'};
+            o.draft_next_tokens = {'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+        }
+        return {true, o};
+    }
+    StepOutput spec_decode_step(GenerationRequest&, int) override {
+        ++express_calls;
+        StepOutput o;
+        o.next_token_ids = {'E'};
+        o.used_aql_switch = true;
+        o.spec_steps_executed = 1;
+        o.draft_next_tokens = {'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+        return o;
+    }
+    std::unordered_map<std::string, StepOutput> spec_decode_batch(
+        const std::vector<GenerationRequest*>& reqs) override {
+        ++batch_decode_calls;
+        std::unordered_map<std::string, StepOutput> out;
+        for (auto* r : reqs) {
+            StepOutput o;
+            o.next_token_ids = {'D'};
+            o.used_aql_switch = true;
+            o.spec_steps_executed = 1;
+            o.draft_next_tokens = {'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+            out.emplace(r->request_id, std::move(o));
+        }
+        return out;
+    }
+    std::unordered_map<std::string, StepOutput> spec_decode_and_prefill_batch(
+        const std::vector<GenerationRequest*>& decode_reqs,
+        const std::vector<PiggybackPrefillItem>& prefill_items) override {
+        ++piggyback_calls;
+        for (const auto& it : prefill_items) {
+            piggyback_tokens += (it.chunk_end - it.chunk_start);
+        }
+        std::unordered_map<std::string, StepOutput> out;
+        for (auto* r : decode_reqs) {
+            StepOutput o;
+            o.next_token_ids = {'D'};
+            o.used_aql_switch = true;
+            o.spec_steps_executed = 1;
+            o.draft_next_tokens = {'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+            out.emplace(r->request_id, std::move(o));
+        }
+        for (const auto& it : prefill_items) {
+            StepOutput o;
+            if (it.is_last_chunk) {
+                o.next_token_ids = {'P'};
+                o.draft_next_tokens = {'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+            }
+            out.emplace(it.req->request_id, std::move(o));
+        }
+        return out;
+    }
+    std::unordered_map<std::string, StepOutput> decode_step(
+        const std::vector<GenerationRequest*>& reqs) override {
+        return spec_decode_batch(reqs);
+    }
+
+    std::atomic<int> sliced_calls{0};
+    std::atomic<int> express_calls{0};
+    std::atomic<int> batch_decode_calls{0};
+    std::atomic<int> piggyback_calls{0};
+    std::atomic<int> piggyback_tokens{0};
+    int last_slice_chunk_size = 0;
+
+private:
+    std::unordered_set<int32_t> eos_;
+};
+
+void test_mixed_mode2_and_piggyback_scheduler() {
+    // 1. Piggybacking test: 2 active decoders + 2 arriving medium prompts (700 tokens each -> chunked <=512)
+    {
+        LaminarConfig cfg;
+        cfg.kv_pool_tokens = 16384;
+        cfg.enable_prefix_cache = false;
+        cfg.enable_piggyback = true;
+        cfg.piggyback_max_tokens = 512;
+        cfg.piggyback_max_decode_seqs = 32;
+        cfg.prefill_slice_layers = 4;
+        cfg.mode2_prefill_chunk_size = 4096;
+        MixedModeMockModel model;
+        LaminarScheduler sched(cfg, model);
+        sched.start();
+
+        std::atomic<int> done_cnt{0};
+        auto make_req = [&](const std::string& id, int plen, int max_toks) {
+            auto r = std::make_shared<GenerationRequest>();
+            r->request_id = id;
+            r->prompt_token_ids.assign(static_cast<size_t>(plen), 65);
+            r->sampling.temperature = 0.0f;
+            r->sampling.max_tokens = max_toks;
+            r->parse_chat = false;
+            r->on_delta = [&](const EngineOutputDelta&, bool done) {
+                if (done) done_cnt.fetch_add(1);
+            };
+            return r;
+        };
+
+        // Start 2 decoders with enough tokens so they stay in decoding_ when pb0/pb1 arrive!
+        sched.submit(make_req("dec0", 32, 10000));
+        sched.submit(make_req("dec1", 32, 10000));
+        auto t_wait = std::chrono::steady_clock::now();
+        while (sched.snapshot_metrics().at("queue_decoding").as_int() < 2) {
+            assert(std::chrono::steady_clock::now() - t_wait < std::chrono::seconds(2));
+            std::this_thread::yield();
+        }
+        // Submit 2 medium arriving prompts (700 tokens each) -> must piggyback onto decode in <=512 chunks!
+        sched.submit(make_req("pb0", 700, 4));
+        sched.submit(make_req("pb1", 700, 4));
+
+        auto t0 = std::chrono::steady_clock::now();
+        while (done_cnt.load() < 2) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        sched.abort("dec0");
+        sched.abort("dec1");
+        while (done_cnt.load() < 4) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Json m = sched.snapshot_metrics();
+        sched.stop();
+        assert(model.piggyback_calls.load() >= 3);
+        assert(model.piggyback_tokens.load() == 1400);
+        assert(m.at("piggyback_steps_total").as_int() == model.piggyback_calls.load());
+        assert(m.at("piggyback_prefill_tokens_total").as_int() == 1400);
+        assert(m.at("requests_completed").as_int() == 2);
+    }
+
+    // 2. Mode 2 large prompt (8192 tokens) alongside solo greedy decode:
+    //    Must NOT downgrade into piggyback, must slice at mode2_prefill_chunk_size=4096 every 4 layers!
+    {
+        LaminarConfig cfg;
+        cfg.kv_pool_tokens = 16384;
+        cfg.enable_prefix_cache = false;
+        cfg.enable_piggyback = true;
+        cfg.piggyback_max_tokens = 512;
+        cfg.prefill_slice_layers = 4;
+        cfg.mode2_prefill_chunk_size = 4096;
+        MixedModeMockModel model;
+        LaminarScheduler sched(cfg, model);
+        sched.start();
+
+        std::atomic<int> done_cnt{0};
+        auto make_req = [&](const std::string& id, int plen, int max_toks) {
+            auto r = std::make_shared<GenerationRequest>();
+            r->request_id = id;
+            r->prompt_token_ids.assign(static_cast<size_t>(plen), 66);
+            r->sampling.temperature = 0.0f;
+            r->sampling.max_tokens = max_toks;
+            r->parse_chat = false;
+            r->on_delta = [&](const EngineOutputDelta&, bool done) {
+                if (done) done_cnt.fetch_add(1);
+            };
+            return r;
+        };
+
+        sched.submit(make_req("solo_dec", 32, 10000));
+        auto t_wait2 = std::chrono::steady_clock::now();
+        while (sched.snapshot_metrics().at("queue_decoding").as_int() < 1) {
+            assert(std::chrono::steady_clock::now() - t_wait2 < std::chrono::seconds(2));
+            std::this_thread::yield();
+        }
+        // Submit a 9600-token prompt (= 4096 + 4096 + 1408 tail) -> tail MUST finish cleanly via Mode 2 without livelocking!
+        sched.submit(make_req("bulk_10k", 9600, 4));
+
+        auto t0 = std::chrono::steady_clock::now();
+        while (done_cnt.load() < 1) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        sched.abort("solo_dec");
+        while (done_cnt.load() < 2) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Json m = sched.snapshot_metrics();
+        sched.stop();
+        // Three chunks (4096 + 4096 + 1408) x 12 slices (48/4) = 36 sliced calls, 0 piggyback calls!
+        assert(model.last_slice_chunk_size == 4096);
+        assert(model.sliced_calls.load() >= 36);
+        assert(model.piggyback_calls.load() == 0);
+        assert(model.express_calls.load() > 0);
+        assert(m.at("preemptions_total").as_int() > 0);
+        assert(m.at("requests_completed").as_int() == 1);
+    }
+    std::printf("  [PASS] test_mixed_mode2_and_piggyback_scheduler (4K/10K Mode 2 slicing + chunked piggyback accounting)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -638,6 +875,7 @@ int main() {
     test_hybrid_cpu_kv_and_tandem_state_and_swa();
     test_tokenizer_and_media();
     test_http_server_e2e();
+    test_mixed_mode2_and_piggyback_scheduler();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

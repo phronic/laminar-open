@@ -89,6 +89,8 @@ private:
     int64_t aql_burst_steps_total_ = 0;
     int64_t prefill_chunks_total_ = 0;
     int64_t preemptions_total_ = 0;
+    int64_t piggyback_steps_total_ = 0;
+    int64_t piggyback_prefill_tokens_total_ = 0;
     double last_decode_step_ms_ = 0.0;
     double last_prefill_chunk_ms_ = 0.0;
 };
