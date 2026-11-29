@@ -55,6 +55,10 @@ void print_usage() {
         "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 1)\n"
         "  --api-key <KEY>               Optional Bearer API key\n"
         "  --disable-dflash              Disable DFlash speculative AQL burst\n"
+        "  --adaptive-spec               Enable adaptive speculation length K(B) (default: enabled)\n"
+        "  --no-adaptive-spec            Disable adaptive speculation length (fixed block_size=8)\n"
+        "  --spec-block-size <MODE>      Override spec block size: auto | 3 | 4 | 5 | 6 | 8 | 16 (default: auto)\n"
+        "  --solo-m16-mode <MODE>        Solo M=16 mode: auto | off | direct16 | chained16 | tree16 (default: auto)\n"
         "  --disable-multimodal          Disable vision + audio encoders\n"
         "  --disable-vision              Disable vision encoder\n"
         "  --disable-audio               Disable audio encoder\n"
@@ -127,6 +131,28 @@ int main(int argc, char** argv) {
         else if (a == "--spec-burst-steps") cfg.spec_burst_steps = std::stoi(need_val("--spec-burst-steps"));
         else if (a == "--api-key") cfg.api_key = need_val("--api-key");
         else if (a == "--disable-dflash") cfg.enable_dflash = false;
+        else if (a == "--adaptive-spec") cfg.adaptive_spec = true;
+        else if (a == "--no-adaptive-spec") cfg.adaptive_spec = false;
+        else if (a == "--spec-block-size") {
+            std::string v = need_val("--spec-block-size");
+            if (v == "auto" || v == "0") {
+                cfg.spec_block_size = 0;
+            } else {
+                int bs = std::stoi(v);
+                if (bs != 3 && bs != 4 && bs != 5 && bs != 6 && bs != 8 && bs != 16) {
+                    std::fprintf(stderr, "Invalid --spec-block-size '%s' (expected auto|3|4|5|6|8|16)\n", v.c_str());
+                    return 2;
+                }
+                cfg.spec_block_size = bs;
+            }
+        } else if (a == "--solo-m16-mode") {
+            std::string v = need_val("--solo-m16-mode");
+            if (v != "auto" && v != "off" && v != "direct16" && v != "chained16" && v != "tree16") {
+                std::fprintf(stderr, "Invalid --solo-m16-mode '%s' (expected auto|off|direct16|chained16|tree16)\n", v.c_str());
+                return 2;
+            }
+            cfg.solo_m16_mode = v;
+        }
         else if (a == "--disable-multimodal") cfg.enable_multimodal = false;
         else if (a == "--disable-vision") cfg.enable_vision = false;
         else if (a == "--disable-audio") cfg.enable_audio = false;

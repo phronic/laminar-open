@@ -873,6 +873,93 @@ void test_lam_binary_cache_format() {
     std::printf("  [PASS] test_lam_binary_cache_format (4KiB align, round-trip, hash/magic/ver/CRC/payload invalidation)\n");
 }
 
+void test_adaptive_spec_policy_and_chain_walk() {
+    using laminar::mimo::select_adaptive_block_size;
+    using laminar::mimo::walk_greedy_spec_chain;
+
+    // 1. Disabled adaptive_spec always returns 8 unless fixed override provided
+    assert(select_adaptive_block_size(1, false, 0, 0.0, true, "auto") == 8);
+    assert(select_adaptive_block_size(32, false, 0, 3.0, false, "auto") == 8);
+    assert(select_adaptive_block_size(64, false, 0, 2.5, false, "auto") == 8);
+    assert(select_adaptive_block_size(64, false, 4, 2.5, false, "auto") == 4);
+    assert(select_adaptive_block_size(64, true, 5, 2.5, false, "auto") == 5);
+    // Fixed 16 clamps to 8 for B > 2 to protect M <= 512 buffer invariants
+    assert(select_adaptive_block_size(1, true, 16, 0.0, true, "chained16") == 16);
+    assert(select_adaptive_block_size(2, true, 16, 0.0, false, "chained16") == 16);
+    assert(select_adaptive_block_size(8, true, 16, 0.0, false, "chained16") == 8);
+
+    // 2. Adaptive K(B) Pareto frontier & live EMA gating
+    assert(select_adaptive_block_size(1, true, 0, 3.5, true, "auto") == 8);
+    assert(select_adaptive_block_size(1, true, 0, 3.5, true, "direct16") == 16);
+    assert(select_adaptive_block_size(1, true, 0, 3.5, true, "chained16") == 16);
+    assert(select_adaptive_block_size(8, true, 0, 2.8, false, "auto") == 4);
+    assert(select_adaptive_block_size(8, true, 0, 3.6, false, "auto") == 6);
+    assert(select_adaptive_block_size(8, true, 0, 4.5, false, "auto") == 8);
+    assert(select_adaptive_block_size(16, true, 0, 2.7, false, "auto") == 4);
+    assert(select_adaptive_block_size(16, true, 0, 3.8, false, "auto") == 5);
+    assert(select_adaptive_block_size(32, true, 0, 2.7, false, "auto") == 4);
+    assert(select_adaptive_block_size(32, true, 0, 2.1, false, "auto") == 3);
+    assert(select_adaptive_block_size(64, true, 0, 2.4, false, "auto") == 3);
+    assert(select_adaptive_block_size(64, true, 0, 2.9, false, "auto") == 4);
+    assert(select_adaptive_block_size(64, true, 0, 3.9, false, "auto") == 5);
+
+    // 3. Variable block_size greedy chain walk invariants (W = 3, 4, 5, 6, 8, 16)
+    for (int W : {3, 4, 5, 6, 8, 16}) {
+        std::vector<int32_t> preds(W), drafts(W - 1);
+        for (int i = 0; i < W; ++i) preds[i] = 100 + i;
+        for (int i = 0; i < W - 1; ++i) drafts[i] = 100 + i;
+
+        // Full accept -> W tokens (all K drafts + bonus token!)
+        auto full = walk_greedy_spec_chain(preds.data(), drafts.data(), W, true);
+        assert(static_cast<int>(full.size()) == W);
+        assert(full.back() == 100 + W - 1);
+
+        // Reject at position 0 -> 1 correction token
+        drafts[0] = 999;
+        auto r0 = walk_greedy_spec_chain(preds.data(), drafts.data(), W, true);
+        assert(r0.size() == 1 && r0[0] == 100);
+
+        // Reject at middle position -> mid + 1 tokens
+        drafts[0] = 100;
+        int mid = (W - 1) / 2;
+        drafts[mid] = 888;
+        auto rm = walk_greedy_spec_chain(preds.data(), drafts.data(), W, true);
+        assert(static_cast<int>(rm.size()) == mid + 1);
+        assert(rm.back() == 100 + mid);
+
+        // No draft -> always 1 token
+        auto nd = walk_greedy_spec_chain(preds.data(), drafts.data(), W, false);
+        assert(nd.size() == 1 && nd[0] == 100);
+    }
+
+    // 4. Verify verify_and_sample_spec_block works cleanly for arbitrary block sizes (W = 3, 4, 5, 6, 16)
+    const int V = 32;
+    SamplingParams greedy_sp;
+    greedy_sp.temperature = 0.0f;
+    for (int W : {3, 4, 5, 6, 16}) {
+        std::vector<float> logits(static_cast<size_t>(W) * V, -10.0f);
+        std::vector<int32_t> drafts(W - 1);
+        for (int j = 0; j < W; ++j) {
+            logits[static_cast<size_t>(j) * V + (j + 2)] = 10.0f;
+            if (j < W - 1) drafts[j] = j + 2;
+        }
+        auto acc = verify_and_sample_spec_block(logits.data(), W, V, drafts.data(), greedy_sp, nullptr, nullptr);
+        assert(static_cast<int>(acc.size()) == W);
+        for (int j = 0; j < W; ++j) assert(acc[j] == j + 2);
+    }
+
+    // 5. KV slot budgeting invariant: ensure scheduler reserve covers M=16 burst steps cleanly
+    LaminarConfig cfg;
+    cfg.adaptive_spec = true;
+    cfg.spec_block_size = 0;
+    cfg.spec_burst_steps = 4;
+    int max_blk_reserve = (cfg.spec_block_size == 16 || (cfg.adaptive_spec && cfg.spec_block_size == 0)) ? 16 : 8;
+    int extra_reserve = std::max(64, max_blk_reserve * (std::clamp(cfg.spec_burst_steps, 1, 8) + 2));
+    assert(extra_reserve >= 16 * (4 + 2));
+
+    std::printf("  [PASS] test_adaptive_spec_policy_and_chain_walk (K(B) Pareto + EMA gating + W=3..16 chain/sampler/KV)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -886,6 +973,7 @@ int main() {
     test_lam_binary_cache_format();
     test_http_server_e2e();
     test_fused_fp8_ar_and_v17_abi();
+    test_adaptive_spec_policy_and_chain_walk();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

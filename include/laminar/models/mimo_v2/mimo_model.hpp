@@ -26,6 +26,24 @@ std::string render_mimo_chat_template(
     bool enable_thinking,
     bool add_generation_prompt = true);
 
+/// Adaptive speculation length selector: chooses block_size = 1 + K in {4, 5, 6, 8, 16}
+/// given batch size B, config overrides, and live rolling acceptance EMA.
+int select_adaptive_block_size(
+    int batch_size,
+    bool adaptive_enabled,
+    int fixed_block_size,
+    double avg_accept_ema,
+    bool is_solo_aql,
+    const std::string& solo_m16_mode);
+
+/// Pure CPU greedy/chain verify walk for arbitrary block_size (1..16).
+/// Returns accepted tokens (1..block_size).
+std::vector<int32_t> walk_greedy_spec_chain(
+    const int32_t* pred_ids,
+    const int32_t* draft_cands,
+    int block_size,
+    bool has_draft);
+
 /// Modular MiMo-V2.6-Flash-RL C++20/HIP ModelPackage:
 /// - All 48 real layers (Layer 0 Dense FP8/BF16 + 47 MXFP4 MoE layers across 64 mmap shards)
 /// - All 5 real DFlash speculative draft layers + trained mask_embedding.pt
@@ -301,6 +319,13 @@ private:
         int32_t* df_kv_indptr = nullptr;
         int32_t* df_kv_indices = nullptr;
         int32_t* df_sel_idx = nullptr;
+        int64_t* draft_next_2 = nullptr;       // [8] stage-2 drafts for chained16
+        int64_t* block_ids_2 = nullptr;        // [8] stage-2 block_ids for chained16
+        int64_t* df_pos_2 = nullptr;           // [8]
+        int64_t* df_loc_2 = nullptr;           // [8]
+        int32_t* df_loc_i32_2 = nullptr;       // [8]
+        int32_t* df_qo_indptr = nullptr;       // [2] = {0, 8} for chained16 stage1/2 draft attn
+        int32_t* df_kv_indptr_2 = nullptr;     // [2] = {0, prefix_len + 7} for chained16 stage2
 
         // Dynamic prefill/decode staging buffers
         int64_t* dyn_tok_ids = nullptr;
@@ -415,9 +440,16 @@ private:
         const int32_t* pf_swa_prefix_dst_host = nullptr,
         int pf_swa_prefix_count = 0);
     void materialize_dflash_ctx_kv(int M, bool sync_after = true);
-    void capture_or_launch_verify_graph(int B, int head_mode);
-    void capture_or_launch_draft_graph(int B);
+    int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
+    void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
+    void capture_or_launch_draft_graph(int B, int draft_block_size);
     void run_dflash_draft_batch(
+        const std::vector<GenerationRequest*>& reqs,
+        const std::vector<int32_t>& bonus_tokens,
+        const std::vector<int>& new_prefix_lens,
+        int draft_block_size,
+        std::vector<std::vector<int32_t>>& out_drafts);
+    void run_dflash_draft_chained16_batch(
         const std::vector<GenerationRequest*>& reqs,
         const std::vector<int32_t>& bonus_tokens,
         const std::vector<int>& new_prefix_lens,
@@ -482,6 +514,9 @@ private:
     bool loaded_from_lam_cache_ = false;
     double weight_load_sec_ = 0.0;
     double lam_disk_gbs_ = 0.0;
+    int express_block_size_ = 8;
+    int express_mode_ = 0;  // 0=M8, 1=direct16, 2=chained16
+    double batch_accept_ema_ = 0.0;
     bool loaded_ = false;
 };
 

@@ -301,7 +301,9 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         req.first_token_at = std::chrono::steady_clock::now();
     }
 
-    req.pending_draft_tokens = (out.draft_next_tokens.size() == 7) ? out.draft_next_tokens : std::vector<int32_t>{};
+    req.pending_draft_tokens = (!out.draft_next_tokens.empty() && out.draft_next_tokens.size() <= 15)
+                                   ? out.draft_next_tokens
+                                   : std::vector<int32_t>{};
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -427,6 +429,7 @@ bool LaminarScheduler::step_once() {
     if (run_decode) {
         std::vector<std::shared_ptr<GenerationRequest>> reqs_sp;
         std::vector<GenerationRequest*> reqs_raw;
+        const int max_blk_reserve = (cfg_.spec_block_size == 16 || (cfg_.adaptive_spec && cfg_.spec_block_size == 0)) ? 16 : 8;
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (const auto& rid : decoding_) {
@@ -436,7 +439,7 @@ bool LaminarScheduler::step_once() {
                     reqs_raw.push_back(it->second.req.get());
                 }
             }
-            int extra_reserve = std::max(64, 8 * (std::clamp(cfg_.spec_burst_steps, 1, 8) + 2));
+            int extra_reserve = std::max(64, max_blk_reserve * (std::clamp(cfg_.spec_burst_steps, 1, 8) + 2));
             std::vector<GenerationRequest*> runnable_raw;
             runnable_raw.reserve(reqs_raw.size());
             for (auto* r : reqs_raw) {
@@ -473,7 +476,7 @@ bool LaminarScheduler::step_once() {
             int burst = std::clamp(cfg_.spec_burst_steps, 1, 4);
             if (has_prefill) burst = 1;  // Fine preemption cadence when bulk prefill is active
             int rem = req->sampling.max_tokens - static_cast<int>(req->output_token_ids.size());
-            if (rem <= 8) burst = 1;
+            if (rem <= max_blk_reserve) burst = 1;
             StepOutput out = model_.spec_decode_step(*req, burst);
             {
                 std::lock_guard<std::mutex> lk(mu_);

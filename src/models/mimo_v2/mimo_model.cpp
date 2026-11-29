@@ -176,6 +176,91 @@ std::string render_mimo_chat_template(
     return out;
 }
 
+int select_adaptive_block_size(
+    int batch_size,
+    bool adaptive_enabled,
+    int fixed_block_size,
+    double avg_accept_ema,
+    bool is_solo_aql,
+    const std::string& solo_m16_mode) {
+    if (fixed_block_size == 3 || fixed_block_size == 4 || fixed_block_size == 5 ||
+        fixed_block_size == 6 || fixed_block_size == 8 || fixed_block_size == 16) {
+        if (fixed_block_size == 16 && batch_size > 2) return 8;
+        return fixed_block_size;
+    }
+    if (!adaptive_enabled) return 8;
+
+    // Solo / ultra-low batch (bs=1..2):
+    // Live MI325X sweep shows trained block_size=8 is the fastest default (~790-906 tok/s @ ~4.0ms/step
+    // vs direct16 ~625 tok/s and chained16 ~620 tok/s because DFlash is trained for block_size=8 with
+    // loss_decay_gamma=7.0). Explicit --solo-m16-mode direct16|chained16 or --spec-block-size 16 still
+    // engages the full M=16 AQL + HIP-graph path!
+    if (batch_size <= 1) {
+        if (solo_m16_mode == "direct16" || solo_m16_mode == "chained16" || solo_m16_mode == "tree16") {
+            return 16;
+        }
+        (void)is_solo_aql;
+        return 8;
+    }
+    if (batch_size <= 2) {
+        return 8;
+    }
+    // Medium-batch (bs=3..8):
+    // Live MI325X Pareto sweep: block_size=4 beats 8 by +13% E2E at bs=8 (2281 vs 2021 tok/s),
+    // while high-acceptance repetitive/code streams (EMA >= 3.4) can promote to block_size=6 or 8!
+    if (batch_size <= 8) {
+        if (avg_accept_ema >= 4.2) return 8;
+        if (avg_accept_ema >= 3.4) return 6;
+        return 4;
+    }
+    // Batched bs=9..16:
+    // Live MI325X Pareto sweep: block_size=4 beats 8 by +14.3% E2E (3512 vs 3074 tok/s);
+    // promote to 5/6 if live rolling acceptance EMA is very high (>= 3.5 / >= 4.5).
+    if (batch_size <= 16) {
+        if (avg_accept_ema >= 4.5) return 6;
+        if (avg_accept_ema >= 3.5) return 5;
+        return 4;
+    }
+    // High-batch bs=17..32:
+    // Live MI325X Pareto sweep: block_size=4 delivers 5403 unif / 5010 div E2E (+10-12% over W=8)
+    // and 6277/5953 steady (+12% over W=8); shrink to 3 if EMA <= 2.3, promote to 5 if EMA >= 3.6.
+    if (batch_size <= 32) {
+        if (avg_accept_ema >= 3.6) return 5;
+        if (avg_accept_ema > 0.1 && avg_accept_ema <= 2.3) return 3;
+        return 4;
+    }
+    // Ultra-high-batch bs=33..64:
+    // Live MI325X Pareto sweep:
+    //   W=3: 7992 unif / 7503 div E2E, 9306/8805 steady (16.1ms/step!) — +27.9% over W=8!
+    //   W=4: 7654 unif / 7487 div E2E, 9178/9072 steady (18.5ms/step!), 8389 stoch steady (+21% over W=8!)
+    // Use W=4 as sweet spot when EMA >= 2.75 (wins diverse steady + stochastic steady!) and W=3 when EMA < 2.75!
+    // Promote to W=5 only on ultra-high-acceptance streams (EMA >= 3.7).
+    if (avg_accept_ema >= 3.7) return 5;
+    if (avg_accept_ema >= 2.75) return 4;
+    return 3;
+}
+
+std::vector<int32_t> walk_greedy_spec_chain(
+    const int32_t* pred_ids,
+    const int32_t* draft_cands,
+    int block_size,
+    bool has_draft) {
+    std::vector<int32_t> acc;
+    if (!pred_ids || block_size <= 0) return acc;
+    acc.reserve(static_cast<size_t>(block_size));
+    const int K = block_size - 1;
+    for (int j = 0; j < K; ++j) {
+        int32_t pred = pred_ids[j];
+        acc.push_back(pred);
+        if (!has_draft || !draft_cands || pred != draft_cands[j]) {
+            return acc;
+        }
+    }
+    // All K draft tokens matched -> append bonus token at position K!
+    acc.push_back(pred_ids[K]);
+    return acc;
+}
+
 MiMoV2ModelPackage::MiMoV2ModelPackage(const LaminarConfig& cfg, const Json& hf_config)
     : cfg_(cfg), hf_cfg_(hf_config) {
     namespace fs = std::filesystem;
@@ -1343,9 +1428,9 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.moe_xs_v14 = g_alloc<float>(16 * (H_DIM / 128), g.allocs);
         g.moe_inter_q_v14 = g_alloc<uint32_t>(16 * 8 * (MOE_INTER_TP4 / 4), g.allocs);
         g.moe_inter_s_v14 = g_alloc<float>(16 * 8 * (MOE_INTER_TP4 / 32), g.allocs);
-        g.moe_grp_exp = g_alloc<int32_t>(128, g.allocs);
-        g.moe_grp_cnt = g_alloc<int32_t>(128, g.allocs);
-        g.moe_grp_slots = g_alloc<int32_t>(128 * 16, g.allocs);
+        g.moe_grp_exp = g_alloc<int32_t>(256, g.allocs);
+        g.moe_grp_cnt = g_alloc<int32_t>(256, g.allocs);
+        g.moe_grp_slots = g_alloc<int32_t>(256 * 16, g.allocs);
         g.moe_num_grps = g_alloc<int32_t>(1, g.allocs);
         g.moe_xq_v17 = g_alloc<uint32_t>(static_cast<size_t>(ws_rows) * (H_DIM / 4), g.allocs);
         g.moe_xs_v17 = g_alloc<float>(static_cast<size_t>(ws_rows) * (H_DIM / 128), g.allocs);
@@ -1380,8 +1465,8 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.stoch_top_vals = g_alloc<float>(512 * 64, g.allocs);
         g.stoch_top_ids = g_alloc<int32_t>(512 * 64, g.allocs);
         g.stoch_stats = g_alloc<float>(512 * 4, g.allocs);
-        g.tv_hidden = g_alloc<uint16_t>(8 * H_DIM, g.allocs);
-        g.tv_pred_ids = g_alloc<int64_t>(8, g.allocs, true);
+        g.tv_hidden = g_alloc<uint16_t>(16 * H_DIM, g.allocs);
+        g.tv_pred_ids = g_alloc<int64_t>(16, g.allocs, true);
 
         // RoPE tables
         g.cs_full = g_alloc<uint16_t>(static_cast<size_t>(max_pos_) * 64, g.allocs);
@@ -1410,22 +1495,22 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.prefix_lens = g_alloc<int64_t>(1, g.allocs, true);
         g.new_seq_lens = g_alloc<int64_t>(1, g.allocs, true);
         g.accept_lens = g_alloc<int32_t>(1, g.allocs, true);
-        g.accept_index = g_alloc<int32_t>(8, g.allocs, true);
+        g.accept_index = g_alloc<int32_t>(16, g.allocs, true);
         g.bonus_tokens = g_alloc<int64_t>(1, g.allocs, true);
-        g.draft_ids = g_alloc<int64_t>(8, g.allocs, true);
-        g.cand_tokens = g_alloc<int64_t>(8, g.allocs, true);
-        g.block_ids = g_alloc<int64_t>(8, g.allocs, true);
-        g.draft_next = g_alloc<int64_t>(7, g.allocs, true);
-        g.positions = g_alloc<int64_t>(8, g.allocs, true);
-        g.locations = g_alloc<int64_t>(8, g.allocs, true);
-        g.locations_i32 = g_alloc<int32_t>(8, g.allocs, true);
-        g.swa_locations = g_alloc<int64_t>(8, g.allocs, true);
+        g.draft_ids = g_alloc<int64_t>(16, g.allocs, true);
+        g.cand_tokens = g_alloc<int64_t>(16, g.allocs, true);
+        g.block_ids = g_alloc<int64_t>(16, g.allocs, true);
+        g.draft_next = g_alloc<int64_t>(16, g.allocs, true);
+        g.positions = g_alloc<int64_t>(16, g.allocs, true);
+        g.locations = g_alloc<int64_t>(16, g.allocs, true);
+        g.locations_i32 = g_alloc<int32_t>(16, g.allocs, true);
+        g.swa_locations = g_alloc<int64_t>(16, g.allocs, true);
         g.swa_ring_base = g_alloc<int64_t>(1, g.allocs, true);
-        g.df_pos = g_alloc<int64_t>(8, g.allocs, true);
-        g.df_loc = g_alloc<int64_t>(8, g.allocs, true);
-        g.df_loc_i32 = g_alloc<int32_t>(8, g.allocs, true);
-        g.df_ctx_pos = g_alloc<int64_t>(8, g.allocs, true);
-        g.df_ctx_loc = g_alloc<int64_t>(8, g.allocs, true);
+        g.df_pos = g_alloc<int64_t>(16, g.allocs, true);
+        g.df_loc = g_alloc<int64_t>(16, g.allocs, true);
+        g.df_loc_i32 = g_alloc<int32_t>(16, g.allocs, true);
+        g.df_ctx_pos = g_alloc<int64_t>(16, g.allocs, true);
+        g.df_ctx_loc = g_alloc<int64_t>(16, g.allocs, true);
         g.qo_indptr = g_alloc<int32_t>(2, g.allocs, true);
         int32_t qo_init[2] = {0, 8};
         (void)hipMemcpyAsync(g.qo_indptr, qo_init, 8, hipMemcpyHostToDevice, st);
@@ -1436,11 +1521,19 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.win_kv_offsets = g_alloc<int32_t>(1, g.allocs, true);
         g.df_kv_indptr = g_alloc<int32_t>(2, g.allocs, true);
         g.df_kv_indices = g_alloc<int32_t>(max_pos_, g.allocs, true);
-        g.df_sel_idx = g_alloc<int32_t>(7, g.allocs);
-        int32_t sel_init[7] = {1, 2, 3, 4, 5, 6, 7};
+        g.df_sel_idx = g_alloc<int32_t>(15, g.allocs);
+        int32_t sel_init[15] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
         (void)hipMemcpyAsync(g.df_sel_idx, sel_init, sizeof(sel_init), hipMemcpyHostToDevice, st);
-
-        // Dynamic prefill/decode staging buffers
+        g.draft_next_2 = g_alloc<int64_t>(8, g.allocs, true);
+        g.block_ids_2 = g_alloc<int64_t>(8, g.allocs, true);
+        g.df_pos_2 = g_alloc<int64_t>(8, g.allocs, true);
+        g.df_loc_2 = g_alloc<int64_t>(8, g.allocs, true);
+        g.df_loc_i32_2 = g_alloc<int32_t>(8, g.allocs, true);
+        g.df_qo_indptr = g_alloc<int32_t>(2, g.allocs, true);
+        int32_t df_qo_init[2] = {0, 8};
+        (void)hipMemcpyAsync(g.df_qo_indptr, df_qo_init, 8, hipMemcpyHostToDevice, st);
+        g.df_kv_indptr_2 = g_alloc<int32_t>(2, g.allocs, true);
+        // Dynamic prefill/decode staging buffers (supports up to 16K prefill AND bs=64 decode!)
         g.dyn_tok_ids = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_pos = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
@@ -1475,7 +1568,7 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.df_qkv_tmp = g_alloc<uint16_t>(512ULL * 2560, g.allocs);
         g.df_q = g_alloc<uint16_t>(512ULL * 16 * 128, g.allocs);
         g.df_attn = g_alloc<uint16_t>(512ULL * 16 * 128, g.allocs);
-        g.out_hist = g_alloc<int64_t>(128 * 8, g.allocs, true);
+        g.out_hist = g_alloc<int64_t>(128 * 16, g.allocs, true);
         g.acc_hist = g_alloc<int32_t>(128, g.allocs, true);
         g.step_cnt = g_alloc<int32_t>(1, g.allocs, true);
 
@@ -2116,6 +2209,33 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
 
 void MiMoV2ModelPackage::build_express_aql_program() {
     aql_->reset_programs();
+    // Choose solo Express AQL mode:
+    //   mode 0 = standard M=8 (block_size=8, K=7)
+    //   mode 1 = direct16 (block_size=16, K=15, 1-pass DFlash with 15 MASK tokens)
+    //   mode 2 = chained16 (block_size=15, K=14, 2-step chained DFlash 7+7)
+    int solo_blk = select_adaptive_block_size(1, cfg_.adaptive_spec, cfg_.spec_block_size, 0.0, true, cfg_.solo_m16_mode);
+    if (solo_blk == 16) {
+        if (cfg_.solo_m16_mode == "direct16") {
+            express_mode_ = 1;
+            express_block_size_ = 16;
+        } else {
+            express_mode_ = 2;
+            express_block_size_ = 16;
+        }
+    } else {
+        express_mode_ = 0;
+        express_block_size_ = 8;
+    }
+    const int M_tgt = express_block_size_;
+    const bool is_m16 = (M_tgt > 8);
+    const int swa_n_slots = is_m16 ? ((M_tgt + 1) >> 1) : M_tgt;
+    const int full_m16_splits = 68;  // 68 * 4 = 272 WGs (saturates 304 CUs for M=15..16!)
+    const int df_m16_splits = 68;
+
+    std::fprintf(stderr, "[laminar] Building 4-GPU Express AQL program: mode=%s (M_tgt=%d, K=%d)\n",
+                 express_mode_ == 0 ? "M8" : (express_mode_ == 1 ? "direct16" : "chained16"),
+                 M_tgt, M_tgt - 1);
+
     for (int r = 0; r < 4; ++r) {
         auto& g = gpus_[r];
         auto add = [&](int kid, const auto& arg, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
@@ -2124,9 +2244,9 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                          rt::HSA_FENCE_NONE, rt::HSA_FENCE_AGENT);
         };
 
-        // 0) Embed gather [8, 4096]
-        rt::EmbedGatherArgs eg{g.cand_tokens, g.embed_w, g.resid_a, 8, H_DIM};
-        add(rt::K_GLUE_EMBED_GATHER, eg, 8, 1, 1, 256, 32);
+        // 0) Embed gather [M_tgt, 4096]
+        rt::EmbedGatherArgs eg{g.cand_tokens, g.embed_w, g.resid_a, M_tgt, H_DIM};
+        add(rt::K_GLUE_EMBED_GATHER, eg, static_cast<uint32_t>(M_tgt), 1, 1, 256, 32);
 
         // 1) Layer 0 (Full Attn + Dense MLP)
         const auto& l0 = g.layers[0];
@@ -2137,35 +2257,43 @@ void MiMoV2ModelPackage::build_express_aql_program() {
         mq0.wq_pack = l0.wq_p; mq0.sq = l0.sq; mq0.positions = g.positions; mq0.cos_sin_cache = g.cs_full;
         mq0.locations = g.locations; mq0.q_out = g.q_buf; mq0.k_cache = g.k_full[0]; mq0.v_cache = g.v_full[0];
         mq0.ctl = g.mq_ctl; mq0.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; mq0.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
-        mq0.rank = r; mq0.tp = 4; mq0.M = 8; mq0.num_q_heads = 16; mq0.num_kv_heads = 1;
+        mq0.rank = r; mq0.tp = 4; mq0.M = M_tgt; mq0.num_q_heads = 16; mq0.num_kv_heads = 1;
         mq0.skip_ar = 1; mq0.cos_sin_bf16 = 1; mq0.eps = EPS; mq0.v_scale = v_scale_;
         mq0.swa_mode = kv_fp8_ ? 2 : 0;
-        add(rt::K_MOEAR_QKV_FAST16_SKIPAR, mq0, 32 + 16 * 6 + 10, 1, 1, 1024, 304);
+        add(is_m16 ? rt::K_MOEAR_QKV_FAST16_M16_SKIPAR : rt::K_MOEAR_QKV_FAST16_SKIPAR,
+            mq0, 32 + 16 * 6 + 10, 1, 1, 1024, 304);
 
         rt::VerifyAttnParams va0{};
         va0.q = g.q_buf; va0.k_cache = g.k_full[0]; va0.v_cache = g.v_full[0];
         va0.qo_indptr = g.qo_indptr; va0.kv_indptr = g.kv_indptr; va0.kv_indices = g.kv_indices;
         va0.cache_loc = g.locations_i32; va0.out = g.attn_out; va0.part_o = g.va_part_o; va0.part_ml = g.va_part_ml;
         va0.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; va0.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
-        va0.bs = 1; va0.max_q_len = 8; va0.nq = 16; va0.nkv = 1; va0.sliding_window = -1; va0.num_splits = 152;
+        va0.bs = 1; va0.max_q_len = M_tgt; va0.nq = 16; va0.nkv = 1; va0.sliding_window = -1;
+        va0.num_splits = is_m16 ? full_m16_splits : 152;
         va0.append_extend_kv = 1; va0.d_qk = 192; va0.is_causal = 1; va0.sm_scale = SM_SCALE_TARGET;
         va0.kv_fp8 = kv_fp8_ ? 1 : 0;
-        va0.k_scale_val = 1.0f; va0.v_scale_val = 1.0f; va0.done_cnt = g.va_done_cnt;
-        add(kv_fp8_ ? rt::K_VERIFY_ATTN_FULL_BS1_1L_FP8 : rt::K_VERIFY_ATTN_FULL_BS1_1L, va0, 152 * 4, 1, 1, 256);
+        va0.k_scale_val = 1.0f; va0.v_scale_val = 1.0f; va0.done_cnt = is_m16 ? nullptr : g.va_done_cnt;
+        if (is_m16) {
+            add(rt::K_VERIFY_ATTN_FULL_M16_S1, va0, 1, 16 / 4, static_cast<uint32_t>(full_m16_splits), 256);
+            add(rt::K_VERIFY_ATTN_SPLIT_S2, va0, 1, 16, static_cast<uint32_t>(M_tgt * 2), 256);
+        } else {
+            add(kv_fp8_ ? rt::K_VERIFY_ATTN_FULL_BS1_1L_FP8 : rt::K_VERIFY_ATTN_FULL_BS1_1L, va0, 152 * 4, 1, 1, 256);
+        }
         rt::XgpuOParams xo0{};
         for (int p = 0; p < 4; ++p) xo0.ipc[p] = xo_ipc_ptrs_[p];
         xo0.attn_out = g.attn_out; xo0.w_pack = l0.wo_p; xo0.w_scale = l0.wo_s;
         xo0.resid = g.resid_b; xo0.gamma = l0.post_norm; xo0.res_out = g.resid_a; xo0.norm_out = g.norm_buf;
         xo0.ss_buf = g.xo_ss_buf; xo0.ss_tag = g.xo_ss_tag; xo0.ctl = g.xo_ctl;
-        xo0.rank = r; xo0.tp = 4; xo0.M = 8; xo0.eps = EPS;
-        add(rt::K_XGPU_O_FAST16_W8A16, xo0, 256 + 8, 1, 1, 512);
+        xo0.rank = r; xo0.tp = 4; xo0.M = M_tgt; xo0.eps = EPS;
+        add(is_m16 ? rt::K_XGPU_O_FAST16_W8A16_M16 : rt::K_XGPU_O_FAST16_W8A16,
+            xo0, static_cast<uint32_t>(256 + M_tgt), 1, 1, 512);
 
         rt::DenseMlpParams dm0{g.norm_buf, l0.w13_p, l0.s13, l0.w2_p, l0.s2,
-                               g.dm_xq, g.dm_xs, g.dm_inter, g.dm_aq, g.dm_as, g.dense_out, 8};
+                               g.dm_xq, g.dm_xs, g.dm_inter, g.dm_aq, g.dm_as, g.dense_out, M_tgt};
         add(rt::K_DENSE_GU_SILU, dm0, 256, 1, 1, 512, 96);
         add(rt::K_DENSE_DOWN, dm0, 256, 1, 1, 512, 96);
 
-        // 2) Layers 1..47 (39 SWA-128 + 8 Full-Attn, all 47 MXFP4 MoE via persistent_layer_m8!)
+        // 2) Layers 1..47 (39 SWA-128 + 8 Full-Attn, all 47 MXFP4 MoE via persistent_layer_m8 or m16!)
         for (int lid = 1; lid < NUM_LAYERS; ++lid) {
             const auto& lw = g.layers[lid];
             const bool prev_dense = (lid == 1);
@@ -2182,15 +2310,17 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 mq.locations = swa_ring_pool_ ? g.swa_locations : g.locations;
                 mq.q_out = g.q_buf; mq.k_cache = g.k_swa[si]; mq.v_cache = g.v_swa[si];
                 mq.ctl = g.mq_ctl; mq.k_stride0 = NKV_SWA_TP4 * HEAD_DIM; mq.v_stride0 = NKV_SWA_TP4 * V_HEAD_DIM;
-                mq.rank = r; mq.tp = 4; mq.M = 8; mq.num_q_heads = 16; mq.num_kv_heads = 2;
+                mq.rank = r; mq.tp = 4; mq.M = M_tgt; mq.num_q_heads = 16; mq.num_kv_heads = 2;
                 mq.skip_ar = 0; mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
                 mq.swa_out = g.attn_out; mq.swa_qo_indptr = g.qo_indptr; mq.swa_kv_indptr = g.win_kv_indptr;
                 mq.swa_kv_indices = g.win_kv_indices; mq.swa_sinks = lw.sink;
-                mq.swa_bs = 1; mq.swa_max_q_len = 8; mq.swa_window = 128; mq.swa_sink_bf16 = 1;
+                mq.swa_bs = 1; mq.swa_max_q_len = M_tgt; mq.swa_window = 128; mq.swa_sink_bf16 = 1;
                 mq.swa_append_extend_kv = 1; mq.swa_sm_scale = SM_SCALE_TARGET;
                 mq.swa_mode = 1 | (kv_fp8_ ? 2 : 0);
-                add(prev_dense ? rt::K_MOEAR_QKV_SWA_AR_NOID : rt::K_MOEAR_QKV_SWA_AR_IDS,
-                    mq, 32 + 16 * 6 + 2 * 10 + 16 * 8, 1, 1, 1024, 304);
+                int swa_kid = is_m16
+                                  ? (prev_dense ? rt::K_MOEAR_QKV_SWA_M16_AR_NOID : rt::K_MOEAR_QKV_SWA_M16_AR_IDS)
+                                  : (prev_dense ? rt::K_MOEAR_QKV_SWA_AR_NOID : rt::K_MOEAR_QKV_SWA_AR_IDS);
+                add(swa_kid, mq, static_cast<uint32_t>(32 + 16 * 6 + 2 * 10 + 16 * swa_n_slots), 1, 1, 1024, 304);
             } else {
                 int fi = full_layer_map_[lid];
                 rt::MoearQkvParams mq{};
@@ -2200,25 +2330,32 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 mq.wq_pack = lw.wq_p; mq.sq = lw.sq; mq.positions = g.positions; mq.cos_sin_cache = g.cs_full;
                 mq.locations = g.locations; mq.q_out = g.q_buf; mq.k_cache = g.k_full[fi]; mq.v_cache = g.v_full[fi];
                 mq.ctl = g.mq_ctl; mq.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; mq.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
-                mq.rank = r; mq.tp = 4; mq.M = 8; mq.num_q_heads = 16; mq.num_kv_heads = 1;
+                mq.rank = r; mq.tp = 4; mq.M = M_tgt; mq.num_q_heads = 16; mq.num_kv_heads = 1;
                 mq.skip_ar = 0; mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
                 mq.swa_mode = kv_fp8_ ? 2 : 0;
-                add(rt::K_MOEAR_QKV_FAST16_AR_IDS, mq, 32 + 16 * 6 + 10, 1, 1, 1024, 304);
+                add(is_m16 ? rt::K_MOEAR_QKV_FAST16_M16_AR_IDS : rt::K_MOEAR_QKV_FAST16_AR_IDS,
+                    mq, 32 + 16 * 6 + 10, 1, 1, 1024, 304);
 
                 rt::VerifyAttnParams va{};
                 va.q = g.q_buf; va.k_cache = g.k_full[fi]; va.v_cache = g.v_full[fi];
                 va.qo_indptr = g.qo_indptr; va.kv_indptr = g.kv_indptr; va.kv_indices = g.kv_indices;
                 va.cache_loc = g.locations_i32; va.out = g.attn_out; va.part_o = g.va_part_o; va.part_ml = g.va_part_ml;
                 va.k_stride0 = NKV_FULL_TP4 * HEAD_DIM; va.v_stride0 = NKV_FULL_TP4 * V_HEAD_DIM;
-                va.bs = 1; va.max_q_len = 8; va.nq = 16; va.nkv = 1; va.sliding_window = -1; va.num_splits = 152;
+                va.bs = 1; va.max_q_len = M_tgt; va.nq = 16; va.nkv = 1; va.sliding_window = -1;
+                va.num_splits = is_m16 ? full_m16_splits : 152;
                 va.append_extend_kv = 1; va.d_qk = 192; va.is_causal = 1; va.sm_scale = SM_SCALE_TARGET;
                 va.kv_fp8 = kv_fp8_ ? 1 : 0;
-                va.k_scale_val = 1.0f; va.v_scale_val = 1.0f; va.done_cnt = g.va_done_cnt;
-                add(kv_fp8_ ? rt::K_VERIFY_ATTN_FULL_BS1_1L_FP8 : rt::K_VERIFY_ATTN_FULL_BS1_1L, va, 152 * 4, 1, 1, 256);
+                va.k_scale_val = 1.0f; va.v_scale_val = 1.0f; va.done_cnt = is_m16 ? nullptr : g.va_done_cnt;
+                if (is_m16) {
+                    add(rt::K_VERIFY_ATTN_FULL_M16_S1, va, 1, 16 / 4, static_cast<uint32_t>(full_m16_splits), 256);
+                    add(rt::K_VERIFY_ATTN_SPLIT_S2, va, 1, 16, static_cast<uint32_t>(M_tgt * 2), 256);
+                } else {
+                    add(kv_fp8_ ? rt::K_VERIFY_ATTN_FULL_BS1_1L_FP8 : rt::K_VERIFY_ATTN_FULL_BS1_1L, va, 152 * 4, 1, 1, 256);
+                }
             }
             if (int slot = aux_slot_for_layer(lid - 1); slot >= 0) {
-                rt::AuxCaptureArgs ac{g.resid_b, g.aux_cat, slot, 8};
-                add(rt::K_GLUE_AUX_CAPTURE, ac, 8, 1, 1, 256, 24, false);
+                rt::AuxCaptureArgs ac{g.resid_b, g.aux_cat, slot, M_tgt};
+                add(rt::K_GLUE_AUX_CAPTURE, ac, static_cast<uint32_t>(M_tgt), 1, 1, 256, 24, false);
             }
 
             rt::PersistentLayerArgs pla{};
@@ -2234,28 +2371,28 @@ void MiMoV2ModelPackage::build_express_aql_program() {
             pla.p.inter_q = g.moe_inter_q_v14; pla.p.inter_s = g.moe_inter_s_v14;
             pla.p.down = g.moe_down_buf; pla.p.grp_exp = g.moe_grp_exp; pla.p.grp_cnt = g.moe_grp_cnt;
             pla.p.grp_slots = g.moe_grp_slots; pla.p.num_grps = g.moe_num_grps; pla.p.pflags = g.pflags;
-            pla.p.rank = r; pla.p.tp = 4; pla.p.M = 8; pla.p.eps = EPS; pla.p.router_packed = 1;
+            pla.p.rank = r; pla.p.tp = 4; pla.p.M = M_tgt; pla.p.eps = EPS; pla.p.router_packed = 1;
             pla.total_wgs = 608;
-            add(rt::K_PERSISTENT_LAYER_M8, pla, 608, 1, 1, 512);
+            add(is_m16 ? rt::K_PERSISTENT_LAYER_M16 : rt::K_PERSISTENT_LAYER_M8, pla, 608, 1, 1, 512);
         }
 
         // Final L47 topk_reduce + 4-GPU AID-localized TP4 AR + aux slot 4 capture
-        rt::TopkReduceArgs tr47{g.moe_down_buf, g.moe_ids, g.dense_out, 8};
-        add(rt::K_TP4_V17_TOPK_VEC, tr47, 2, 8, 1, 256);
+        rt::TopkReduceArgs tr47{g.moe_down_buf, g.moe_ids, g.dense_out, M_tgt};
+        add(rt::K_TP4_V17_TOPK_VEC, tr47, 2, static_cast<uint32_t>(M_tgt), 1, 256);
 
         rt::Ep4Params ar47{};
-        ar47.rank = r; ar47.M_local = 8; ar47.epoch = 0; ar47.routing_mode = 0;
+        ar47.rank = r; ar47.M_local = M_tgt; ar47.epoch = 0; ar47.routing_mode = 0;
         std::memcpy(ar47.xcc_peer_map, aql_->xcc_peer_map(r), sizeof(ar47.xcc_peer_map));
         ar47.ep_y_in = g.dense_out; ar47.y_local_out = g.norm_buf;
         std::memcpy(ar47.ipc, aql_->ep4_ipcs(), sizeof(ar47.ipc));
         add(rt::K_XGMI_TP4_AR_BF16, ar47, 64, 1, 1, 256, 464);
 
-        // 3) Exact 72us BF16 MFMA Target Verify LM-Head (also updates g.resid_a += g.norm_buf for exact aux slot 4!)
-        rt::AddRmsNormArgs fn_arg{g.norm_buf, g.resid_a, g.final_norm, g.tv_hidden, 8, EPS};
-        add(rt::K_GLUE_ADD_RMSNORM, fn_arg, 8, 1, 1, 256, 40);
+        // 3) Exact BF16 MFMA Target Verify LM-Head (MT=1 handles bs=1..16!)
+        rt::AddRmsNormArgs fn_arg{g.norm_buf, g.resid_a, g.final_norm, g.tv_hidden, M_tgt, EPS};
+        add(rt::K_GLUE_ADD_RMSNORM, fn_arg, static_cast<uint32_t>(M_tgt), 1, 1, 256, 40);
 
-        rt::AuxCaptureArgs ac4{g.resid_a, g.aux_cat, 4, 8};
-        add(rt::K_GLUE_AUX_CAPTURE, ac4, 8, 1, 1, 256, 24, false);
+        rt::AuxCaptureArgs ac4{g.resid_a, g.aux_cat, 4, M_tgt};
+        add(rt::K_GLUE_AUX_CAPTURE, ac4, static_cast<uint32_t>(M_tgt), 1, 1, 256, 24, false);
 
         rt::DraftHeadParams vhp{};
         for (int p = 0; p < 4; ++p) vhp.ipc[p] = vdh_ipc_ptrs_[p];
@@ -2263,38 +2400,28 @@ void MiMoV2ModelPackage::build_express_aql_program() {
         vhp.w_pack = g.lm_bf16_pack; vhp.w_scale = nullptr;
         vhp.part = g.vdh_part; vhp.topk_index = g.tv_pred_ids; vhp.ctl = g.vdh_ctl;
         vhp.shard_rows = g.shard_rows; vhp.nvb = g.nvb; vhp.nvalid = g.shard_rows;
-        vhp.rank = r; vhp.tp = 4; vhp.bs = 8; vhp.topk = 1;
+        vhp.rank = r; vhp.tp = 4; vhp.bs = M_tgt; vhp.topk = 1;
         add(rt::K_DRAFT_HEAD_BF16_M8, vhp, 1216, 1, 1, 256);
-        // 4) Autonomous GPU greedy chain walk + step advance (zero CPU sync!)
+
+        // 4) Autonomous GPU greedy chain walk + step advance (supports M=1..16!)
         rt::VerifyAdvanceArgs va_adv{
             g.cand_tokens, g.tv_pred_ids, g.prefix_lens, g.new_seq_lens,
             g.accept_lens, g.bonus_tokens, g.draft_ids, g.out_hist, g.acc_hist, g.step_cnt,
-            g.req_to_token, g.df_ctx_pos, g.df_ctx_loc, max_pos_, 8};
+            g.req_to_token, g.df_ctx_pos, g.df_ctx_loc, max_pos_, M_tgt};
         add(rt::K_GLUE_VERIFY_ADVANCE, va_adv, 1, 1, 1, 64);
 
         // 5) 5-Layer DFlash Speculative Draft (100% GPU-resident!)
         if (has_dflash_) {
-            int pre_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
-            rt::DflashPreDraftParams prep{};
-            prep.bonus_tokens = g.bonus_tokens; prep.prefix_lens = g.prefix_lens;
-            prep.req_pool_indices = g.req_pool_idx; prep.req_to_token = g.req_to_token;
-            prep.embed_weight = g.embed_w; prep.block_ids_out = g.block_ids;
-            prep.positions_out = g.df_pos; prep.cache_loc_out = g.df_loc;
-            prep.g_out_cache_loc = g.df_loc_i32; prep.g_input_embeds = g.df_emb;
-            prep.qo_indptr = g.qo_indptr; prep.kv_indptr = g.df_kv_indptr; prep.kv_indices = g.df_kv_indices;
-            prep.req_to_token_stride = max_pos_; prep.req_to_token_width = max_pos_;
-            prep.mask_token_id = MASK_TOKEN_ID; prep.bs = 1; prep.block_size = 8; prep.hidden_size = H_DIM;
-            prep.full_wgs_per_req = 1; prep.flags = pre_flags;
-            add(rt::K_DFLASH_PRE_SETUP, prep, 1 + 8 + 1, 1, 1, 256);
-
+            // 5a) Materialize target context KV for accepted rows [0..M_tgt) (unaccepted rows have loc=-1 -> skipped!)
             rt::XgpuOParams fcp{};
             for (int p = 0; p < 4; ++p) fcp.ipc[p] = xo_ipc_ptrs_[p];
             fcp.attn_out = g.aux_cat; fcp.w_pack = g.df_fc_p; fcp.gamma = g.df_hnorm;
             fcp.norm_out = g.df_ctx_h; fcp.ss_buf = g.xo_ss_buf; fcp.ss_tag = g.xo_ss_tag; fcp.ctl = g.xo_ctl;
-            fcp.rank = r; fcp.tp = 4; fcp.M = 8; fcp.eps = EPS;
-            add(rt::K_XGPU_O_FC5120, fcp, 272, 1, 1, 256);
+            fcp.rank = r; fcp.tp = 4; fcp.M = M_tgt; fcp.eps = EPS;
+            add(is_m16 ? rt::K_XGPU_O_FC5120_M16 : rt::K_XGPU_O_FC5120,
+                fcp, is_m16 ? 288u : 272u, 1, 1, 256);
 
-            rt::DraftLinearK4096Args lka{g.df_ctx_h, g.df_flat_kv_p, g.df_flat_kv, 8, 2560};
+            rt::DraftLinearK4096Args lka{g.df_ctx_h, g.df_flat_kv_p, g.df_flat_kv, M_tgt, 2560};
             add(rt::K_DRAFT_LINEAR_K4096, lka, 2560 / 16, 1, 1, 512);
 
             rt::DraftCtxKvArgs dck{};
@@ -2306,92 +2433,169 @@ void MiMoV2ModelPackage::build_express_aql_program() {
             }
             dck.cos_sin_cache = g.cs_swa; dck.positions = g.df_ctx_pos; dck.kv_loc = g.df_ctx_loc;
             dck.k_stride_tok = 2 * 128; dck.v_stride_tok = 2 * 128;
-            dck.M = 8; dck.nkv = 2; dck.rotary_dim = 64; dck.eps = EPS; dck.v_scale = DFLASH_V_SCALE; dck.bf16_table = 1;
-            add(rt::K_GLUE_DRAFT_CTX_KV, dck, 8 * 5 * 2, 1, 1, 128);
+            dck.M = M_tgt; dck.nkv = 2; dck.rotary_dim = 64; dck.eps = EPS; dck.v_scale = DFLASH_V_SCALE; dck.bf16_table = 1;
+            add(rt::K_GLUE_DRAFT_CTX_KV, dck, static_cast<uint32_t>(M_tgt * 5 * 2), 1, 1, 128);
 
-            rt::DraftNormArgs dn0{g.df_emb, g.df_layers[0].in_norm, g.df_h, 8, EPS};
-            add(rt::K_GLUE_RMSNORM, dn0, 8, 1, 1, 256, 32);
+            auto emit_5l_dflash_pass = [&](int df_M, int32_t* qo_ptr, int32_t* kv_ind_ptr,
+                                           int64_t* pos_ptr, int64_t* loc_ptr, int32_t* loc32_ptr,
+                                           int64_t* out_next_ptr) {
+                const bool df_is_m16 = (df_M > 8);
+                rt::DraftNormArgs dn0{g.df_emb, g.df_layers[0].in_norm, g.df_h, df_M, EPS};
+                add(rt::K_GLUE_RMSNORM, dn0, static_cast<uint32_t>(df_M), 1, 1, 256, 32);
 
-            uint16_t* df_res_cur = g.df_emb;
-            uint16_t* df_res_alt = g.df_res;
-            for (int di = 0; di < 5; ++di) {
-                const auto& dl = g.df_layers[di];
-                rt::DraftQkvArgs dqkv{};
-                dqkv.x = g.df_h; dqkv.w_pack = dl.qkv_p; dqkv.q_weight = dl.q_norm; dqkv.k_weight = dl.k_norm;
-                dqkv.cos_sin_cache = g.cs_swa; dqkv.positions = g.df_pos; dqkv.kv_loc = g.df_loc;
-                dqkv.q_out = g.df_q; dqkv.k_cache = g.df_k[di]; dqkv.v_cache = g.df_v[di];
-                dqkv.head_buf = g.xo_qkv_head_buf; dqkv.cnt = g.xo_qkv_cnt;
-                dqkv.M = 8; dqkv.NHQ = 16; dqkv.NHK = 2; dqkv.rotary_dim = 64; dqkv.eps = EPS;
-                dqkv.q_stride_tok = 16 * 128; dqkv.q_stride_head = 128;
-                dqkv.k_stride_tok = 2 * 128; dqkv.k_stride_head = 128;
-                dqkv.v_stride_tok = 2 * 128; dqkv.v_stride_head = 128;
-                dqkv.bf16_table = 1; dqkv.pos_i64 = 1; dqkv.loc_i64 = 1;
-                add(rt::K_DRAFT_QKV_ROPE_KV, dqkv, (16 + 4) * 8, 1, 1, 512);
+                uint16_t* df_res_cur = g.df_emb;
+                uint16_t* df_res_alt = g.df_res;
+                for (int di = 0; di < 5; ++di) {
+                    const auto& dl = g.df_layers[di];
+                    rt::DraftQkvArgs dqkv{};
+                    dqkv.x = g.df_h; dqkv.w_pack = dl.qkv_p; dqkv.q_weight = dl.q_norm; dqkv.k_weight = dl.k_norm;
+                    dqkv.cos_sin_cache = g.cs_swa; dqkv.positions = pos_ptr; dqkv.kv_loc = loc_ptr;
+                    dqkv.q_out = g.df_q; dqkv.k_cache = g.df_k[di]; dqkv.v_cache = g.df_v[di];
+                    dqkv.head_buf = g.xo_qkv_head_buf; dqkv.cnt = g.xo_qkv_cnt;
+                    dqkv.M = df_M; dqkv.NHQ = 16; dqkv.NHK = 2; dqkv.rotary_dim = 64; dqkv.eps = EPS;
+                    dqkv.q_stride_tok = 16 * 128; dqkv.q_stride_head = 128;
+                    dqkv.k_stride_tok = 2 * 128; dqkv.k_stride_head = 128;
+                    dqkv.v_stride_tok = 2 * 128; dqkv.v_stride_head = 128;
+                    dqkv.bf16_table = 1; dqkv.pos_i64 = 1; dqkv.loc_i64 = 1;
+                    add(rt::K_DRAFT_QKV_ROPE_KV, dqkv, (16 + 4) * 8, 1, 1, 512);
 
-                rt::VerifyAttnParams dva{};
-                dva.q = g.df_q; dva.k_cache = g.df_k[di]; dva.v_cache = g.df_v[di];
-                dva.qo_indptr = g.qo_indptr; dva.kv_indptr = g.df_kv_indptr; dva.kv_indices = g.df_kv_indices;
-                dva.cache_loc = g.df_loc_i32; dva.sinks = dl.sink; dva.out = g.df_attn;
-                dva.part_o = g.va_part_o; dva.part_ml = g.va_part_ml;
-                dva.k_stride0 = 2 * 128; dva.v_stride0 = 2 * 128;
-                dva.bs = 1; dva.max_q_len = 8; dva.nq = 16; dva.nkv = 2; dva.sliding_window = -1; dva.num_splits = 33;
-                dva.sink_bf16 = 1; dva.append_extend_kv = 1; dva.d_qk = 128; dva.is_causal = 0;
-                dva.sm_scale = SM_SCALE_DFLASH; dva.k_scale_val = 1.0f; dva.v_scale_val = 1.0f; dva.done_cnt = g.va_done_cnt;
-                add(rt::K_VERIFY_ATTN_DFLASH_1L, dva, 33 * 8, 1, 1, 128);
+                    rt::VerifyAttnParams dva{};
+                    dva.q = g.df_q; dva.k_cache = g.df_k[di]; dva.v_cache = g.df_v[di];
+                    dva.qo_indptr = qo_ptr; dva.kv_indptr = kv_ind_ptr; dva.kv_indices = g.df_kv_indices;
+                    dva.cache_loc = loc32_ptr; dva.sinks = dl.sink; dva.out = g.df_attn;
+                    dva.part_o = g.va_part_o; dva.part_ml = g.va_part_ml;
+                    dva.k_stride0 = 2 * 128; dva.v_stride0 = 2 * 128;
+                    dva.bs = 1; dva.max_q_len = df_M; dva.nq = 16; dva.nkv = 2; dva.sliding_window = -1;
+                    dva.num_splits = df_is_m16 ? df_m16_splits : 33;
+                    dva.sink_bf16 = 1; dva.append_extend_kv = 1; dva.d_qk = 128; dva.is_causal = 0;
+                    dva.sm_scale = SM_SCALE_DFLASH; dva.k_scale_val = 1.0f; dva.v_scale_val = 1.0f;
+                    dva.done_cnt = df_is_m16 ? nullptr : g.va_done_cnt;
+                    if (df_is_m16) {
+                        add(rt::K_VERIFY_ATTN_DFLASH_M16_S1, dva, 1, 16 / 4, static_cast<uint32_t>(df_m16_splits), 256);
+                        add(rt::K_VERIFY_ATTN_SPLIT_S2, dva, 1, 16, static_cast<uint32_t>(df_M * 2), 256);
+                    } else {
+                        add(rt::K_VERIFY_ATTN_DFLASH_1L, dva, 33 * 8, 1, 1, 128);
+                    }
 
-                rt::XgpuOParams dxo{};
-                for (int p = 0; p < 4; ++p) dxo.ipc[p] = xo_ipc_ptrs_[p];
-                dxo.attn_out = g.df_attn; dxo.w_pack = dl.o_p; dxo.w_scale = dl.o_s;
-                dxo.resid = df_res_cur; dxo.gamma = dl.post_norm; dxo.res_out = df_res_alt; dxo.norm_out = g.df_h;
-                dxo.ss_buf = g.xo_ss_buf; dxo.ss_tag = g.xo_ss_tag; dxo.ctl = g.xo_ctl;
-                dxo.rank = r; dxo.tp = 4; dxo.M = 8; dxo.eps = EPS;
-                add(rt::K_XGPU_O_FAST16_W8A16, dxo, 256 + 8, 1, 1, 512);
+                    rt::XgpuOParams dxo{};
+                    for (int p = 0; p < 4; ++p) dxo.ipc[p] = xo_ipc_ptrs_[p];
+                    dxo.attn_out = g.df_attn; dxo.w_pack = dl.o_p; dxo.w_scale = dl.o_s;
+                    dxo.resid = df_res_cur; dxo.gamma = dl.post_norm; dxo.res_out = df_res_alt; dxo.norm_out = g.df_h;
+                    dxo.ss_buf = g.xo_ss_buf; dxo.ss_tag = g.xo_ss_tag; dxo.ctl = g.xo_ctl;
+                    dxo.rank = r; dxo.tp = 4; dxo.M = df_M; dxo.eps = EPS;
+                    add(df_is_m16 ? rt::K_XGPU_O_FAST16_W8A16_M16 : rt::K_XGPU_O_FAST16_W8A16,
+                        dxo, static_cast<uint32_t>(256 + df_M), 1, 1, 512);
 
-                bool has_next = (di < 4);
-                rt::DraftMlpFp8Params dfm{};
-                for (int p = 0; p < 4; ++p) dfm.ipc[p] = xo_ipc_ptrs_[p];
-                dfm.x = g.df_h; dfm.w13_pack = dl.w13_p; dfm.s13 = dl.s13; dfm.w2_pack = dl.w2_p; dfm.s2 = dl.s2;
-                dfm.resid = df_res_alt; dfm.gamma = has_next ? g.df_layers[di + 1].in_norm : nullptr;
-                dfm.res_out = df_res_cur; dfm.norm_out = has_next ? g.df_h : nullptr;
-                dfm.xq = g.dfm_xq; dfm.xs = g.dfm_xs; dfm.inter = g.dfm_inter; dfm.aq = g.dfm_aq; dfm.as_ = g.dfm_as;
-                dfm.rdy_x = g.dfm_rdy_x; dfm.rdy_inter = g.dfm_rdy_inter; dfm.rdy_a = g.dfm_rdy_a;
-                dfm.ss_buf = g.xo_ss_buf; dfm.ss_tag = g.xo_ss_tag; dfm.ctl = g.xo_ctl;
-                dfm.rank = r; dfm.tp = 4; dfm.M = 8; dfm.eps = EPS;
-                add(has_next ? rt::K_DRAFT_MLP_1L_NORM : rt::K_DRAFT_MLP_1L_NONORM, dfm, 256 + 8, 1, 1, 512);
+                    bool has_next = (di < 4);
+                    rt::DraftMlpFp8Params dfm{};
+                    for (int p = 0; p < 4; ++p) dfm.ipc[p] = xo_ipc_ptrs_[p];
+                    dfm.x = g.df_h; dfm.w13_pack = dl.w13_p; dfm.s13 = dl.s13; dfm.w2_pack = dl.w2_p; dfm.s2 = dl.s2;
+                    dfm.resid = df_res_alt; dfm.gamma = has_next ? g.df_layers[di + 1].in_norm : nullptr;
+                    dfm.res_out = df_res_cur; dfm.norm_out = has_next ? g.df_h : nullptr;
+                    dfm.xq = g.dfm_xq; dfm.xs = g.dfm_xs; dfm.inter = g.dfm_inter; dfm.aq = g.dfm_aq; dfm.as_ = g.dfm_as;
+                    dfm.rdy_x = g.dfm_rdy_x; dfm.rdy_inter = g.dfm_rdy_inter; dfm.rdy_a = g.dfm_rdy_a;
+                    dfm.ss_buf = g.xo_ss_buf; dfm.ss_tag = g.xo_ss_tag; dfm.ctl = g.xo_ctl;
+                    dfm.rank = r; dfm.tp = 4; dfm.M = df_M; dfm.eps = EPS;
+                    int mlp_kid = df_is_m16
+                                      ? (has_next ? rt::K_DRAFT_MLP_1L_M16_NORM : rt::K_DRAFT_MLP_1L_M16_NONORM)
+                                      : (has_next ? rt::K_DRAFT_MLP_1L_NORM : rt::K_DRAFT_MLP_1L_NONORM);
+                    add(mlp_kid, dfm, static_cast<uint32_t>(256 + df_M), 1, 1, 512);
+                }
+
+                rt::DraftNormArgs dfn_f{df_res_cur, g.df_norm, g.df_h, df_M, EPS};
+                add(rt::K_GLUE_RMSNORM, dfn_f, static_cast<uint32_t>(df_M), 1, 1, 256, 32);
+
+                rt::DraftHeadParams dhp{};
+                for (int p = 0; p < 4; ++p) dhp.ipc[p] = vdh_ipc_ptrs_[p];
+                dhp.hidden = g.df_h; dhp.select_index = g.df_sel_idx;
+                dhp.w_pack = g.lm_bf16_pack; dhp.w_scale = nullptr;
+                dhp.part = g.vdh_part; dhp.topk_index = out_next_ptr; dhp.ctl = g.vdh_ctl;
+                dhp.shard_rows = g.shard_rows; dhp.nvb = g.nvb; dhp.nvalid = g.shard_rows;
+                dhp.rank = r; dhp.tp = 4; dhp.bs = df_M - 1; dhp.topk = 1;
+                add(rt::K_DRAFT_HEAD_BF16_M8, dhp, 1216, 1, 1, 256);
+            };
+
+            if (express_mode_ == 0 || express_mode_ == 1) {
+                // Single-pass DFlash (M=8 or direct16 M=16)
+                int pre_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
+                rt::DflashPreDraftParams prep{};
+                prep.bonus_tokens = g.bonus_tokens; prep.prefix_lens = g.prefix_lens;
+                prep.req_pool_indices = g.req_pool_idx; prep.req_to_token = g.req_to_token;
+                prep.embed_weight = g.embed_w; prep.block_ids_out = g.block_ids;
+                prep.positions_out = g.df_pos; prep.cache_loc_out = g.df_loc;
+                prep.g_out_cache_loc = g.df_loc_i32; prep.g_input_embeds = g.df_emb;
+                prep.qo_indptr = g.qo_indptr; prep.kv_indptr = g.df_kv_indptr; prep.kv_indices = g.df_kv_indices;
+                prep.req_to_token_stride = max_pos_; prep.req_to_token_width = max_pos_;
+                prep.mask_token_id = MASK_TOKEN_ID; prep.bs = 1; prep.block_size = M_tgt; prep.hidden_size = H_DIM;
+                prep.full_wgs_per_req = 1; prep.flags = pre_flags;
+                add(rt::K_DFLASH_PRE_SETUP, prep, static_cast<uint32_t>(1 + M_tgt + 1), 1, 1, 256);
+
+                emit_5l_dflash_pass(M_tgt, g.qo_indptr, g.df_kv_indptr, g.df_pos, g.df_loc, g.df_loc_i32, g.draft_next);
+
+                int post_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
+                if (swa_ring_pool_) post_flags |= (1 << 10);
+                rt::DflashPostDraftParams postp{};
+                postp.block_ids = g.block_ids; postp.draft_next = g.draft_next;
+                postp.positions = g.df_pos; postp.out_cache_loc = g.df_loc;
+                postp.req_pool_indices = g.req_pool_idx; postp.prefix_lens = g.prefix_lens;
+                postp.req_to_token = g.req_to_token;
+                postp.token_mapping = swa_ring_pool_ ? reinterpret_cast<const void*>(static_cast<uintptr_t>(swa_ring_stride_)) : nullptr;
+                postp.draft_tokens_out = g.cand_tokens;
+                postp.g_input_ids = swa_ring_pool_ ? g.locations : nullptr;
+                postp.g_positions = g.positions;
+                postp.g_out_cache_loc = g.locations_i32;
+                postp.g_seq_lens = swa_ring_pool_ ? g.swa_ring_base : nullptr;
+                postp.qo_indptr = g.qo_indptr; postp.kv_indptr = g.kv_indptr; postp.kv_indices = g.kv_indices;
+                postp.win_kv_indptr = g.win_kv_indptr; postp.win_kv_indices = g.win_kv_indices;
+                postp.win_kv_offsets = g.win_kv_offsets;
+                postp.swa_out_cache_loc = swa_ring_pool_ ? g.swa_locations : g.locations;
+                postp.req_to_token_stride = max_pos_; postp.bs = 1; postp.block_size = M_tgt;
+                postp.swa_size = 128; postp.swa_out_cap = M_tgt; postp.full_wgs_per_req = 1; postp.win_wgs_per_req = 1;
+                postp.flags = post_flags;
+                add(rt::K_DFLASH_POST_SETUP, postp, 1 + 1 + 1, 1, 1, 256);
+            } else {
+                // 2-step Chained DFlash (7 + 7 = 14 drafts -> 15-token target verify!)
+                int pre_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
+                rt::DflashPreDraftParams prep{};
+                prep.bonus_tokens = g.bonus_tokens; prep.prefix_lens = g.prefix_lens;
+                prep.req_pool_indices = g.req_pool_idx; prep.req_to_token = g.req_to_token;
+                prep.embed_weight = g.embed_w; prep.block_ids_out = g.block_ids;
+                prep.positions_out = g.df_pos; prep.cache_loc_out = g.df_loc;
+                prep.g_out_cache_loc = g.df_loc_i32; prep.g_input_embeds = g.df_emb;
+                prep.qo_indptr = g.df_qo_indptr; prep.kv_indptr = g.df_kv_indptr; prep.kv_indices = g.df_kv_indices;
+                prep.req_to_token_stride = max_pos_; prep.req_to_token_width = max_pos_;
+                prep.mask_token_id = MASK_TOKEN_ID; prep.bs = 1; prep.block_size = 8; prep.hidden_size = H_DIM;
+                prep.full_wgs_per_req = 1; prep.flags = pre_flags;
+                add(rt::K_DFLASH_PRE_SETUP, prep, 1 + 8 + 1, 1, 1, 256);
+
+                emit_5l_dflash_pass(8, g.df_qo_indptr, g.df_kv_indptr, g.df_pos, g.df_loc, g.df_loc_i32, g.draft_next);
+
+                // Stage 2: feed draft_next[6] as bonus + 7 MASK tokens (attending to prefix + stage-1 KV!)
+                rt::Chain16Stage2PreArgs s2pre{};
+                s2pre.draft_next_1 = g.draft_next; s2pre.prefix_lens = g.prefix_lens;
+                s2pre.req_to_token = g.req_to_token; s2pre.embed_w = g.embed_w;
+                s2pre.block_ids_2 = g.block_ids_2; s2pre.df_pos_2 = g.df_pos_2;
+                s2pre.df_loc_2 = g.df_loc_2; s2pre.df_loc_i32_2 = g.df_loc_i32_2;
+                s2pre.df_emb_out = g.df_emb; s2pre.df_kv_indptr_2 = g.df_kv_indptr_2;
+                s2pre.df_kv_indices = g.df_kv_indices;
+                s2pre.mask_token_id = MASK_TOKEN_ID; s2pre.max_seq = max_pos_; s2pre.hidden_size = H_DIM;
+                add(rt::K_GLUE_CHAIN16_STAGE2_PRE, s2pre, 9, 1, 1, 256, static_cast<int>(sizeof(s2pre)));
+
+                emit_5l_dflash_pass(8, g.df_qo_indptr, g.df_kv_indptr_2, g.df_pos_2, g.df_loc_2, g.df_loc_i32_2, g.draft_next_2);
+
+                // Combine [bonus, d1[0..6], d2[0..6]] -> 15-token target verify block!
+                rt::Chain16CombineArgs comb{};
+                comb.bonus_tokens = g.bonus_tokens; comb.draft_next_1 = g.draft_next;
+                comb.draft_next_2 = g.draft_next_2; comb.prefix_lens = g.prefix_lens;
+                comb.req_to_token = g.req_to_token; comb.cand_tokens_out = g.cand_tokens;
+                comb.positions_out = g.positions; comb.locations_out = g.locations;
+                comb.locations_i32_out = g.locations_i32; comb.qo_indptr_out = g.qo_indptr;
+                comb.kv_indptr_out = g.kv_indptr; comb.kv_indices_out = g.kv_indices;
+                comb.win_kv_indptr_out = g.win_kv_indptr; comb.win_kv_indices_out = g.win_kv_indices;
+                comb.win_kv_offsets_out = g.win_kv_offsets;
+                comb.max_seq = max_pos_; comb.target_block_size = M_tgt; comb.swa_size = 128;
+                add(rt::K_GLUE_CHAIN16_COMBINE, comb, 3, 1, 1, 256, static_cast<int>(sizeof(comb)));
             }
-
-            rt::DraftNormArgs dfn_f{df_res_cur, g.df_norm, g.df_h, 8, EPS};
-            add(rt::K_GLUE_RMSNORM, dfn_f, 8, 1, 1, 256, 32);
-
-            rt::DraftHeadParams dhp{};
-            for (int p = 0; p < 4; ++p) dhp.ipc[p] = vdh_ipc_ptrs_[p];
-            dhp.hidden = g.df_h; dhp.select_index = g.df_sel_idx;
-            dhp.w_pack = g.lm_bf16_pack; dhp.w_scale = nullptr;
-            dhp.part = g.vdh_part; dhp.topk_index = g.draft_next; dhp.ctl = g.vdh_ctl;
-            dhp.shard_rows = g.shard_rows; dhp.nvb = g.nvb; dhp.nvalid = g.shard_rows;
-            dhp.rank = r; dhp.tp = 4; dhp.bs = 7; dhp.topk = 1;
-            add(rt::K_DRAFT_HEAD_BF16_M8, dhp, 1216, 1, 1, 256);
-            int post_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
-            if (swa_ring_pool_) post_flags |= (1 << 10);
-            rt::DflashPostDraftParams postp{};
-            postp.block_ids = g.block_ids; postp.draft_next = g.draft_next;
-            postp.positions = g.df_pos; postp.out_cache_loc = g.df_loc;
-            postp.req_pool_indices = g.req_pool_idx; postp.prefix_lens = g.prefix_lens;
-            postp.req_to_token = g.req_to_token;
-            postp.token_mapping = swa_ring_pool_ ? reinterpret_cast<const void*>(static_cast<uintptr_t>(swa_ring_stride_)) : nullptr;
-            postp.draft_tokens_out = g.cand_tokens;
-            postp.g_input_ids = swa_ring_pool_ ? g.locations : nullptr;
-            postp.g_positions = g.positions;
-            postp.g_out_cache_loc = g.locations_i32;
-            postp.g_seq_lens = swa_ring_pool_ ? g.swa_ring_base : nullptr;
-            postp.qo_indptr = g.qo_indptr; postp.kv_indptr = g.kv_indptr; postp.kv_indices = g.kv_indices;
-            postp.win_kv_indptr = g.win_kv_indptr; postp.win_kv_indices = g.win_kv_indices;
-            postp.win_kv_offsets = g.win_kv_offsets;
-            postp.swa_out_cache_loc = swa_ring_pool_ ? g.swa_locations : g.locations;
-            postp.req_to_token_stride = max_pos_; postp.bs = 1; postp.block_size = 8;
-            postp.swa_size = 128; postp.swa_out_cap = 8; postp.full_wgs_per_req = 1; postp.win_wgs_per_req = 1;
-            postp.flags = post_flags;
-            add(rt::K_DFLASH_POST_SETUP, postp, 1 + 1 + 1, 1, 1, 256);
         }
     }
     aql_->finalize_programs();
@@ -3701,14 +3905,20 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
     out.next_token_ids = {tok};
     out.accepted_count = 1;
     out.logits = std::move(logits);
-    // Immediately generate 7 DFlash draft tokens for step 1 so the very first decode step has real drafts!
-    if (has_dflash_ && static_cast<int>(req.kv_slot_ids.size()) >= chunk_end + 8) {
+    // Immediately generate initial DFlash draft tokens matching the solo/adaptive block size!
+    const int init_blk = select_adaptive_block_size(1, cfg_.adaptive_spec, cfg_.spec_block_size, 0.0, req.sampling.is_greedy(), cfg_.solo_m16_mode);
+    const int init_need = (init_blk > 8) ? 16 : init_blk;
+    if (has_dflash_ && static_cast<int>(req.kv_slot_ids.size()) >= chunk_end + init_need) {
         std::vector<GenerationRequest*> one_req = {&req};
         std::vector<int32_t> one_bonus = {tok};
         std::vector<int> one_pref = {chunk_end};
         std::vector<std::vector<int32_t>> drafts;
-        run_dflash_draft_batch(one_req, one_bonus, one_pref, drafts);
-        if (!drafts.empty() && drafts[0].size() == 7) {
+        if (init_blk == 16 && cfg_.solo_m16_mode != "direct16") {
+            run_dflash_draft_chained16_batch(one_req, one_bonus, one_pref, drafts);
+        } else {
+            run_dflash_draft_batch(one_req, one_bonus, one_pref, init_blk, drafts);
+        }
+        if (!drafts.empty() && !drafts[0].empty()) {
             out.draft_next_tokens = std::move(drafts[0]);
         }
     }
@@ -3851,8 +4061,13 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
     }
 
     std::vector<std::vector<int32_t>> drafts;
+    const int init_batch_blk = choose_batch_block_size(reqs);
     if (has_dflash_) {
-        run_dflash_draft_batch(reqs, first_toks, new_prefs, drafts);
+        if (init_batch_blk == 16 && cfg_.solo_m16_mode != "direct16" && B <= 2) {
+            run_dflash_draft_chained16_batch(reqs, first_toks, new_prefs, drafts);
+        } else {
+            run_dflash_draft_batch(reqs, first_toks, new_prefs, init_batch_blk, drafts);
+        }
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (int b = 0; b < B; ++b) {
@@ -3860,7 +4075,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         so.next_token_ids = {first_toks[b]};
         so.accepted_count = 1;
         so.step_ms = ms;
-        if (b < static_cast<int>(drafts.size()) && drafts[b].size() == 7) {
+        if (b < static_cast<int>(drafts.size()) && !drafts[b].empty()) {
             so.draft_next_tokens = std::move(drafts[b]);
         }
         out.emplace(reqs[b]->request_id, std::move(so));
@@ -3868,9 +4083,24 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
     return out;
 }
 
-void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
-    const int M = B * 8;
-    const int key = B * 4 + head_mode;
+int MiMoV2ModelPackage::choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const {
+    const int B = static_cast<int>(reqs.size());
+    double ema = batch_accept_ema_;
+    double req_ema_sum = 0.0;
+    int req_ema_cnt = 0;
+    for (auto* r : reqs) {
+        if (r->accept_ema > 0.1) {
+            req_ema_sum += r->accept_ema;
+            ++req_ema_cnt;
+        }
+    }
+    if (req_ema_cnt > 0) ema = req_ema_sum / static_cast<double>(req_ema_cnt);
+    return select_adaptive_block_size(B, cfg_.adaptive_spec, cfg_.spec_block_size, ema, false, cfg_.solo_m16_mode);
+}
+
+void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int block_size, int head_mode) {
+    const int M = B * block_size;
+    const int key = (B * 32 + block_size) * 4 + head_mode;
     auto& slot = verify_graphs_[key];
     static const int env_2mb = []() {
         const char* s = std::getenv("LAMINAR_VERIFY_2MB");
@@ -4000,7 +4230,7 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                     va.sinks = is_swa ? lw.sink : nullptr;
                     va.out = g.attn_out; va.part_o = g.va_part_o; va.part_ml = g.va_part_ml;
                     va.k_stride0 = nkv * HEAD_DIM; va.v_stride0 = nkv * V_HEAD_DIM;
-                    va.bs = B; va.max_q_len = 8; va.nq = NQ_TP4; va.nkv = nkv;
+                    va.bs = B; va.max_q_len = block_size; va.nq = NQ_TP4; va.nkv = nkv;
                     va.sliding_window = is_swa ? sliding_window_ : -1;
                     va.num_splits = is_swa ? 1 : 304;
                     va.sink_bf16 = 1; va.append_extend_kv = 0; va.d_qk = HEAD_DIM; va.is_causal = 1;
@@ -4183,7 +4413,7 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                         if (fuse_swa) {
                             mq.swa_out = g.attn_out; mq.swa_qo_indptr = g.dyn_q_offsets;
                             mq.swa_kv_indptr = g.dyn_swa_offsets; mq.swa_kv_indices = g.dyn_swa_slots;
-                            mq.swa_sinks = lw.sink; mq.swa_bs = B; mq.swa_max_q_len = 8;
+                            mq.swa_sinks = lw.sink; mq.swa_bs = B; mq.swa_max_q_len = block_size;
                             mq.swa_window = sliding_window_; mq.swa_sink_bf16 = 1;
                             mq.swa_append_extend_kv = 0; mq.swa_sm_scale = SM_SCALE_TARGET;
                             mq.swa_mode = 1 | (kv_fp8_ ? 2 : 0);
@@ -4203,12 +4433,12 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                         va.out = g.attn_out;
                         va.part_o = g.va_part_o; va.part_ml = g.va_part_ml;
                         va.k_stride0 = nkv * HEAD_DIM; va.v_stride0 = nkv * V_HEAD_DIM;
-                        va.bs = B; va.max_q_len = 8; va.nq = NQ_TP4; va.nkv = nkv;
+                        va.bs = B; va.max_q_len = block_size; va.nq = NQ_TP4; va.nkv = nkv;
                         va.sliding_window = is_swa ? sliding_window_ : -1;
-                        va.num_splits = is_swa ? 1 : (B <= 4 ? 152 : 304);
+                        va.num_splits = is_swa ? 1 : (block_size > 8 ? 68 : (B <= 4 ? 152 : 304));
                         va.sink_bf16 = 1; va.append_extend_kv = 0; va.d_qk = HEAD_DIM; va.is_causal = 1;
                         va.sm_scale = SM_SCALE_TARGET; va.kv_fp8 = kv_fp8_ ? 1 : 0; va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
-                        va.done_cnt = (B <= 4) ? g.va_done_cnt : nullptr;
+                        va.done_cnt = (B <= 4 && block_size <= 8) ? g.va_done_cnt : nullptr;
                         if (aql_->launch_verify_attn(va, st) != 0) throw std::runtime_error("graph verify_attn failed");
                     }
 
@@ -4459,10 +4689,11 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
     }
 }
 
-void MiMoV2ModelPackage::capture_or_launch_draft_graph(int B) {
-    const int M_tot = B * 8;
-    const int n_sel = B * 7;
-    auto& slot = draft_graphs_[B];
+void MiMoV2ModelPackage::capture_or_launch_draft_graph(int B, int draft_block_size) {
+    const int M_tot = B * draft_block_size;
+    const int n_sel = B * (draft_block_size - 1);
+    const int key = B * 32 + draft_block_size;
+    auto& slot = draft_graphs_[key];
     auto emit_body = [&](int r_only) {
         const int r0 = (r_only >= 0) ? r_only : 0;
         const int r1 = (r_only >= 0) ? (r_only + 1) : 4;
@@ -4510,11 +4741,13 @@ void MiMoV2ModelPackage::capture_or_launch_draft_graph(int B) {
                 dva.cache_loc = g.batch_df_loc_i32; dva.sinks = dl.sink; dva.out = g.df_attn;
                 dva.part_o = g.va_part_o; dva.part_ml = g.va_part_ml;
                 dva.k_stride0 = 2 * 128; dva.v_stride0 = 2 * 128;
-                dva.bs = B; dva.max_q_len = 8; dva.nq = 16; dva.nkv = 2; dva.sliding_window = -1;
-                dva.num_splits = (B == 1) ? 33 : (B <= 4 ? B * 17 : (B <= 8 ? B * 9 : 304));
+                dva.bs = B; dva.max_q_len = draft_block_size; dva.nq = 16; dva.nkv = 2; dva.sliding_window = -1;
+                dva.num_splits = (draft_block_size > 8)
+                                     ? 68
+                                     : ((B == 1) ? 33 : (B <= 4 ? B * 17 : (B <= 8 ? B * 9 : 304)));
                 dva.sink_bf16 = 1; dva.append_extend_kv = 1; dva.d_qk = 128; dva.is_causal = 0;
                 dva.sm_scale = SM_SCALE_DFLASH; dva.k_scale_val = 1.0f; dva.v_scale_val = 1.0f;
-                dva.done_cnt = (B <= 4) ? g.va_done_cnt : nullptr;
+                dva.done_cnt = (B <= 4 && draft_block_size <= 8) ? g.va_done_cnt : nullptr;
                 if (aql_->launch_verify_attn(dva, st) != 0) throw std::runtime_error("graph dflash verify_attn failed");
 
                 if (M_tot >= 64) {
@@ -4673,39 +4906,42 @@ void MiMoV2ModelPackage::run_dflash_draft_batch(
     const std::vector<GenerationRequest*>& reqs,
     const std::vector<int32_t>& bonus_tokens,
     const std::vector<int>& new_prefix_lens,
+    int draft_block_size,
     std::vector<std::vector<int32_t>>& out_drafts) {
     const int B = static_cast<int>(reqs.size());
     out_drafts.assign(static_cast<size_t>(B), {});
     if (!has_dflash_ || B <= 0 || B > 64) return;
+    const int W = std::clamp(draft_block_size, 2, 16);
+    const int K = W - 1;
 
     const int B_pad = pick_graph_bucket(B);
-    const int M_tot = B_pad * 8;
+    const int M_tot = B_pad * W;
     std::vector<int64_t> h_tids(M_tot, MASK_TOKEN_ID), h_pos(M_tot, 0), h_loc(M_tot, 0);
     std::vector<int32_t> h_loc32(M_tot, 0), h_q_offs(B_pad + 1, 0), h_kv_offs(B_pad + 1, 0), h_kv_slots;
-    std::vector<int32_t> h_sel(B_pad * 7, 0);
+    std::vector<int32_t> h_sel(B_pad * K, 0);
 
     for (int b = 0; b < B; ++b) {
         auto* req = reqs[b];
         const int pref = new_prefix_lens[b];
-        if (static_cast<int>(req->kv_slot_ids.size()) < pref + 8) return;
+        if (static_cast<int>(req->kv_slot_ids.size()) < pref + W) return;
         h_kv_slots.insert(h_kv_slots.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + pref);
         h_kv_offs[b + 1] = static_cast<int32_t>(h_kv_slots.size());
-        h_q_offs[b + 1] = (b + 1) * 8;
+        h_q_offs[b + 1] = (b + 1) * W;
 
-        h_tids[b * 8 + 0] = bonus_tokens[b];
-        for (int j = 1; j < 8; ++j) h_tids[b * 8 + j] = MASK_TOKEN_ID;
-        for (int j = 0; j < 8; ++j) {
-            h_pos[b * 8 + j] = pref + j;
-            h_loc[b * 8 + j] = req->kv_slot_ids[pref + j];
-            h_loc32[b * 8 + j] = req->kv_slot_ids[pref + j];
+        h_tids[b * W + 0] = bonus_tokens[b];
+        for (int j = 1; j < W; ++j) h_tids[b * W + j] = MASK_TOKEN_ID;
+        for (int j = 0; j < W; ++j) {
+            h_pos[b * W + j] = pref + j;
+            h_loc[b * W + j] = req->kv_slot_ids[pref + j];
+            h_loc32[b * W + j] = req->kv_slot_ids[pref + j];
         }
-        for (int j = 0; j < 7; ++j) h_sel[b * 7 + j] = b * 8 + j + 1;
+        for (int j = 0; j < K; ++j) h_sel[b * K + j] = b * W + j + 1;
     }
     // Dummy pad requests [B..B_pad) safely write to reserved dummy slot 0 with 0 prefix KV!
     for (int b = B; b < B_pad; ++b) {
         h_kv_offs[b + 1] = h_kv_offs[b];
-        h_q_offs[b + 1] = (b + 1) * 8;
-        for (int j = 0; j < 7; ++j) h_sel[b * 7 + j] = b * 8 + j + 1;
+        h_q_offs[b + 1] = (b + 1) * W;
+        for (int j = 0; j < K; ++j) h_sel[b * K + j] = b * W + j + 1;
     }
 
     for (int r = 0; r < 4; ++r) {
@@ -4724,41 +4960,41 @@ void MiMoV2ModelPackage::run_dflash_draft_batch(
         (void)hipMemcpyAsync(g.batch_df_sel_idx, h_sel.data(), h_sel.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
     }
 
-    capture_or_launch_draft_graph(B_pad);
+    capture_or_launch_draft_graph(B_pad, W);
 
-    const int n_sel_pad = B_pad * 7;
+    const int n_sel_pad = B_pad * K;
     if (n_sel_pad <= 96) {
-        std::vector<int64_t> h_next(B * 7, 0);
+        std::vector<int64_t> h_next(B * K, 0);
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
             (void)hipStreamSynchronize(aql_->stream(r));
         }
         (void)hipSetDevice(0);
-        (void)hipMemcpy(h_next.data(), gpus_[0].batch_df_next, B * 7 * sizeof(int64_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_next.data(), gpus_[0].batch_df_next, B * K * sizeof(int64_t), hipMemcpyDeviceToHost);
         for (int b = 0; b < B; ++b) {
-            out_drafts[b].resize(7);
-            for (int j = 0; j < 7; ++j) out_drafts[b][j] = static_cast<int32_t>(h_next[b * 7 + j]);
+            out_drafts[b].resize(static_cast<size_t>(K));
+            for (int j = 0; j < K; ++j) out_drafts[b][j] = static_cast<int32_t>(h_next[b * K + j]);
         }
     } else {
         // Ultra-fast 4-GPU argmax merge (only 2 KB per GPU -> ~15 us total!)
         std::vector<float> av[4];
         std::vector<int32_t> ai[4];
         for (int r = 0; r < 4; ++r) {
-            av[r].resize(B * 8);
-            ai[r].resize(B * 8);
+            av[r].resize(static_cast<size_t>(B * W));
+            ai[r].resize(static_cast<size_t>(B * W));
             (void)hipSetDevice(r);
             hipStream_t st = aql_->stream(r);
-            (void)hipMemcpyAsync(av[r].data(), gpus_[r].argmax_vals, B * 8 * sizeof(float), hipMemcpyDeviceToHost, st);
-            (void)hipMemcpyAsync(ai[r].data(), gpus_[r].argmax_ids, B * 8 * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(av[r].data(), gpus_[r].argmax_vals, B * W * sizeof(float), hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(ai[r].data(), gpus_[r].argmax_ids, B * W * sizeof(int32_t), hipMemcpyDeviceToHost, st);
         }
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
             (void)hipStreamSynchronize(aql_->stream(r));
         }
         for (int b = 0; b < B; ++b) {
-            out_drafts[b].resize(7);
-            for (int j = 0; j < 7; ++j) {
-                int row = b * 8 + j + 1;
+            out_drafts[b].resize(static_cast<size_t>(K));
+            for (int j = 0; j < K; ++j) {
+                int row = b * W + j + 1;
                 float bv = av[0][row]; int32_t bi = ai[0][row];
                 for (int r = 1; r < 4; ++r) {
                     if (av[r][row] > bv || (av[r][row] == bv && ai[r][row] < bi)) { bv = av[r][row]; bi = ai[r][row]; }
@@ -4769,48 +5005,109 @@ void MiMoV2ModelPackage::run_dflash_draft_batch(
     }
 }
 
+void MiMoV2ModelPackage::run_dflash_draft_chained16_batch(
+    const std::vector<GenerationRequest*>& reqs,
+    const std::vector<int32_t>& bonus_tokens,
+    const std::vector<int>& new_prefix_lens,
+    std::vector<std::vector<int32_t>>& out_drafts) {
+    const int B = static_cast<int>(reqs.size());
+    out_drafts.assign(static_cast<size_t>(B), {});
+    if (!has_dflash_ || B <= 0 || B > 2) return;
+    for (int b = 0; b < B; ++b) {
+        if (static_cast<int>(reqs[b]->kv_slot_ids.size()) < new_prefix_lens[b] + 16) return;
+    }
+    // Stage 1: draft 7 tokens using trained block_size=8 (also writes draft KV at [pref..pref+7])
+    std::vector<std::vector<int32_t>> d1;
+    run_dflash_draft_batch(reqs, bonus_tokens, new_prefix_lens, 8, d1);
+    if (static_cast<int>(d1.size()) != B) return;
+    std::vector<int32_t> bonus2(B);
+    std::vector<int> pref2(B);
+    for (int b = 0; b < B; ++b) {
+        if (d1[b].size() != 7) return;
+        bonus2[b] = d1[b][6];
+        pref2[b] = new_prefix_lens[b] + 7;
+    }
+    // Stage 2: feed 7th draft token as bonus + 7 MASK tokens (attending to prefix + stage-1 KV!)
+    std::vector<std::vector<int32_t>> d2;
+    run_dflash_draft_batch(reqs, bonus2, pref2, 8, d2);
+    for (int b = 0; b < B; ++b) {
+        if (d2[b].size() == 7) {
+            out_drafts[b].reserve(15);
+            out_drafts[b].insert(out_drafts[b].end(), d1[b].begin(), d1[b].end());
+            out_drafts[b].insert(out_drafts[b].end(), d2[b].begin(), d2[b].end());
+            out_drafts[b].push_back(static_cast<int32_t>(MASK_TOKEN_ID));
+        } else {
+            out_drafts[b] = std::move(d1[b]);
+        }
+    }
+}
+
 std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batch(
     const std::vector<GenerationRequest*>& reqs) {
     const int B = static_cast<int>(reqs.size());
     if (!has_dflash_ || B <= 0 || B > 64) return decode_step(reqs);
+
+    // Determine desired adaptive block_size W for this batch and check available draft length.
+    const int next_target_blk = choose_batch_block_size(reqs);
+    int W = next_target_blk;
+    // Keep verify W in {4, 5, 6, 8, 16} (note: persistent_layer_m16 requires even M=16 when M>8!).
+    int min_avail_draft = 15;
+    bool any_has_draft = false;
+    for (auto* req : reqs) {
+        if (!req->pending_draft_tokens.empty()) {
+            any_has_draft = true;
+            min_avail_draft = std::min(min_avail_draft, static_cast<int>(req->pending_draft_tokens.size()));
+        }
+    }
+    if (any_has_draft && W > min_avail_draft + 1) {
+        W = std::max(3, min_avail_draft + 1);
+        // Keep W in our discrete graph-cacheable set {3, 4, 5, 6, 8, 16}
+        if (W > 8 && W < 16) W = 8;
+        else if (W == 7) W = 6;
+    }
+    const int K = W - 1;
+    const int need_extra = std::max(16, W * 2);
     for (auto* req : reqs) {
         int pref = req->total_len() - 1;
-        if (static_cast<int>(req->kv_slot_ids.size()) < pref + 16) {
+        if (static_cast<int>(req->kv_slot_ids.size()) < pref + need_extra) {
             return decode_step(reqs);
         }
     }
 
     auto t0 = std::chrono::steady_clock::now();
     const int B_pad = pick_graph_bucket(B);
-    const int M = B * 8;
-    const int M_pad = B_pad * 8;
+    const int M = B * W;
+    const int M_pad = B_pad * W;
     std::vector<int64_t> h_tids(M_pad, MASK_TOKEN_ID), h_pos(M_pad, 0), h_loc(M_pad, 0), h_swa_loc(M_pad, 0);
     std::vector<int32_t> h_loc32(M_pad, 0), h_swa_loc32(M_pad, 0);
     std::vector<int32_t> kv_slots_flat, swa_slots_flat;
     std::vector<int32_t> kv_offs(B_pad + 1, 0), swa_offs(B_pad + 1, 0), q_offs(B_pad + 1, 0);
-    std::vector<std::array<int32_t, 7>> draft_cands(B);
+    std::vector<std::array<int32_t, 15>> draft_cands(B);
+    std::vector<uint8_t> req_has_draft(B, 0);
 
     for (int b = 0; b < B; ++b) {
         auto* req = reqs[b];
         int pref = req->total_len() - 1;
         const bool use_swa_ring = (swa_ring_pool_ && req->swa_ring_slot >= 0);
         const int32_t rb = use_swa_ring ? (1 + req->swa_ring_slot * swa_ring_stride_) : 0;
-        h_tids[b * 8 + 0] = req->output_token_ids.back();
-        for (int j = 0; j < 7; ++j) {
-            int32_t dt = (req->pending_draft_tokens.size() == 7) ? req->pending_draft_tokens[j] : static_cast<int32_t>(MASK_TOKEN_ID);
+        const bool hd = (static_cast<int>(req->pending_draft_tokens.size()) >= K);
+        req_has_draft[b] = hd ? 1 : 0;
+        h_tids[b * W + 0] = req->output_token_ids.back();
+        for (int j = 0; j < K; ++j) {
+            int32_t dt = hd ? req->pending_draft_tokens[j] : static_cast<int32_t>(MASK_TOKEN_ID);
             draft_cands[b][j] = dt;
-            h_tids[b * 8 + 1 + j] = dt;
+            h_tids[b * W + 1 + j] = dt;
         }
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < W; ++j) {
             int pos = pref + j;
-            h_pos[b * 8 + j] = pos;
-            h_loc[b * 8 + j] = req->kv_slot_ids[pos];
-            h_loc32[b * 8 + j] = req->kv_slot_ids[pos];
+            h_pos[b * W + j] = pos;
+            h_loc[b * W + j] = req->kv_slot_ids[pos];
+            h_loc32[b * W + j] = req->kv_slot_ids[pos];
             int32_t sl = use_swa_ring ? (rb + (pos % swa_ring_stride_)) : req->kv_slot_ids[pos];
-            h_swa_loc[b * 8 + j] = sl;
-            h_swa_loc32[b * 8 + j] = sl;
+            h_swa_loc[b * W + j] = sl;
+            h_swa_loc32[b * W + j] = sl;
         }
-        int total_kv_b = pref + 8;
+        int total_kv_b = pref + W;
         kv_slots_flat.insert(kv_slots_flat.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + total_kv_b);
         kv_offs[b + 1] = static_cast<int32_t>(kv_slots_flat.size());
         int swa_start = std::max(0, pref - sliding_window_);
@@ -4824,16 +5121,16 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
                                   req->kv_slot_ids.begin() + total_kv_b);
         }
         swa_offs[b + 1] = static_cast<int32_t>(swa_slots_flat.size());
-        q_offs[b + 1] = (b + 1) * 8;
+        q_offs[b + 1] = (b + 1) * W;
     }
     for (int b = B; b < B_pad; ++b) {
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < W; ++j) {
             kv_slots_flat.push_back(0);
             swa_slots_flat.push_back(0);
         }
         kv_offs[b + 1] = static_cast<int32_t>(kv_slots_flat.size());
         swa_offs[b + 1] = static_cast<int32_t>(swa_slots_flat.size());
-        q_offs[b + 1] = (b + 1) * 8;
+        q_offs[b + 1] = (b + 1) * W;
     }
 
     bool all_greedy_no_pen = true;
@@ -4853,10 +5150,10 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         for (int b = 0; b < B; ++b) {
             auto* req = reqs[b];
             float it = req->sampling.is_greedy() ? 1.0f : (1.0f / std::max(req->sampling.temperature, 1e-5f));
-            bool hd = (req->pending_draft_tokens.size() == 7);
-            for (int j = 0; j < 8; ++j) {
-                h_inv_t[b * 8 + j] = it;
-                h_dtoks[b * 8 + j] = (hd && j < 7) ? draft_cands[b][j] : -1;
+            bool hd = (req_has_draft[b] != 0);
+            for (int j = 0; j < W; ++j) {
+                h_inv_t[b * W + j] = it;
+                h_dtoks[b * W + j] = (hd && j < K) ? draft_cands[b][j] : -1;
             }
         }
     }
@@ -4887,13 +5184,12 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
 
     // 1. 4-GPU Bucketed HIP Graph Replay of all 48 target verify layers + final L47 AR + fused argmax/top-64 LSE!
     const int head_mode = all_greedy_no_pen ? 1 : (!any_penalties ? 2 : 0);
-    capture_or_launch_verify_graph(B_pad, head_mode);
+    capture_or_launch_verify_graph(B_pad, W, head_mode);
     std::vector<std::vector<int32_t>> all_accepted(B);
     std::vector<int32_t> bonus_tokens(B, 0);
     std::vector<int> new_prefix_lens(B, 0);
     std::vector<int64_t> ctx_pos_masked(M, 0);
     std::vector<int64_t> ctx_loc_masked(M, -1);
-
     if (all_greedy_no_pen) {
         std::vector<int32_t> h_preds32(M, 0);
         if (M_pad <= 64) {
@@ -4930,22 +5226,18 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         }
         for (int b = 0; b < B; ++b) {
             auto* req = reqs[b];
-            std::vector<int32_t> acc;
-            acc.reserve(8);
-            bool has_draft = (req->pending_draft_tokens.size() == 7);
-            for (int j = 0; j < 7; ++j) {
-                int32_t pred = h_preds32[b * 8 + j];
-                acc.push_back(pred);
-                if (!has_draft || pred != draft_cands[b][j]) break;
-                if (j == 6) acc.push_back(h_preds32[b * 8 + 7]);
-            }
-            int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
+            auto acc = walk_greedy_spec_chain(
+                h_preds32.data() + b * W,
+                draft_cands[b].data(),
+                W,
+                req_has_draft[b] != 0);
+            int al = std::clamp(static_cast<int>(acc.size()), 1, W);
             int pref = req->total_len() - 1;
             bonus_tokens[b] = acc.back();
             new_prefix_lens[b] = pref + al;
             for (int j = 0; j < al; ++j) {
-                ctx_pos_masked[b * 8 + j] = pref + j;
-                ctx_loc_masked[b * 8 + j] = req->kv_slot_ids[pref + j];
+                ctx_pos_masked[b * W + j] = pref + j;
+                ctx_loc_masked[b * W + j] = req->kv_slot_ids[pref + j];
             }
             all_accepted[b] = std::move(acc);
         }
@@ -5079,27 +5371,27 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
 
         for (int b = 0; b < B; ++b) {
             auto* req = reqs[b];
-            const bool has_draft = (req->pending_draft_tokens.size() == 7);
+            const bool has_draft = (req_has_draft[b] != 0);
             std::vector<int32_t> acc;
-            acc.reserve(8);
+            acc.reserve(static_cast<size_t>(W));
             bool all_acc = true;
-            for (int j = 0; j < 7; ++j) {
+            for (int j = 0; j < K; ++j) {
                 bool hit = false;
-                int32_t tok = sample_merged_row(b * 8 + j, req->sampling, has_draft ? draft_cands[b][j] : -1, has_draft, hit);
+                int32_t tok = sample_merged_row(b * W + j, req->sampling, has_draft ? draft_cands[b][j] : -1, has_draft, hit);
                 acc.push_back(tok);
                 if (!has_draft || !hit) { all_acc = false; break; }
             }
             if (all_acc) {
                 bool dummy = false;
-                acc.push_back(sample_merged_row(b * 8 + 7, req->sampling, -1, false, dummy));
+                acc.push_back(sample_merged_row(b * W + K, req->sampling, -1, false, dummy));
             }
-            int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
+            int al = std::clamp(static_cast<int>(acc.size()), 1, W);
             int pref = req->total_len() - 1;
             bonus_tokens[b] = acc.back();
             new_prefix_lens[b] = pref + al;
             for (int j = 0; j < al; ++j) {
-                ctx_pos_masked[b * 8 + j] = pref + j;
-                ctx_loc_masked[b * 8 + j] = req->kv_slot_ids[pref + j];
+                ctx_pos_masked[b * W + j] = pref + j;
+                ctx_loc_masked[b * W + j] = req->kv_slot_ids[pref + j];
             }
             all_accepted[b] = std::move(acc);
         }
@@ -5109,22 +5401,40 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
             auto* req = reqs[b];
             std::vector<int32_t> past = req->prompt_token_ids;
             past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
-            const float* block_logits = logits_all.data() + static_cast<size_t>(b * 8) * vocab_size_;
+            const float* block_logits = logits_all.data() + static_cast<size_t>(b * W) * vocab_size_;
             auto acc = verify_and_sample_spec_block(
-                block_logits, 8, vocab_size_,
-                (req->pending_draft_tokens.size() == 7) ? draft_cands[b].data() : nullptr,
+                block_logits, W, vocab_size_,
+                (req_has_draft[b] != 0) ? draft_cands[b].data() : nullptr,
                 req->sampling, &past);
-            int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
+            int al = std::clamp(static_cast<int>(acc.size()), 1, W);
             int pref = req->total_len() - 1;
             bonus_tokens[b] = acc.back();
             new_prefix_lens[b] = pref + al;
             for (int j = 0; j < al; ++j) {
-                ctx_pos_masked[b * 8 + j] = pref + j;
-                ctx_loc_masked[b * 8 + j] = req->kv_slot_ids[pref + j];
+                ctx_pos_masked[b * W + j] = pref + j;
+                ctx_loc_masked[b * W + j] = req->kv_slot_ids[pref + j];
             }
             all_accepted[b] = std::move(acc);
         }
     }
+
+    // Update live rolling acceptance EMA per request & batch (alpha = 0.2) for adaptive K(B)
+    double step_acc_sum = 0.0;
+    for (int b = 0; b < B; ++b) {
+        double al = static_cast<double>(all_accepted[b].size());
+        step_acc_sum += al;
+        auto* req = reqs[b];
+        req->accept_ema = (req->accept_ema <= 0.01) ? al : (0.8 * req->accept_ema + 0.2 * al);
+    }
+    double step_avg_acc = step_acc_sum / static_cast<double>(B);
+    batch_accept_ema_ = (batch_accept_ema_ <= 0.01) ? step_avg_acc : (0.8 * batch_accept_ema_ + 0.2 * step_avg_acc);
+
+    // Choose draft block size for next step using updated EMA!
+    const int next_draft_blk = choose_batch_block_size(reqs);
+    const bool next_chained16 = (next_draft_blk == 16 && cfg_.solo_m16_mode != "direct16" && B <= 2);
+    const int next_draft_graph_W = next_chained16 ? 8 : next_draft_blk;
+    const int next_draft_key = B_pad * 32 + next_draft_graph_W;
+
     // 3. Scatter ONLY accepted positions' DFlash context KV (unaccepted rows have loc = -1 -> skipped!)
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
@@ -5133,10 +5443,15 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         (void)hipMemcpyAsync(g.dyn_pos, ctx_pos_masked.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.dyn_loc, ctx_loc_masked.data(), M * sizeof(int64_t), hipMemcpyHostToDevice, st);
     }
-    materialize_dflash_ctx_kv(M, /*sync_after=*/!draft_graphs_[B_pad].captured);
+    materialize_dflash_ctx_kv(M, /*sync_after=*/!draft_graphs_[next_draft_key].captured);
+
     // 4. Batched 5-Layer DFlash draft proposal for next step across all B requests!
     std::vector<std::vector<int32_t>> next_drafts;
-    run_dflash_draft_batch(reqs, bonus_tokens, new_prefix_lens, next_drafts);
+    if (next_chained16) {
+        run_dflash_draft_chained16_batch(reqs, bonus_tokens, new_prefix_lens, next_drafts);
+    } else {
+        run_dflash_draft_batch(reqs, bonus_tokens, new_prefix_lens, next_draft_blk, next_drafts);
+    }
 
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     static const bool prof_step = (std::getenv("LAMINAR_PROFILE_STEP") != nullptr);
@@ -5240,33 +5555,33 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
 }
 
 StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burst_steps) {
+    const int M_tgt = express_block_size_;
+    const int K_tgt = M_tgt - 1;
     int cur_len = req.total_len();
     int prefix_len = cur_len - 1;
-    int needed_slots = prefix_len + 8 * (burst_steps + 1);
+    int needed_slots = prefix_len + M_tgt * (burst_steps + 2);
     if (!has_dflash_ || !express_ready_ || static_cast<int>(req.kv_slot_ids.size()) < needed_slots) {
         std::vector<GenerationRequest*> one = {&req};
         return decode_step(one).at(req.request_id);
     }
 
-    int64_t cands[8];
+    int64_t cands[16];
+    for (int i = 0; i < 16; ++i) cands[i] = MASK_TOKEN_ID;
     cands[0] = req.output_token_ids.back();
-    if (req.pending_draft_tokens.size() == 7) {
-        for (int i = 0; i < 7; ++i) cands[i + 1] = req.pending_draft_tokens[i];
-    } else {
-        for (int i = 0; i < 7; ++i) cands[i + 1] = MASK_TOKEN_ID;
-    }
+    const int avail_draft = std::min(K_tgt, static_cast<int>(req.pending_draft_tokens.size()));
+    for (int i = 0; i < avail_draft; ++i) cands[i + 1] = req.pending_draft_tokens[i];
 
     const bool use_swa_ring = (swa_ring_pool_ && req.swa_ring_slot >= 0);
     const int64_t ring_base64 = use_swa_ring ? (1LL + static_cast<int64_t>(req.swa_ring_slot) * swa_ring_stride_) : 0;
     int win_len = std::min(sliding_window_, prefix_len);
-    int64_t pos8[8], loc8[8], swa_loc8[8];
-    int32_t loc8_i32[8];
-    for (int i = 0; i < 8; ++i) {
+    int64_t pos_b[16]{}, loc_b[16]{}, swa_loc_b[16]{};
+    int32_t loc_i32[16]{};
+    for (int i = 0; i < M_tgt; ++i) {
         int pos = prefix_len + i;
-        pos8[i] = pos;
-        loc8[i] = req.kv_slot_ids[pos];
-        loc8_i32[i] = req.kv_slot_ids[pos];
-        swa_loc8[i] = use_swa_ring ? (ring_base64 + (pos % swa_ring_stride_)) : loc8[i];
+        pos_b[i] = pos;
+        loc_b[i] = req.kv_slot_ids[pos];
+        loc_i32[i] = req.kv_slot_ids[pos];
+        swa_loc_b[i] = use_swa_ring ? (ring_base64 + (pos % swa_ring_stride_)) : loc_b[i];
     }
     std::vector<int32_t> h_win_slots(win_len);
     if (win_len > 0) {
@@ -5277,6 +5592,7 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
                                  : req.kv_slot_ids[wstart + i];
         }
     }
+    int32_t qo_ind[2] = {0, M_tgt};
     int32_t kv_ind[2] = {0, prefix_len};
     int32_t win_ind[2] = {0, win_len};
     int32_t win_off = std::max(0, prefix_len - sliding_window_);
@@ -5288,7 +5604,7 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
         (void)hipSetDevice(r);
         hipStream_t st = aql_->stream(r);
         auto& g = gpus_[r];
-        // 1-launch (~15 us) flag-only IPC + dh_part reset across all 4 GPUs + tiny 9KB output ring clear!
+        // 1-launch (~15 us) flag-only IPC + dh_part reset across all 4 GPUs + output ring clear!
         gpu::reset_ipc_flags_fast(
             static_cast<uint8_t*>(g.mq_ipc_buf), static_cast<uint8_t*>(g.xo_ipc_buf),
             static_cast<uint8_t*>(g.vdh_ipc_buf), dh_ipc_b,
@@ -5298,19 +5614,24 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
             g.xo_router_flags, g.xo_qkv_cnt,
             g.dfm_rdy_x, g.dfm_rdy_inter, g.dfm_rdy_a,
             g.pflags, g.va_done_cnt, va_done_u32, st);
-        (void)hipMemsetAsync(g.out_hist, 0, 128 * 8 * 8, st);
+        (void)hipMemsetAsync(g.out_hist, 0, 128 * 16 * sizeof(int64_t), st);
         (void)hipMemsetAsync(g.acc_hist, 0, 128 * 4, st);
         (void)hipMemsetAsync(g.step_cnt, 0, 4, st);
-        (void)hipMemcpyAsync(g.req_to_token, req.kv_slot_ids.data(), needed_slots * 4, hipMemcpyHostToDevice, st);
+        int n_copy_slots = static_cast<int>(std::min<size_t>(req.kv_slot_ids.size(), static_cast<size_t>(max_pos_)));
+        (void)hipMemsetAsync(g.req_to_token, 0, static_cast<size_t>(max_pos_) * 4, st);
+        (void)hipMemcpyAsync(g.req_to_token, req.kv_slot_ids.data(), static_cast<size_t>(n_copy_slots) * 4, hipMemcpyHostToDevice, st);
+        int32_t df_qo[2] = {0, 8};
+        (void)hipMemcpyAsync(g.df_qo_indptr, df_qo, 8, hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.prefix_lens, &pref64, 8, hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.new_seq_lens, &pref64, 8, hipMemcpyHostToDevice, st);
-        (void)hipMemcpyAsync(g.cand_tokens, cands, sizeof(cands), hipMemcpyHostToDevice, st);
-        (void)hipMemcpyAsync(g.draft_ids, cands, sizeof(cands), hipMemcpyHostToDevice, st);
-        (void)hipMemcpyAsync(g.positions, pos8, sizeof(pos8), hipMemcpyHostToDevice, st);
-        (void)hipMemcpyAsync(g.locations, loc8, sizeof(loc8), hipMemcpyHostToDevice, st);
-        (void)hipMemcpyAsync(g.locations_i32, loc8_i32, sizeof(loc8_i32), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.cand_tokens, cands, M_tgt * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.draft_ids, cands, M_tgt * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.positions, pos_b, M_tgt * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.locations, loc_b, M_tgt * sizeof(int64_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.locations_i32, loc_i32, M_tgt * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(g.qo_indptr, qo_ind, 8, hipMemcpyHostToDevice, st);
         if (use_swa_ring) {
-            (void)hipMemcpyAsync(g.swa_locations, swa_loc8, sizeof(swa_loc8), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.swa_locations, swa_loc_b, M_tgt * sizeof(int64_t), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(g.swa_ring_base, &ring_base64, 8, hipMemcpyHostToDevice, st);
         }
         (void)hipMemcpyAsync(g.kv_indptr, kv_ind, 8, hipMemcpyHostToDevice, st);
@@ -5338,13 +5659,19 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     (void)hipMemcpy(&steps_done, gpus_[0].step_cnt, 4, hipMemcpyDeviceToHost);
     steps_done = std::clamp(steps_done, 0, 128);
     std::vector<int32_t> acc_hist(steps_done);
-    std::vector<int64_t> out_hist(static_cast<size_t>(steps_done) * 8);
-    int64_t next_draft[7]{};
+    std::vector<int64_t> out_hist(static_cast<size_t>(steps_done) * 16);
+    int64_t next_draft_1[16]{};
+    int64_t next_draft_2[8]{};
     if (steps_done > 0) {
         (void)hipMemcpy(acc_hist.data(), gpus_[0].acc_hist, steps_done * 4, hipMemcpyDeviceToHost);
-        (void)hipMemcpy(out_hist.data(), gpus_[0].out_hist, steps_done * 8 * 8, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(out_hist.data(), gpus_[0].out_hist, steps_done * 16 * sizeof(int64_t), hipMemcpyDeviceToHost);
     }
-    (void)hipMemcpy(next_draft, gpus_[0].draft_next, sizeof(next_draft), hipMemcpyDeviceToHost);
+    if (express_mode_ == 2) {
+        (void)hipMemcpy(next_draft_1, gpus_[0].draft_next, 7 * sizeof(int64_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(next_draft_2, gpus_[0].draft_next_2, 7 * sizeof(int64_t), hipMemcpyDeviceToHost);
+    } else {
+        (void)hipMemcpy(next_draft_1, gpus_[0].draft_next, K_tgt * sizeof(int64_t), hipMemcpyDeviceToHost);
+    }
 
     StepOutput out;
     out.used_aql_switch = true;
@@ -5352,14 +5679,20 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     out.step_ms = elapsed_ms;
     out.accepted_count = 0;
     for (int s = 0; s < steps_done; ++s) {
-        int acc = std::clamp(acc_hist[s], 1, 8);
+        int acc = std::clamp(acc_hist[s], 1, M_tgt);
         out.accepted_count += acc;
         for (int j = 0; j < acc; ++j) {
-            out.next_token_ids.push_back(static_cast<int32_t>(out_hist[s * 8 + j]));
+            out.next_token_ids.push_back(static_cast<int32_t>(out_hist[s * 16 + j]));
         }
     }
-    out.draft_next_tokens.reserve(7);
-    for (int i = 0; i < 7; ++i) out.draft_next_tokens.push_back(static_cast<int32_t>(next_draft[i]));
+    out.draft_next_tokens.reserve(static_cast<size_t>(K_tgt));
+    if (express_mode_ == 2) {
+        for (int i = 0; i < 7; ++i) out.draft_next_tokens.push_back(static_cast<int32_t>(next_draft_1[i]));
+        for (int i = 0; i < 7; ++i) out.draft_next_tokens.push_back(static_cast<int32_t>(next_draft_2[i]));
+        out.draft_next_tokens.push_back(static_cast<int32_t>(MASK_TOKEN_ID));
+    } else {
+        for (int i = 0; i < K_tgt; ++i) out.draft_next_tokens.push_back(static_cast<int32_t>(next_draft_1[i]));
+    }
     return out;
 }
 
@@ -5378,6 +5711,12 @@ Json MiMoV2ModelPackage::runtime_info() const {
     j["swa_ring_num_rings"] = swa_ring_num_rings_;
     j["swa_total_slots"] = swa_total_slots_;
     j["kv_pool_tokens"] = cfg_.kv_pool_tokens;
+    j["adaptive_spec"] = cfg_.adaptive_spec;
+    j["spec_block_size_override"] = cfg_.spec_block_size;
+    j["solo_m16_mode"] = cfg_.solo_m16_mode;
+    j["express_block_size"] = express_block_size_;
+    j["express_mode"] = express_mode_ == 0 ? "M8" : (express_mode_ == 1 ? "direct16" : "chained16");
+    j["batch_accept_ema"] = batch_accept_ema_;
     if (aql_) {
         j["aql_profile_ms"] = aql_->profile_ms();
         Json maps = Json::array();

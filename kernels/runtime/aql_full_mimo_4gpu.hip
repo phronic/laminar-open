@@ -632,6 +632,42 @@ struct VerifyAdvanceArgs {
     int max_seq;
     int M;
 };
+struct Chain16Stage2PreArgs {
+    const int64_t* draft_next_1;
+    const int64_t* prefix_lens;
+    const int32_t* req_to_token;
+    const uint16_t* embed_w;
+    int64_t* block_ids_2;
+    int64_t* df_pos_2;
+    int64_t* df_loc_2;
+    int32_t* df_loc_i32_2;
+    uint16_t* df_emb_out;
+    int32_t* df_kv_indptr_2;
+    int32_t* df_kv_indices;
+    int64_t mask_token_id;
+    int max_seq;
+    int hidden_size;
+};
+struct Chain16CombineArgs {
+    const int64_t* bonus_tokens;
+    const int64_t* draft_next_1;
+    const int64_t* draft_next_2;
+    const int64_t* prefix_lens;
+    const int32_t* req_to_token;
+    int64_t* cand_tokens_out;
+    int64_t* positions_out;
+    int64_t* locations_out;
+    int32_t* locations_i32_out;
+    int32_t* qo_indptr_out;
+    int32_t* kv_indptr_out;
+    int32_t* kv_indices_out;
+    int32_t* win_kv_indptr_out;
+    int32_t* win_kv_indices_out;
+    int32_t* win_kv_offsets_out;
+    int max_seq;
+    int target_block_size;
+    int swa_size;
+};
 
 // ======================================================================================
 // Device Helper Kernels (compiled into libaql_full_mimo_4gpu.so, loaded via HSA!)
@@ -714,9 +750,10 @@ fluid_add_rmsnorm_kernel(AddRmsNormArgs a) {
 extern "C" __global__ void __launch_bounds__(64, 1)
 fluid_verify_advance_kernel(VerifyAdvanceArgs a) {
     if (threadIdx.x != 0) return;
+    const int M_blk = (a.M > 0 && a.M <= 16) ? a.M : 8;
     int num = 0;
-    int64_t out_toks[8];
-    for (int j = 1; j < a.M; ++j) {
+    int64_t out_toks[16];
+    for (int j = 1; j < M_blk; ++j) {
         if (a.cand[j] == a.pred[j - 1]) {
             out_toks[num++] = a.pred[j - 1];
         } else {
@@ -728,16 +765,16 @@ fluid_verify_advance_kernel(VerifyAdvanceArgs a) {
     int step = a.step_counter[0];
     int64_t old_len = a.prefix_lens[0];
     int64_t new_len = old_len + int64_t(al);
-    if (new_len >= a.max_seq - 16) new_len = old_len;
+    if (new_len >= a.max_seq - 32) new_len = old_len;
     a.accept_lens[0] = al;
     a.bonus_tokens[0] = out_toks[num];
     a.new_seq_lens[0] = new_len;
     a.out_accept_hist[step] = al;
     for (int j = 0; j < al; ++j) {
         a.draft_ids[j] = out_toks[j];
-        a.out_history[step * 8 + j] = out_toks[j];
+        a.out_history[step * 16 + j] = out_toks[j];
     }
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < M_blk; ++j) {
         if (j < al) {
             int64_t p = old_len + j;
             if (p >= a.max_seq - 1) p = a.max_seq - 1;
@@ -750,6 +787,94 @@ fluid_verify_advance_kernel(VerifyAdvanceArgs a) {
     }
     a.prefix_lens[0] = new_len;
     a.step_counter[0] = step + 1;
+}
+
+// Stage-2 preparation for 2-step chained DFlash (bs=1):
+// Grid = 9 WGs x 256T: WG 0 updates metadata + appends stage-1's 7 KV slots to df_kv_indices,
+// WGs 1..8 embed [draft_next_1[6], MASK x 7] into df_emb_out!
+extern "C" __global__ void __launch_bounds__(256, 2)
+fluid_chain16_stage2_pre_kernel(Chain16Stage2PreArgs a) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t pref = a.prefix_lens[0];
+    const int64_t pref2 = pref + 7;
+    if (bid == 0) {
+        if (tid < 8) {
+            int64_t tok = (tid == 0) ? a.draft_next_1[6] : a.mask_token_id;
+            if (tok < 0 || tok >= 152576) tok = a.mask_token_id;
+            const int64_t pos = pref2 + tid;
+            const int64_t slot = (pos >= 0 && pos < a.max_seq) ? (int64_t)a.req_to_token[pos] : 0;
+            a.block_ids_2[tid] = tok;
+            a.df_pos_2[tid] = pos;
+            a.df_loc_2[tid] = slot;
+            a.df_loc_i32_2[tid] = (int32_t)slot;
+        }
+        if (tid < 7) {
+            const int64_t p = pref + tid;
+            if (p >= 0 && p < a.max_seq) {
+                a.df_kv_indices[p] = a.req_to_token[p];
+            }
+        }
+        if (tid == 0) {
+            a.df_kv_indptr_2[0] = 0;
+            a.df_kv_indptr_2[1] = (int32_t)pref2;
+        }
+        return;
+    }
+    const int m = bid - 1;
+    if (m >= 8) return;
+    int64_t tok = (m == 0) ? a.draft_next_1[6] : a.mask_token_id;
+    if (tok < 0 || tok >= 152576) tok = a.mask_token_id;
+    const uint4* src = reinterpret_cast<const uint4*>(a.embed_w + tok * (int64_t)a.hidden_size);
+    uint4* dst = reinterpret_cast<uint4*>(a.df_emb_out + (int64_t)m * a.hidden_size);
+    const int n_vec = a.hidden_size >> 3;
+    for (int i = tid; i < n_vec; i += 256) dst[i] = src[i];
+}
+
+// Combine stage-1 [bonus, d1[0..6]] + stage-2 [d2[0..6]] -> 15-token target verify block + KV metadata!
+// Grid = 3 WGs x 256T: WG 0 metadata, WG 1 full kv_indices copy, WG 2 SWA win_kv_indices copy.
+extern "C" __global__ void __launch_bounds__(256, 2)
+fluid_chain16_combine_kernel(Chain16CombineArgs a) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t pref = a.prefix_lens[0];
+    const int W = a.target_block_size;
+    if (bid == 0) {
+        if (tid < W) {
+            int64_t tok = a.bonus_tokens[0];
+            if (tid >= 1 && tid <= 7) tok = a.draft_next_1[tid - 1];
+            else if (tid >= 8 && tid <= 14) tok = a.draft_next_2[tid - 8];
+            else if (tid >= 15) tok = 151675;
+            if (tok < 0 || tok >= 152576) tok = 151675;
+            const int64_t pos = pref + tid;
+            const int64_t slot = (pos >= 0 && pos < a.max_seq) ? (int64_t)a.req_to_token[pos] : 0;
+            a.cand_tokens_out[tid] = tok;
+            a.positions_out[tid] = pos;
+            a.locations_out[tid] = slot;
+            a.locations_i32_out[tid] = (int32_t)slot;
+        }
+        if (tid == 0) {
+            const int32_t wlen = (pref < a.swa_size) ? (int32_t)pref : a.swa_size;
+            a.qo_indptr_out[0] = 0;
+            a.qo_indptr_out[1] = W;
+            a.kv_indptr_out[0] = 0;
+            a.kv_indptr_out[1] = (int32_t)pref;
+            a.win_kv_indptr_out[0] = 0;
+            a.win_kv_indptr_out[1] = wlen;
+            a.win_kv_offsets_out[0] = (int32_t)(pref - wlen);
+        }
+        return;
+    }
+    if (bid == 1) {
+        const int32_t n = (int32_t)pref;
+        for (int i = tid; i < n; i += 256) a.kv_indices_out[i] = a.req_to_token[i];
+        return;
+    }
+    if (bid == 2) {
+        const int32_t wlen = (pref < a.swa_size) ? (int32_t)pref : a.swa_size;
+        const int32_t wstart = (int32_t)pref - wlen;
+        for (int i = tid; i < wlen; i += 256) a.win_kv_indices_out[i] = a.req_to_token[wstart + i];
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(128, 2)
@@ -919,6 +1044,22 @@ struct FullMimoKernelTable {
     KernelDesc draft_head_bf16_m8;
     KernelDesc glue_add_rmsnorm;
     KernelDesc glue_verify_advance;
+    // Solo M=16 super-speculation kernels (direct16 & chained16!)
+    KernelDesc moear_qkv_fast16_m16_skipar;
+    KernelDesc moear_qkv_fast16_m16_ar_noid;
+    KernelDesc moear_qkv_fast16_m16_ar_ids;
+    KernelDesc moear_qkv_swa_m16_ar_noid;
+    KernelDesc moear_qkv_swa_m16_ar_ids;
+    KernelDesc xgpu_o_fast16_w8a16_m16;
+    KernelDesc persistent_layer_m16;
+    KernelDesc xgpu_o_fc5120_m16;
+    KernelDesc draft_mlp_1l_m16_norm;
+    KernelDesc draft_mlp_1l_m16_nonorm;
+    KernelDesc verify_attn_full_m16_s1;
+    KernelDesc verify_attn_dflash_m16_s1;
+    KernelDesc verify_attn_split_s2;
+    KernelDesc glue_chain16_stage2_pre;
+    KernelDesc glue_chain16_combine;
 };
 
 // Static Packet Descriptor (compiled once at init into HBM3e — GPU controller blasts the ENTIRE
@@ -1304,6 +1445,21 @@ enum FluidKernelId : int {
     K_GLUE_ADD_RMSNORM = 57,
     K_GLUE_VERIFY_ADVANCE = 58,
     K_VERIFY_ATTN_FULL_BS1_1L_FP8 = 59,
+    K_MOEAR_QKV_FAST16_M16_SKIPAR = 60,
+    K_MOEAR_QKV_FAST16_M16_AR_NOID = 61,
+    K_MOEAR_QKV_FAST16_M16_AR_IDS = 62,
+    K_MOEAR_QKV_SWA_M16_AR_NOID = 63,
+    K_MOEAR_QKV_SWA_M16_AR_IDS = 64,
+    K_XGPU_O_FAST16_W8A16_M16 = 65,
+    K_PERSISTENT_LAYER_M16 = 66,
+    K_XGPU_O_FC5120_M16 = 67,
+    K_DRAFT_MLP_1L_M16_NORM = 68,
+    K_DRAFT_MLP_1L_M16_NONORM = 69,
+    K_VERIFY_ATTN_FULL_M16_S1 = 70,
+    K_VERIFY_ATTN_DFLASH_M16_S1 = 71,
+    K_VERIFY_ATTN_SPLIT_S2 = 72,
+    K_GLUE_CHAIN16_STAGE2_PRE = 73,
+    K_GLUE_CHAIN16_COMBINE = 74,
 };
 
 static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
@@ -1368,6 +1524,21 @@ static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
         case K_GLUE_ADD_RMSNORM:         return kt.glue_add_rmsnorm;
         case K_GLUE_VERIFY_ADVANCE:      return kt.glue_verify_advance;
         case K_VERIFY_ATTN_FULL_BS1_1L_FP8: return kt.verify_attn_full_bs1_1l_fp8;
+        case K_MOEAR_QKV_FAST16_M16_SKIPAR:  return kt.moear_qkv_fast16_m16_skipar;
+        case K_MOEAR_QKV_FAST16_M16_AR_NOID: return kt.moear_qkv_fast16_m16_ar_noid;
+        case K_MOEAR_QKV_FAST16_M16_AR_IDS:  return kt.moear_qkv_fast16_m16_ar_ids;
+        case K_MOEAR_QKV_SWA_M16_AR_NOID:    return kt.moear_qkv_swa_m16_ar_noid;
+        case K_MOEAR_QKV_SWA_M16_AR_IDS:     return kt.moear_qkv_swa_m16_ar_ids;
+        case K_XGPU_O_FAST16_W8A16_M16:      return kt.xgpu_o_fast16_w8a16_m16;
+        case K_PERSISTENT_LAYER_M16:         return kt.persistent_layer_m16;
+        case K_XGPU_O_FC5120_M16:            return kt.xgpu_o_fc5120_m16;
+        case K_DRAFT_MLP_1L_M16_NORM:        return kt.draft_mlp_1l_m16_norm;
+        case K_DRAFT_MLP_1L_M16_NONORM:      return kt.draft_mlp_1l_m16_nonorm;
+        case K_VERIFY_ATTN_FULL_M16_S1:      return kt.verify_attn_full_m16_s1;
+        case K_VERIFY_ATTN_DFLASH_M16_S1:    return kt.verify_attn_dflash_m16_s1;
+        case K_VERIFY_ATTN_SPLIT_S2:         return kt.verify_attn_split_s2;
+        case K_GLUE_CHAIN16_STAGE2_PRE:      return kt.glue_chain16_stage2_pre;
+        case K_GLUE_CHAIN16_COMBINE:         return kt.glue_chain16_combine;
         default: return {};
     }
 }
@@ -1501,6 +1672,23 @@ extern "C" int full4g_init(
         kt.draft_head_bf16_m8       = lk(e_dh,   "_ZN15mimo_draft_head22mimo_draft_head_kernelILi1EEEvNS_6ParamsE.kd");
         kt.glue_add_rmsnorm         = lk(e_glue, "fluid_add_rmsnorm_kernel.kd");
         kt.glue_verify_advance      = lk(e_glue, "fluid_verify_advance_kernel.kd");
+
+        // Solo M=16 super-speculation kernels (direct16 & chained16)
+        kt.moear_qkv_fast16_m16_skipar  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb1ELb0ELb0EEEvNS_6ParamsE.kd");
+        kt.moear_qkv_fast16_m16_ar_noid = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb0ELb0EEEvNS_6ParamsE.kd");
+        kt.moear_qkv_fast16_m16_ar_ids  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb1ELb0EEEvNS_6ParamsE.kd");
+        kt.moear_qkv_swa_m16_ar_noid    = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb0ELb0ELb1EEEvNS_6ParamsE.kd");
+        kt.moear_qkv_swa_m16_ar_ids     = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb0ELb1EEEvNS_6ParamsE.kd");
+        kt.xgpu_o_fast16_w8a16_m16      = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb0EEEvNS_6ParamsE.kd");
+        kt.persistent_layer_m16         = lk(e_pl, "_ZN21mimo_persistent_layer32mimo_persistent_layer_m16_kernelILb1EEEvNS_6ParamsEi.kd");
+        kt.xgpu_o_fc5120_m16            = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi32EEEvNS_6ParamsE.kd");
+        kt.draft_mlp_1l_m16_norm        = lk(e_dfm,"_ZN18mimo_draft_mlp_fp835mimo_draft_mlp_1launch_w8a16_kernelILi16ELb1EEEvNS_6ParamsE.kd");
+        kt.draft_mlp_1l_m16_nonorm      = lk(e_dfm,"_ZN18mimo_draft_mlp_fp835mimo_draft_mlp_1launch_w8a16_kernelILi16ELb0EEEvNS_6ParamsE.kd");
+        kt.verify_attn_full_m16_s1      = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_split_stage1ILi1ELi16ELi192ELi4ELb1EEEvNS_6ParamsE.kd");
+        kt.verify_attn_dflash_m16_s1    = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_split_stage1ILi1ELi16ELi128ELi4ELb0EEEvNS_6ParamsE.kd");
+        kt.verify_attn_split_s2         = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_split_stage2ENS_6ParamsE.kd");
+        kt.glue_chain16_stage2_pre      = lk(e_glue, "fluid_chain16_stage2_pre_kernel.kd");
+        kt.glue_chain16_combine         = lk(e_glue, "fluid_chain16_combine_kernel.kd");
 
         // Allocate HBM3e kernarg pool (4096 slots × 768B = 3.0 MB/GPU) & program op tables
         (void)hipMalloc(&gf->d_exp_ops[g], 4096 * sizeof(AqlOpDesc));
