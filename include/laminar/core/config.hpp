@@ -24,6 +24,9 @@ struct LaminarConfig {
     int hicache_write_through_threshold = 2;                       // Hit count threshold for selective write-through
     int state_pool_slots = 64;            // GPU state cache slots for hybrid recurrent/linear models
     int64_t cpu_state_cache_mb = 512;     // Overlapped pinned host RAM state cache in MiB (0 = disabled)
+    bool swa_ring_pool = true;            // Decouple SWA-128 layers into fixed circular ring buffers
+    int swa_ring_stride = 256;            // Slots per active request in SWA circular ring (>= sliding_window + 32)
+    std::string kv_cache_dtype = "bf16";  // Target KV cache storage dtype: bf16 (default, fastest short-ctx) | fp8 (E4M3FNUZ, 2x cap / 1M+ KV)
     bool enable_prefix_cache = true;
     int prefill_chunk_size = 16384;
     int prefill_slice_layers = 8;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)

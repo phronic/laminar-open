@@ -35,6 +35,7 @@ using v4f = __attribute__((ext_vector_type(4))) float;
 using v4i = __attribute__((ext_vector_type(4))) int;
 using v2i = __attribute__((ext_vector_type(2))) int;
 
+using v2f = __attribute__((ext_vector_type(2))) float;
 __device__ __forceinline__ float fast_exp2f(float x) {
     return __builtin_amdgcn_exp2f(x);
 }
@@ -258,6 +259,93 @@ __global__ void __launch_bounds__(64, 4) paged_attention_bf16_kernel(
     } else {
         inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
     }
+
+    uint16_t* op = out + (static_cast<size_t>(q_global) * nq + h) * v_dim;
+    if (lane < v_dim) op[lane] = f32_to_bf16(acc[0] * inv_l);
+    if (lane + 64 < v_dim) op[lane + 64] = f32_to_bf16(acc[1] * inv_l);
+}
+__global__ void __launch_bounds__(64, 4) paged_attention_fp8_fnuz_kernel(
+    const uint16_t* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int32_t* kv_slots,
+    const int32_t* kv_offsets,
+    const int32_t* q_offsets,
+    const uint16_t* sinks,
+    uint16_t* out,
+    int bs, int nq, int nkv, int head_dim, int v_dim,
+    int sliding_window, float sm_scale, float k_scale, float v_scale) {
+    const int q_global = blockIdx.x;
+    const int h = blockIdx.y;
+    const int lane = threadIdx.x;  // 0..63
+
+    int b = 0;
+    while (b + 1 < bs && q_global >= q_offsets[b + 1]) ++b;
+    const int q_beg = q_offsets[b];
+    const int q_len = q_offsets[b + 1] - q_beg;
+    const int q_local = q_global - q_beg;
+    const int kv_beg = kv_offsets[b];
+    const int kv_len = kv_offsets[b + 1] - kv_beg;
+    const int q_pos_in_kv = (kv_len - q_len) + q_local;
+
+    const int k_lo = (sliding_window > 0) ? max(0, q_pos_in_kv - sliding_window) : 0;
+    const int k_hi = min(kv_len - 1, q_pos_in_kv);
+    const int kvh = (h * nkv) / nq;
+
+    const uint16_t* qp = q + (static_cast<size_t>(q_global) * nq + h) * head_dim;
+    float qr[4] = {0.f, 0.f, 0.f, 0.f};
+    const int n_q_iters = (head_dim + 63) >> 6;
+    for (int i = 0; i < n_q_iters; ++i) {
+        int d = i * 64 + lane;
+        if (d < head_dim) qr[i] = bf16_to_f32(qp[d]);
+    }
+
+    const float eff_sm_scale = sm_scale * k_scale;
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc[2] = {0.f, 0.f};
+
+    for (int t = k_lo; t <= k_hi; ++t) {
+        int32_t slot = kv_slots[kv_beg + t];
+        if (slot < 0) continue;
+        const uint8_t* kp = k_cache + (static_cast<size_t>(slot) * nkv + kvh) * head_dim;
+        float dot = 0.0f;
+        for (int i = 0; i < n_q_iters; ++i) {
+            int d = i * 64 + lane;
+            if (d < head_dim) {
+                v2f f = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(kp[d]), false);
+                dot += qr[i] * f[0];
+            }
+        }
+        float score = wave_sum(dot) * eff_sm_scale;
+        float new_m = fmaxf(m_run, score);
+        float alpha = (m_run > -1e20f) ? expf(m_run - new_m) : 0.0f;
+        float p = expf(score - new_m);
+        l_run = l_run * alpha + p;
+        m_run = new_m;
+
+        const uint8_t* vp = v_cache + (static_cast<size_t>(slot) * nkv + kvh) * v_dim;
+        if (lane < v_dim) {
+            v2f fv = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(vp[lane]), false);
+            acc[0] = acc[0] * alpha + p * fv[0];
+        }
+        if (lane + 64 < v_dim) {
+            v2f fv = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(vp[lane + 64]), false);
+            acc[1] = acc[1] * alpha + p * fv[0];
+        }
+    }
+
+    float inv_l = 0.0f;
+    if (sinks != nullptr) {
+        float sv = bf16_to_f32(sinks[h]);
+        float mg = fmaxf(m_run, sv);
+        float w_att = (m_run > -1e20f) ? expf(m_run - mg) : 0.0f;
+        float denom = l_run * w_att + expf(sv - mg);
+        inv_l = (denom > 0.0f) ? (w_att / denom) : 0.0f;
+    } else {
+        inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    }
+    inv_l *= v_scale;
 
     uint16_t* op = out + (static_cast<size_t>(q_global) * nq + h) * v_dim;
     if (lane < v_dim) op[lane] = f32_to_bf16(acc[0] * inv_l);
@@ -1128,6 +1216,25 @@ void paged_attention_bf16(
             bs, nq, nkv, head_dim, v_dim, sliding_window, sm_scale);
     }
 }
+void paged_attention_fp8_fnuz(
+    const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const int32_t* kv_slots, const int32_t* kv_offsets, const int32_t* q_offsets,
+    const uint16_t* sinks, uint16_t* out,
+    int bs, int nq, int nkv, int head_dim, int v_dim,
+    int sliding_window, float sm_scale, float k_scale, float v_scale, hipStream_t stream,
+    int total_q) {
+    if (total_q < 0) {
+        int32_t h_tot = 0;
+        (void)hipMemcpyAsync(&h_tot, q_offsets + bs, sizeof(int32_t), hipMemcpyDeviceToHost, stream);
+        (void)hipStreamSynchronize(stream);
+        total_q = h_tot;
+    }
+    if (total_q <= 0) return;
+    hipLaunchKernelGGL(
+        paged_attention_fp8_fnuz_kernel, dim3(total_q, nq), dim3(64), 0, stream,
+        q, k_cache, v_cache, kv_slots, kv_offsets, q_offsets, sinks, out,
+        bs, nq, nkv, head_dim, v_dim, sliding_window, sm_scale, k_scale, v_scale);
+}
 
 void mimo_router_topk(
     const float* logits_f32, const float* bias_f32, int32_t* out_ids, float* out_tw,
@@ -1768,21 +1875,70 @@ __global__ void gather_kv_contiguous_bf16_kernel(
     const int32_t* __restrict__ kv_slots,
     uint16_t* __restrict__ k_contig,
     uint16_t* __restrict__ v_contig,
+    const int32_t* __restrict__ dst_indices,
     int total_kv, int k_row_elems, int v_row_elems) {
     const int t = blockIdx.x;
     if (t >= total_kv) return;
     const int32_t slot = kv_slots[t];
     const int tid = threadIdx.x;
     if (slot < 0) return;
+    const int dst_t = dst_indices ? dst_indices[t] : t;
+    if (dst_t < 0) return;
     const uint4* k_src = reinterpret_cast<const uint4*>(k_cache + static_cast<size_t>(slot) * k_row_elems);
-    uint4* k_dst = reinterpret_cast<uint4*>(k_contig + static_cast<size_t>(t) * k_row_elems);
+    uint4* k_dst = reinterpret_cast<uint4*>(k_contig + static_cast<size_t>(dst_t) * k_row_elems);
     const int k_vec = k_row_elems >> 3;
     for (int i = tid; i < k_vec; i += blockDim.x) k_dst[i] = k_src[i];
 
     const uint4* v_src = reinterpret_cast<const uint4*>(v_cache + static_cast<size_t>(slot) * v_row_elems);
-    uint4* v_dst = reinterpret_cast<uint4*>(v_contig + static_cast<size_t>(t) * v_row_elems);
+    uint4* v_dst = reinterpret_cast<uint4*>(v_contig + static_cast<size_t>(dst_t) * v_row_elems);
     const int v_vec = v_row_elems >> 3;
     for (int i = tid; i < v_vec; i += blockDim.x) v_dst[i] = v_src[i];
+}
+__global__ void gather_kv_contiguous_fp8_fnuz_to_bf16_kernel(
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    const int32_t* __restrict__ kv_slots,
+    uint16_t* __restrict__ k_contig,
+    uint16_t* __restrict__ v_contig,
+    const int32_t* __restrict__ dst_indices,
+    int total_kv, int k_row_elems, int v_row_elems,
+    float k_scale, float v_scale) {
+    const int t = blockIdx.x;
+    if (t >= total_kv) return;
+    const int32_t slot = kv_slots[t];
+    if (slot < 0) return;
+    const int dst_t = dst_indices ? dst_indices[t] : t;
+    if (dst_t < 0) return;
+    const int tid = threadIdx.x;
+
+    // 4 FP8 bytes -> 4 BF16 shorts (8 bytes) via native v_cvt_pk_f32_fp8!
+    const uint32_t* k_src4 = reinterpret_cast<const uint32_t*>(k_cache + static_cast<size_t>(slot) * k_row_elems);
+    uint2* k_dst4 = reinterpret_cast<uint2*>(k_contig + static_cast<size_t>(dst_t) * k_row_elems);
+    const int k_vec4 = k_row_elems >> 2;
+    for (int i = tid; i < k_vec4; i += blockDim.x) {
+        const uint32_t u = k_src4[i];
+        v2f f0 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(u), false);
+        v2f f1 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(u), true);
+        uint32_t b0 = static_cast<uint32_t>(f32_to_bf16(f0[0] * k_scale))
+                    | (static_cast<uint32_t>(f32_to_bf16(f0[1] * k_scale)) << 16);
+        uint32_t b1 = static_cast<uint32_t>(f32_to_bf16(f1[0] * k_scale))
+                    | (static_cast<uint32_t>(f32_to_bf16(f1[1] * k_scale)) << 16);
+        k_dst4[i] = make_uint2(b0, b1);
+    }
+
+    const uint32_t* v_src4 = reinterpret_cast<const uint32_t*>(v_cache + static_cast<size_t>(slot) * v_row_elems);
+    uint2* v_dst4 = reinterpret_cast<uint2*>(v_contig + static_cast<size_t>(dst_t) * v_row_elems);
+    const int v_vec4 = v_row_elems >> 2;
+    for (int i = tid; i < v_vec4; i += blockDim.x) {
+        const uint32_t u = v_src4[i];
+        v2f f0 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(u), false);
+        v2f f1 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(u), true);
+        uint32_t b0 = static_cast<uint32_t>(f32_to_bf16(f0[0] * v_scale))
+                    | (static_cast<uint32_t>(f32_to_bf16(f0[1] * v_scale)) << 16);
+        uint32_t b1 = static_cast<uint32_t>(f32_to_bf16(f1[0] * v_scale))
+                    | (static_cast<uint32_t>(f32_to_bf16(f1[1] * v_scale)) << 16);
+        v_dst4[i] = make_uint2(b0, b1);
+    }
 }
 
 __global__ void shard_topk64_lse_f32_kernel(
@@ -2085,13 +2241,30 @@ void gather_kv_contiguous_bf16(
     const int32_t* kv_slots,
     uint16_t* k_contig, uint16_t* v_contig,
     int total_kv, int nkv, int head_dim, int v_dim,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const int32_t* dst_indices) {
     if (total_kv <= 0) return;
     const int k_row = nkv * head_dim;
     const int v_row = nkv * v_dim;
     hipLaunchKernelGGL(
         gather_kv_contiguous_bf16_kernel, dim3(total_kv), dim3(256), 0, stream,
-        k_cache, v_cache, kv_slots, k_contig, v_contig, total_kv, k_row, v_row);
+        k_cache, v_cache, kv_slots, k_contig, v_contig, dst_indices, total_kv, k_row, v_row);
+}
+void gather_kv_contiguous_fp8_fnuz_to_bf16(
+    const uint8_t* k_cache, const uint8_t* v_cache,
+    const int32_t* kv_slots,
+    uint16_t* k_contig, uint16_t* v_contig,
+    int total_kv, int nkv, int head_dim, int v_dim,
+    float k_scale, float v_scale,
+    hipStream_t stream,
+    const int32_t* dst_indices) {
+    if (total_kv <= 0) return;
+    const int k_row = nkv * head_dim;
+    const int v_row = nkv * v_dim;
+    hipLaunchKernelGGL(
+        gather_kv_contiguous_fp8_fnuz_to_bf16_kernel, dim3(total_kv), dim3(256), 0, stream,
+        k_cache, v_cache, kv_slots, k_contig, v_contig, dst_indices,
+        total_kv, k_row, v_row, k_scale, v_scale);
 }
 
 void shard_topk64_lse_f32(

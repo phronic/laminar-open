@@ -859,6 +859,7 @@ struct FullMimoKernelTable {
     KernelDesc moear_qkv_swa_ar_noid;       // SWA L1 (after Dense L0): skip_ar=false, moe_ids=false, M<=8, preload=true
     KernelDesc moear_qkv_swa_ar_ids;        // SWA L2..L46 (after MoE): skip_ar=false, moe_ids=true, M<=8, preload=true
     KernelDesc verify_attn_full_bs1_1l;     // 1-launch fused 32x32x8 bs=1 Full Attn (d=192, causal, fast_i32, fused_s2)
+    KernelDesc verify_attn_full_bs1_1l_fp8; // 1-launch fused 32x32x8 bs=1 Full Attn FP8 E4M3FNUZ KV!
     KernelDesc xgpu_o_fast16_w8a16;         // L0 + DFlash o_proj (W8A16 + xGMI AR + resid + norm)
     KernelDesc dense_gu_silu;               // L0 Dense MLP gate_up + SiLU
     KernelDesc dense_down;                  // L0 Dense MLP down
@@ -1302,6 +1303,7 @@ enum FluidKernelId : int {
     K_DRAFT_HEAD_BF16_M8 = 56,
     K_GLUE_ADD_RMSNORM = 57,
     K_GLUE_VERIFY_ADVANCE = 58,
+    K_VERIFY_ATTN_FULL_BS1_1L_FP8 = 59,
 };
 
 static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
@@ -1365,6 +1367,7 @@ static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
         case K_DRAFT_HEAD_BF16_M8:       return kt.draft_head_bf16_m8;
         case K_GLUE_ADD_RMSNORM:         return kt.glue_add_rmsnorm;
         case K_GLUE_VERIFY_ADVANCE:      return kt.glue_verify_advance;
+        case K_VERIFY_ATTN_FULL_BS1_1L_FP8: return kt.verify_attn_full_bs1_1l_fp8;
         default: return {};
     }
 }
@@ -1438,6 +1441,7 @@ extern "C" int full4g_init(
         kt.moear_qkv_swa_ar_noid    = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb0ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_ar_ids     = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.verify_attn_full_bs1_1l  = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_gqa_q8_32x32_bs1_stage1ILi192ELi4ELi8ELb1ELb1ELi0ELb1EEEvNS_6ParamsE.kd");
+        kt.verify_attn_full_bs1_1l_fp8 = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_gqa_q8_32x32_bs1_stage1ILi192ELi4ELi8ELb1ELb1ELi1ELb1EEEvNS_6ParamsE.kd");
         kt.xgpu_o_fast16_w8a16      = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.dense_gu_silu            = lk(e_dm, "_ZN14mimo_dense_mlp30mimo_dense_gate_up_silu_kernelENS_6ParamsE.kd");
         kt.dense_down               = lk(e_dm, "_ZN14mimo_dense_mlp22mimo_dense_down_kernelENS_6ParamsE.kd");

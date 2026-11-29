@@ -162,6 +162,7 @@ struct GenerationRequest {
     int gpu_cached_prefix_len = 0;
     int cpu_restored_prefix_len = 0;
     int32_t active_state_slot = -1;
+    int32_t swa_ring_slot = -1;         // Decoupled SWA circular ring slot index (-1 = legacy monolithic KV)
     int state_cached_prefix_len = 0;
     int h2d_layer_consumer_id = -1;     // Furnace LayerDoneCounter consumer slot (-1 = no layer-wise H2D in flight)
     uint64_t h2d_layer_fence_id = 0;    // Non-zero when async layer-wise Host->GPU KV load-back is in flight

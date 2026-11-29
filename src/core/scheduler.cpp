@@ -84,7 +84,7 @@ LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model
           model.kv_transfer_backend(),
           parse_write_policy(cfg.hicache_write_policy),
           cfg.hicache_write_through_threshold,
-          cfg.state_pool_slots,
+          cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots,
           cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
           model.state_transfer_backend()) {}
 
@@ -180,6 +180,7 @@ void LaminarScheduler::admit_waiting() {
         req.gpu_cached_prefix_len = alloc.gpu_cached_prefix_len;
         req.cpu_restored_prefix_len = alloc.cpu_restored_prefix_len;
         req.active_state_slot = alloc.state.active_state_slot;
+        req.swa_ring_slot = kv_.spec().swa_ring_decoupled ? alloc.state.active_state_slot : -1;
         req.state_cached_prefix_len = alloc.state.matched_prefix_len;
         req.h2d_layer_consumer_id = alloc.kv_load_handle.consumer_id;
         req.h2d_layer_fence_id = alloc.kv_load_handle.fence_id;
@@ -545,6 +546,9 @@ bool LaminarScheduler::step_once() {
                 br->h2d_layer_consumer_id = -1;
                 br->h2d_layer_fence_id = 0;
                 br->prefill_cursor = br->prompt_len();
+                if (br->multimodal.empty() && br->prompt_len() > kv_.spec().sliding_window) {
+                    kv_.checkpoint_request_state(brid, br->prompt_token_ids, br->prompt_len());
+                }
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     auto pit = std::find(prefilling_.begin(), prefilling_.end(), brid);
@@ -605,7 +609,11 @@ bool LaminarScheduler::step_once() {
     //   cfg_.prefill_slice_layers (8 layers) so Express Decode preempts cleanly with <16ms max ITL!
     int eff_chunk = cfg_.prefill_chunk_size;
     if (has_decode && req_sp->prefill_layer_cursor == 0) {
-        eff_chunk = std::min(eff_chunk, 512);
+        int mode2_cap = 512;
+        if (kv_.spec().swa_ring_decoupled && kv_.spec().sliding_window > 0 && kv_.spec().swa_ring_stride > kv_.spec().sliding_window) {
+            mode2_cap = std::min(mode2_cap, kv_.spec().swa_ring_stride - kv_.spec().sliding_window);
+        }
+        eff_chunk = std::min(eff_chunk, mode2_cap);
     } else if (req_sp->prefill_layer_cursor > 0 && req_sp->prefill_slice_chunk_end > c0) {
         eff_chunk = req_sp->prefill_slice_chunk_end - c0;
     }
@@ -628,11 +636,10 @@ bool LaminarScheduler::step_once() {
     req_sp->h2d_layer_consumer_id = -1;
     req_sp->h2d_layer_fence_id = 0;
     req_sp->prefill_cursor = c1;
-    // Tandem recurrent state checkpointing at prefill chunk boundaries (no-op if no recurrent state)
-    if (req_sp->multimodal.empty() && c1 > c0) {
-        kv_.checkpoint_request_state(rid, req_sp->prompt_token_ids, c1);
-    }
-
+    // Tandem recurrent/SWA-ring state checkpointing at exact prefill chunk boundaries
+        if (req_sp->multimodal.empty() && c1 > kv_.spec().sliding_window) {
+            kv_.checkpoint_request_state(rid, req_sp->prompt_token_ids, c1);
+        }
     {
         std::lock_guard<std::mutex> lk(mu_);
         prefill_chunks_total_ += 1;
@@ -681,6 +688,8 @@ Json LaminarScheduler::snapshot_metrics() const {
     kvj["active_slots"] = kvs.active_slots;
     kvj["cached_evictable_slots"] = kvs.cached_evictable_slots;
     kvj["swa_reclaimed_slots"] = kvs.swa_reclaimed_slots;
+    kvj["swa_ring_decoupled"] = kvs.swa_ring_decoupled;
+    kvj["swa_ring_stride"] = kvs.swa_ring_stride;
     kvj["prefix_hit_rate"] = kvs.prefix_hit_rate;
 
     Json cpuj = Json::object();

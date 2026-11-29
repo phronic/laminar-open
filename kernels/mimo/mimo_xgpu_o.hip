@@ -4580,6 +4580,11 @@ __global__ void __launch_bounds__(256, 4) dflash_post_draft_setup_kernel(DflashP
   const int win_ind_i64 = (p.flags >> 7) & 1;
   const int win_idx_i32 = (p.flags >> 8) & 1;
   const int map_i64     = (p.flags >> 9) & 1;
+  // bit 10: SWA circular ring mode! When set, `token_mapping` encodes `(int64_t)swa_ring_stride`,
+  // and `req_pool_indices[b]` holds the request's SWA ring base slot `ring_base = ring_slot * stride`
+  // (or ring_slot when ring_stride > 0), mapping pos -> ring_base + (pos % swa_ring_stride)!
+  const int swa_ring_mode = (p.flags >> 10) & 1;
+  const int64_t swa_ring_stride = swa_ring_mode ? (int64_t)reinterpret_cast<uintptr_t>(p.token_mapping) : 0;
 
   const int n_tok = p.bs * p.block_size;
   const int n_full_wgs = (p.kv_indices) ? (p.bs * p.full_wgs_per_req) : 0;
@@ -4595,12 +4600,18 @@ __global__ void __launch_bounds__(256, 4) dflash_post_draft_setup_kernel(DflashP
       const int64_t pos = p.positions[t];
       const int64_t loc = p.out_cache_loc[t];
       p.draft_tokens_out[t] = tok;
-      if (p.g_input_ids) p.g_input_ids[t] = tok;
+      if (p.g_input_ids && !swa_ring_mode) p.g_input_ids[t] = tok;
+      // In swa_ring_mode, `g_input_ids` carries the int64_t Full-Attn `locations` buffer so BOTH
+      // `locations` (int64) and `swa_out_cache_loc` (int64 SWA ring locations) are updated every burst step!
+      if (p.g_input_ids && swa_ring_mode) p.g_input_ids[t] = loc;
       if (p.g_positions) p.g_positions[t] = pos;
       if (p.g_out_cache_loc) store_i32_or_i64(p.g_out_cache_loc, t, loc, g_loc_i64);
       if (p.swa_out_cache_loc) {
         int64_t swa_loc = -1;
-        if (loc >= 0) {
+        if (swa_ring_mode && swa_ring_stride > 0) {
+          const int64_t ring_base = p.g_seq_lens ? p.g_seq_lens[b] : 0;
+          swa_loc = (pos >= 0) ? (ring_base + (pos % swa_ring_stride)) : -1;
+        } else if (loc >= 0) {
           swa_loc = p.token_mapping ? load_i32_or_i64(p.token_mapping, (int)loc, map_i64) : loc;
         }
         p.swa_out_cache_loc[t] = swa_loc;
@@ -4611,7 +4622,6 @@ __global__ void __launch_bounds__(256, 4) dflash_post_draft_setup_kernel(DflashP
         p.swa_out_cache_loc[t] = 0;
       }
     }
-    // 2) Per-request metadata + small prefix sums (bs <= 16)
     if (tid == 0) {
       int64_t full_acc = 0;
       int64_t win_acc = 0;
@@ -4622,7 +4632,7 @@ __global__ void __launch_bounds__(256, 4) dflash_post_draft_setup_kernel(DflashP
         const int64_t len = load_i32_or_i64(p.prefix_lens, b, len_i64);
         const int64_t req_idx = load_i32_or_i64(p.req_pool_indices, b, req_i64);
         if (p.g_req_pool_indices) p.g_req_pool_indices[b] = req_idx;
-        if (p.g_seq_lens) p.g_seq_lens[b] = len;
+        if (p.g_seq_lens && !swa_ring_mode) p.g_seq_lens[b] = len;
         if (p.qo_indptr) store_i32_or_i64(p.qo_indptr, b + 1, (int64_t)(b + 1) * p.block_size, qo_i64);
         full_acc += len;
         if (p.kv_indptr) store_i32_or_i64(p.kv_indptr, b + 1, full_acc, kv_ind_i64);
@@ -4675,7 +4685,16 @@ __global__ void __launch_bounds__(256, 4) dflash_post_draft_setup_kernel(DflashP
     void* dst = win_idx_i32
         ? (void*)(reinterpret_cast<int32_t*>(p.win_kv_indices) + win_off)
         : (void*)(reinterpret_cast<int64_t*>(p.win_kv_indices) + win_off);
-    if (!p.token_mapping) {
+    if (swa_ring_mode && swa_ring_stride > 0) {
+      const int64_t ring_base = p.g_seq_lens ? p.g_seq_lens[b] : 0;
+      const int stride = p.win_wgs_per_req * 256;
+      const int start = sub * 256 + tid;
+      for (int col = start; col < wlen; col += stride) {
+        const int64_t mapped = ring_base + ((wstart + (int64_t)col) % swa_ring_stride);
+        if (win_idx_i32) reinterpret_cast<int32_t*>(dst)[col] = (int32_t)mapped;
+        else reinterpret_cast<int64_t*>(dst)[col] = mapped;
+      }
+    } else if (!p.token_mapping) {
       copy_kv_range_vec4(src, dst, wlen, win_idx_i32, sub, p.win_wgs_per_req, tid);
     } else {
       const int stride = p.win_wgs_per_req * 256;
