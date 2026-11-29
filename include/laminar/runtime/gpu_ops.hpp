@@ -35,6 +35,20 @@ void rmsnorm_bf16(
     const uint16_t* x, const uint16_t* w, uint16_t* out,
     int M, int D, float eps, hipStream_t stream);
 
+// Fused Residual Add + RMSNorm: resid[M, D] += x[M, D]; out[M, D] = rmsnorm(resid[M, D], w[D], eps)
+void add_rmsnorm_bf16(
+    const uint16_t* x, uint16_t* resid, const uint16_t* w, uint16_t* out,
+    int M, int D, float eps, hipStream_t stream);
+// Fused Residual Add + RMSNorm + Per-Token FP8 E4M3FNUZ Quant (eliminates 2 kernels + HBM roundtrip per layer!)
+void add_rmsnorm_quant_fp8_fnuz(
+    const uint16_t* x, uint16_t* resid, const uint16_t* w,
+    uint8_t* out_fp8, float* out_scale,
+    int M, int D, float eps, hipStream_t stream);
+// Fused RMSNorm + Per-Token FP8 E4M3FNUZ Quant (when x == nullptr, no residual add)
+void rmsnorm_quant_fp8_fnuz(
+    const uint16_t* x, const uint16_t* w,
+    uint8_t* out_fp8, float* out_scale,
+    int M, int D, float eps, hipStream_t stream);
 // LayerNorm with optional bias: out[M, D] = layernorm(x[M, D], w[D], b[D], eps)
 void layernorm_bf16(
     const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* out,
@@ -93,16 +107,15 @@ void build_rope_cache_bf16(
 
 // DFlash context KV scatter (K-RMSNorm + rotary_dim=64 RoPE + V * 0.612 across 5 layers)
 void dflash_ctx_kv_scatter(
-    const uint16_t* flat_kv,             // [M, 5 * 2 * 2 * 128]
+    const uint16_t* flat_kv,             // [M, 5 * 2 * nkv * 128]
     const uint16_t* const k_norm_w[5],   // 5 x [128] BF16
     const uint16_t* cos_sin_swa,         // [max_pos, 64] BF16
     const int64_t* positions,            // [M]
     const int64_t* kv_locs,              // [M]
-    uint16_t* const k_caches[5],         // 5 x [kv_cap, 2, 128]
-    uint16_t* const v_caches[5],         // 5 x [kv_cap, 2, 128]
+    uint16_t* const k_caches[5],         // 5 x [kv_cap, nkv, 128]
+    uint16_t* const v_caches[5],         // 5 x [kv_cap, nkv, 128]
     int64_t k_stride_tok, int64_t v_stride_tok,
-    int M, float eps, float v_scale, hipStream_t stream);
-
+    int M, float eps, float v_scale, hipStream_t stream, int nkv = 2);
 // Copy `[M, H]` into slot `slot_idx` of `[M, 5*H]` aux concat buffer
 void capture_aux_slot(
     const uint16_t* resid, uint16_t* aux_cat, int slot_idx, int M, int H, hipStream_t stream);
@@ -379,6 +392,17 @@ void rvq_encode_step(
 void tp4_p2p_allreduce_bf16(
     uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]);
 
+// P2P xGMI KV head gather/scatter for seamless TP4 <-> DP4 hot-switching (runs on owning GPU!)
+// Gather: copies [count] slots from 4 peer TP4 KV slabs [kv_cap, nkv_tp4, D] -> local DP4 slab [kv_cap, 4*nkv_tp4, D]
+void gather_kv_tp4_to_dp4_bf16(
+    const uint16_t* const src_peers[4], uint16_t* dst_dp4,
+    const int32_t* slots, int count, int nkv_tp4, int head_dim, hipStream_t stream,
+    const int32_t* src_slots = nullptr, bool src_is_fp8 = false);
+// Scatter: copies head slice `dst_rank` from owner's DP4 KV slab [kv_cap, 4*nkv_tp4, D] -> local TP4 slab [kv_cap, nkv_tp4, D]
+void scatter_kv_dp4_to_tp4_bf16(
+    const uint16_t* src_dp4, uint16_t* dst_tp4,
+    const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream,
+    const int32_t* dst_slots = nullptr, bool dst_is_fp8 = false);
 // Fast 1-launch GPU flag-only IPC reset (~12 us vs ~5 ms for 280MB hipMemsetAsync!)
 // Clears ONLY the small flag tails in mq_ipc_buf, xo_ipc_buf (legacy+HI), dh_ipc_buf,
 // plus ctl/tag/rdy/done_cnt/pflags buffers, and sets mq_ctl[0]=xo_ctl[0]=dh_ctl[0]=1.

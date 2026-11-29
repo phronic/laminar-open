@@ -190,7 +190,9 @@ public:
         return decode_step(one).at(req.request_id);
     }
 
-    /// Runtime diagnostics surfaced by `/health` and `/v1/metrics.json`.
+    /// Optional hook called before committing a finished request's KV slots into the radix prefix cache
+    /// (used by Dual-Topology DP4+EP4 to ensure TP4 KV slabs are synced before radix commit).
+    virtual void on_request_finished(GenerationRequest& req) { (void)req; }
     virtual Json runtime_info() const {
         Json j = Json::object();
         j["model_type"] = model_type();

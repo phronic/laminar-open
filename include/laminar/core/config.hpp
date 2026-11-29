@@ -38,8 +38,10 @@ struct LaminarConfig {
     int spec_burst_steps = 4;
     bool enable_dflash = true;
     bool adaptive_spec = true;
-    int spec_block_size = 0;  // 0 = auto (adaptive K(B)), or fixed block_size in {4, 5, 6, 8, 16}
+    int spec_block_size = 0;  // 0 = auto (adaptive K(B)), or fixed block_size in {3, 4, 5, 6, 8, 16}
     std::string solo_m16_mode = "auto";  // auto | off | direct16 | chained16 | tree16
+    bool enable_dp4_ep4 = true;          // Dual-Topology Hot-Switch: TP4 (bs < min_bs) <-> DP4+EP4 (bs >= min_bs)
+    int dp4_ep4_min_bs = 65;             // Crossover: TP4 Mega-Graph+AdaptiveK for bs<=64, DP4+EP4 for bs=65..256 (tunable via --dp4-ep4-min-bs)
     bool enable_multimodal = true;
     bool enable_vision = true;
     bool enable_audio = true;

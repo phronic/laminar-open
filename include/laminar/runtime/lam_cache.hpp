@@ -17,6 +17,7 @@ constexpr uint64_t LAM_TENSOR_ALIGN = 256;
 
 /// Header flags
 constexpr uint32_t LAM_FLAG_HAS_DFLASH = 1u << 0;
+constexpr uint32_t LAM_FLAG_HAS_DP4_EP4 = 1u << 1;
 
 /// Fixed 128-byte binary header at offset 0 of every per-rank `.lam.r{rank}` file.
 struct LamFileHeader {

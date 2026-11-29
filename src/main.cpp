@@ -49,7 +49,7 @@ void print_usage() {
         "  --kv-cache-dtype <TYPE>       KV cache dtype: bf16 | fp8 (default: bf16)\n"
         "  --disable-prefix-cache        Disable GPU+CPU radix prefix caching\n"
         "  --max-seq-len <N>             Max sequence length (default: 32768)\n"
-        "  --max-num-seqs <N>            Max concurrent sequences (default: 32)\n"
+        "  --max-num-seqs <N>            Max concurrent sequences (default: 64, up to 256 with DP4+EP4)\n"
         "  --prefill-slice-layers <N>    Mode 2 layers per prefill slice while decode active (default: 2)\n"
         "  --mode2-chunk-size <N>        Mode 2 bulk prefill chunk size in tokens (default: 8192)\n"
         "  --mode2-concurrent-streams    Enable concurrent LOW-prio bulk + HIGH-prio express streams\n"
@@ -58,6 +58,9 @@ void print_usage() {
         "  --piggyback-max-decode-seqs <N> Max active decode seqs for piggybacking (default: 32)\n"
         "  --prefill-chunk-size <N>      Prefill chunk size in tokens (default: 16384)\n"
         "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 4)\n"
+        "  --enable-dp4-ep4              Enable Dual-Topology TP4 <-> DP4+EP4 hot-switch (default: on)\n"
+        "  --disable-dp4-ep4             Disable DP4+EP4 throughput plane (TP4 only)\n"
+        "  --dp4-ep4-min-bs <N>          Batch size threshold to hot-switch to DP4+EP4 (default: 65)\n"
         "  --disable-dflash              Disable DFlash speculative AQL burst\n"
         "  --adaptive-spec               Enable adaptive speculation length K(B) (default: enabled)\n"
         "  --no-adaptive-spec            Disable adaptive speculation length (fixed block_size=8)\n"
@@ -138,6 +141,9 @@ int main(int argc, char** argv) {
         else if (a == "--piggyback-max-decode-seqs") cfg.piggyback_max_decode_seqs = std::stoi(need_val("--piggyback-max-decode-seqs"));
         else if (a == "--prefill-chunk-size") cfg.prefill_chunk_size = std::stoi(need_val("--prefill-chunk-size"));
         else if (a == "--spec-burst-steps") cfg.spec_burst_steps = std::stoi(need_val("--spec-burst-steps"));
+        else if (a == "--enable-dp4-ep4") cfg.enable_dp4_ep4 = true;
+        else if (a == "--disable-dp4-ep4") cfg.enable_dp4_ep4 = false;
+        else if (a == "--dp4-ep4-min-bs") cfg.dp4_ep4_min_bs = std::stoi(need_val("--dp4-ep4-min-bs"));
         else if (a == "--api-key") cfg.api_key = need_val("--api-key");
         else if (a == "--disable-dflash") cfg.enable_dflash = false;
         else if (a == "--adaptive-spec") cfg.adaptive_spec = true;

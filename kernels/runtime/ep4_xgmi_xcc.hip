@@ -210,7 +210,7 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
                 self_dst[1] = src_v[1];
                 if (tid < 8) {
                     int32_t eid = p.ids_local[r * 8 + tid];
-                    p.ep_ids_out[(rank * Ml + r) * 8 + tid] = (eid >= ep_lo && eid < ep_hi) ? eid : -1;
+                    p.ep_ids_out[(rank * Ml + r) * 8 + tid] = (eid >= ep_lo && eid < ep_hi) ? (eid - ep_lo) : -1;
                     p.ep_tw_out[(rank * Ml + r) * 8 + tid]  = p.tw_local[r * 8 + tid];
                 }
             }
@@ -230,7 +230,7 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
                 __syncthreads();
                 if (tid < 8) {
                     int32_t eid = s_ids[tid];
-                    int32_t masked = (eid >= plo && eid < phi) ? eid : -1;
+                    int32_t masked = (eid >= plo && eid < phi) ? (eid - plo) : -1;
                     size_t peer_row_base = (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r);
                     st_sys32(&p.ipc[my_peer].disp_ids[peer_row_base * 8 + tid], uint32_t(masked));
                     st_sys32(&p.ipc[my_peer].disp_tw[peer_row_base * 8 + tid], __float_as_uint(s_tw[tid]));
@@ -292,7 +292,7 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
             self_dst[0] = v0; self_dst[1] = v1;
             if (tid < 8) {
                 int32_t eid = s_ids[tid];
-                p.ep_ids_out[(rank * Ml + r) * 8 + tid] = (eid >= ep_lo && eid < ep_hi) ? eid : -1;
+                p.ep_ids_out[(rank * Ml + r) * 8 + tid] = (eid >= ep_lo && eid < ep_hi) ? (eid - ep_lo) : -1;
                 p.ep_tw_out[(rank * Ml + r) * 8 + tid]  = s_tw[tid];
             }
             uint16_t b[16];
@@ -324,7 +324,7 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
                 if (tid < 8) {
                     int32_t eid = s_ids[tid];
                     int plo = peer * EXP_PER_RANK, phi = plo + EXP_PER_RANK;
-                    int32_t masked = (eid >= plo && eid < phi) ? eid : -1;
+                    int32_t masked = (eid >= plo && eid < phi) ? (eid - plo) : -1;
                     st_sys32(&p.ipc[peer].disp_ids[peer_row_base * 8 + tid], uint32_t(masked));
                     st_sys32(&p.ipc[peer].disp_tw[peer_row_base * 8 + tid], __float_as_uint(s_tw[tid]));
                 }
@@ -891,4 +891,30 @@ extern "C" int ep4_rt_tp4_ar_all4(
         hipLaunchKernelGGL(tp4_ar_bf16_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)streams[g], p);
     }
     return 0;
+}
+
+// Direct single-GPU stream launchers for HIP-Graph-capturable DP4+EP4 execution in Laminar
+// (caller populates Ep4Params with aql_->ep4_ipcs(), aql_->xcc_peer_map(), and epoch=0 for auto-epoch!).
+extern "C" int ep4_xgmi_dispatch_fp8_launch(const void* params_ptr, int grid_wgs, void* stream) {
+    const auto& p = *reinterpret_cast<const Ep4Params*>(params_ptr);
+    if (p.M_local <= 0 || p.M_local > MAX_LOCAL_M) return -1;
+    int grid = (grid_wgs > 0) ? grid_wgs : ((p.M_local <= 32) ? 64 : 128);
+    hipLaunchKernelGGL(ep4_dispatch_fp8_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, p);
+    return (int)hipGetLastError();
+}
+
+extern "C" int ep4_xgmi_combine_bf16_launch(const void* params_ptr, int grid_wgs, void* stream) {
+    const auto& p = *reinterpret_cast<const Ep4Params*>(params_ptr);
+    if (p.M_local <= 0 || p.M_local > MAX_LOCAL_M) return -1;
+    int grid = (grid_wgs > 0) ? grid_wgs : ((p.M_local <= 32) ? 64 : 256);
+    hipLaunchKernelGGL(ep4_combine_bf16_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, p);
+    return (int)hipGetLastError();
+}
+
+extern "C" int ep4_xgmi_combine_fp8_launch(const void* params_ptr, int grid_wgs, void* stream) {
+    const auto& p = *reinterpret_cast<const Ep4Params*>(params_ptr);
+    if (p.M_local <= 0 || p.M_local > MAX_LOCAL_M) return -1;
+    int grid = (grid_wgs > 0) ? grid_wgs : ((p.M_local <= 32) ? 64 : 128);
+    hipLaunchKernelGGL(ep4_combine_fp8_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, p);
+    return (int)hipGetLastError();
 }

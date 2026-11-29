@@ -4820,7 +4820,7 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
       hipLaunchKernelGGL(
           (mimo_moe::v17_dn_m16_kernel<false>), dim3(max_t * (mimo_moe::H / 128)), dim3(256), 0, s, vp);
     }
-  } else if (m_blk == 32) {
+  } else if (m_blk == 32 && !(mimo_moe::I == 2048 && vp.M >= 512 && vp.atomic_mode > 0)) {
     if (vp.M <= 512) {
       hipLaunchKernelGGL(
           (mimo_moe::v17_sort_1wg_kernel<32>), dim3(1), dim3(256), 0, s,
@@ -4862,15 +4862,21 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
     }
   } else {
     const int sort_wgs = min(64, (n_slots + 1023) / 1024);
-    hipLaunchKernelGGL(
-        mimo_moe::v17_sort_hist_kernel, dim3(sort_wgs), dim3(256), 0, s,
-        vp.ids, vp.exp_cnt, n_slots);
-    hipLaunchKernelGGL(
-        (mimo_moe::v17_sort_scan_tiles_kernel<64>), dim3(1), dim3(256), 0, s,
-        vp.exp_cnt, vp.exp_off, vp.tile_exp, vp.tile_beg, vp.tile_cnt, vp.num_tiles);
-    hipLaunchKernelGGL(
-        mimo_moe::v17_sort_scatter_kernel, dim3(sort_wgs), dim3(256), 0, s,
-        vp.ids, vp.exp_off, vp.sorted_slots, n_slots);
+    if (vp.M <= 512) {
+      hipLaunchKernelGGL(
+          (mimo_moe::v17_sort_1wg_kernel<64>), dim3(1), dim3(256), 0, s,
+          vp.ids, vp.sorted_slots, vp.tile_exp, vp.tile_beg, vp.tile_cnt, vp.num_tiles, n_slots);
+    } else {
+      hipLaunchKernelGGL(
+          mimo_moe::v17_sort_hist_kernel, dim3(sort_wgs), dim3(256), 0, s,
+          vp.ids, vp.exp_cnt, n_slots);
+      hipLaunchKernelGGL(
+          (mimo_moe::v17_sort_scan_tiles_kernel<64>), dim3(1), dim3(256), 0, s,
+          vp.exp_cnt, vp.exp_off, vp.tile_exp, vp.tile_beg, vp.tile_cnt, vp.num_tiles);
+      hipLaunchKernelGGL(
+          mimo_moe::v17_sort_scatter_kernel, dim3(sort_wgs), dim3(256), 0, s,
+          vp.ids, vp.exp_off, vp.sorted_slots, n_slots);
+    }
     const int max_t = vp.max_tiles;
     hipLaunchKernelGGL(
         mimo_moe::v17_gu_m64_kernel, dim3(max_t * (mimo_moe::I / 128)), dim3(512), 0, s, vp);
@@ -4919,7 +4925,8 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
   }
 
   if (!vp.skip_topk_reduce && am == 0) {
-    if (vp.M > 1024) {
+    const bool used_m64_path = (m_blk == 64) || (mimo_moe::I == 2048 && vp.M >= 512 && vp.atomic_mode > 0);
+    if (used_m64_path) {
       hipLaunchKernelGGL(
           mimo_moe::v17_topk_reduce_4wg_kernel, dim3(mimo_moe::H / 1024, vp.M), dim3(128), 0, s,
           vp.down, vp.ids, vp.out, vp.M);
@@ -4928,6 +4935,47 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
           mimo_moe::v17_topk_reduce_vec_kernel, dim3(mimo_moe::H / 2048, vp.M), dim3(256), 0, s,
           vp.down, vp.ids, vp.out, vp.M);
     }
+  }
+  return (int)hipGetLastError();
+}
+
+// Standalone MFMA router + topk-8 selection (outputs global expert IDs [0..255] + normalized weights)
+// Used by DP4+EP4 to route M_local tokens on each DP rank before ep4_xgmi_dispatch_fp8!
+extern "C" int mimo_moe_router_only_launch(const void* params_ptr, void* stream) {
+  const auto& vp = *reinterpret_cast<const mimo_moe::V17Params*>(params_ptr);
+  if (vp.M <= 0 || vp.M > mimo_moe::MAX_ROWS) return -1;
+  hipStream_t s = (hipStream_t)stream;
+  if (vp.M >= 512) {
+    const int nmt64 = (vp.M + 63) / 64;
+    hipLaunchKernelGGL(
+        (mimo_moe::v17_router_gemm_m64_kernel<4>), dim3(4 * 4, nmt64), dim3(256), 0, s,
+        vp.x, vp.router_w, vp.router_part, vp.M);
+    mimo_moe::Params rp{};
+    rp.router_bias = vp.router_bias;
+    rp.valid_rows = vp.valid_rows;
+    rp.ids = vp.ids;
+    rp.tw = vp.tw;
+    rp.router_part = vp.router_part;
+    rp.M = vp.M;
+    rp.ep_start = vp.ep_start;
+    rp.ep_end = vp.ep_end;
+    hipLaunchKernelGGL(mimo_moe::mimo_router_topk_reduce_kernel, dim3((vp.M + 3) / 4), dim3(256), 0, s, rp);
+  } else {
+    mimo_moe::Params rp{};
+    rp.x = vp.x;
+    rp.router_w = vp.router_w;
+    rp.router_bias = vp.router_bias;
+    rp.valid_rows = vp.valid_rows;
+    rp.ids = vp.ids;
+    rp.tw = vp.tw;
+    rp.router_part = vp.router_part;
+    rp.M = vp.M;
+    rp.with_router = 1;
+    rp.ep_start = vp.ep_start;
+    rp.ep_end = vp.ep_end;
+    const int nmt = (vp.M + 15) / 16;
+    hipLaunchKernelGGL(mimo_moe::mimo_router_gemm_kernel, dim3(16 * mimo_moe::RS, nmt), dim3(256), 0, s, rp);
+    hipLaunchKernelGGL(mimo_moe::mimo_router_topk_reduce_kernel, dim3((vp.M + 3) / 4), dim3(256), 0, s, rp);
   }
   return (int)hipGetLastError();
 }

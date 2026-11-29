@@ -228,13 +228,13 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
         st.cache_restore_pending = false;
     }
     if (reason != FinishReason::Aborted && req.multimodal.empty()) {
+        model_.on_request_finished(req);
         std::vector<int32_t> committed = req.prompt_token_ids;
         committed.insert(committed.end(), req.output_token_ids.begin(), req.output_token_ids.end());
         kv_.release_request(rid, &committed, true);
     } else {
         kv_.release_request(rid, nullptr, false);
     }
-
     if (reason == FinishReason::Aborted) requests_aborted_ += 1;
     else requests_completed_ += 1;
 
@@ -614,7 +614,7 @@ bool LaminarScheduler::step_once() {
                 last_decode_step_ms_ = out.step_ms;
             }
             handle_new_tokens(req->request_id, out);
-        } else if (model_.supports_dflash() && reqs_raw.size() <= 64) {
+        } else if (model_.supports_dflash() && reqs_raw.size() <= 256) {
             auto compute_safe_burst = [&](const std::vector<GenerationRequest*>& batch, bool prefill_pending) -> int {
                 if (prefill_pending) return 1;
                 int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
@@ -632,15 +632,12 @@ bool LaminarScheduler::step_once() {
             };
 
             if (model_.supports_gpu_resident_batch(reqs_raw)) {
-                // Drain an unbroken async shadow-streamed loop while the batch stays stable!
                 int burst = compute_safe_burst(reqs_raw, has_prefill);
                 if (model_.spec_decode_batch_launch_async(reqs_raw, burst)) {
                     constexpr int kMaxShadowRounds = 32;
                     for (int round = 0; round < kMaxShadowRounds; ++round) {
                         auto outputs = model_.spec_decode_batch_collect_async();
 
-                        // Decide BEFORE detokenizing/emitting SSE whether we can immediately launch
-                        // step t+1 on GPU so CPU detokenization & SSE emission overlap 100% with GPU!
                         bool can_shadow_continue = false;
                         int next_burst = 1;
                         if (!stop_.load() && round + 1 < kMaxShadowRounds) {
@@ -658,7 +655,6 @@ bool LaminarScheduler::step_once() {
                                     auto oit = outputs.find(r->request_id);
                                     if (oit == outputs.end()) { all_will_continue = false; break; }
                                     const auto& toks = oit->second.next_token_ids;
-                                    // If stop strings are configured, don't speculate past this step before checking text
                                     if (!r->sampling.stop.empty()) { all_will_continue = false; break; }
                                     int cur_out = static_cast<int>(r->output_token_ids.size());
                                     for (int32_t tid : toks) {
@@ -677,7 +673,6 @@ bool LaminarScheduler::step_once() {
                                     int total_after = r->prompt_len() + cur_out;
                                     if (total_after >= cfg_.max_seq_len) { all_will_continue = false; break; }
                                     min_rem_after = std::min(min_rem_after, rem_after);
-                                    // Require enough KV slots already uploaded for next step + safety margin
                                     if (static_cast<int>(r->kv_slot_ids.size()) < total_after + 16) {
                                         all_will_continue = false; break;
                                     }
@@ -692,8 +687,6 @@ bool LaminarScheduler::step_once() {
                             }
                         }
 
-                        // While GPU is ALREADY executing step t+1, CPU detokenizes, parses reasoning/tools,
-                        // and flushes SSE deltas for step t across all B requests!
                         for (const auto& [rid, out] : outputs) {
                             {
                                 std::lock_guard<std::mutex> lk(mu_);
@@ -765,7 +758,8 @@ bool LaminarScheduler::step_once() {
                     !pr.multimodal.empty() || rem <= 0 || rem > 512) {
                     break;
                 }
-                if (static_cast<int>(batch_raw.size()) >= 64 || sum_toks + rem > 4096) break;
+                int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, 256);
+                if (static_cast<int>(batch_raw.size()) >= max_pf_batch || sum_toks + rem > 16384) break;
                 batch_sp.push_back(it->second.req);
                 batch_raw.push_back(it->second.req.get());
                 batch_rids.push_back(prid);
