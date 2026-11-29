@@ -32,6 +32,9 @@ struct LaminarConfig {
     bool enable_multimodal = true;
     bool enable_vision = true;
     bool enable_audio = true;
+    std::string lam_cache_dir;            // Optional directory for pre-compiled `.lam.r{0..3}` GPU weight cache
+    bool lam_o_direct = true;             // Use O_DIRECT when streaming `.lam` files (auto-fallback on tmpfs)
+    bool lam_write_on_miss = true;        // Automatically save `.lam` files on cache miss when lam_cache_dir is set
     std::string host = "0.0.0.0";
     int port = 8080;
     int http_threads = 16;

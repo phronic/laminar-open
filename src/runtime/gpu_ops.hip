@@ -743,10 +743,12 @@ __global__ void pack_lm_head_i8_meta_kernel(
         }
         if (tid == 0) {
             w_scale[r] = 0.0f;
-            tv_meta[r * 4 + 0] = 0.0f;
-            tv_meta[r * 4 + 1] = 0.0f;
-            tv_meta[r * 4 + 2] = 0.0f;
-            tv_meta[r * 4 + 3] = 0.0f;
+            if (tv_meta) {
+                tv_meta[r * 4 + 0] = 0.0f;
+                tv_meta[r * 4 + 1] = 0.0f;
+                tv_meta[r * 4 + 2] = 0.0f;
+                tv_meta[r * 4 + 3] = 0.0f;
+            }
         }
         return;
     }
@@ -783,10 +785,12 @@ __global__ void pack_lm_head_i8_meta_kernel(
     __syncthreads();
     if (tid == 0) {
         w_scale[r] = sc;
-        tv_meta[r * 4 + 0] = sc;
-        tv_meta[r * 4 + 1] = sqrtf(sm_n[0] + sm_n[1] + sm_n[2] + sm_n[3]) * 1.002f;
-        tv_meta[r * 4 + 2] = sqrtf(sm_r[0] + sm_r[1] + sm_r[2] + sm_r[3]) * 1.002f;
-        tv_meta[r * 4 + 3] = 0.0f;
+        if (tv_meta) {
+            tv_meta[r * 4 + 0] = sc;
+            tv_meta[r * 4 + 1] = sqrtf(sm_n[0] + sm_n[1] + sm_n[2] + sm_n[3]) * 1.002f;
+            tv_meta[r * 4 + 2] = sqrtf(sm_r[0] + sm_r[1] + sm_r[2] + sm_r[3]) * 1.002f;
+            tv_meta[r * 4 + 3] = 0.0f;
+        }
     }
 }
 

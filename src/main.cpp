@@ -26,6 +26,7 @@ void print_usage() {
         "Laminar — Native C++20/HIP GPU-Resident HSA/AQL Multimodal LLM Server\n\n"
         "Usage:\n"
         "  laminar models\n"
+        "  laminar pack  --model-path <DIR> --lam-cache-dir <DIR> [options]\n"
         "  laminar serve --model-path <DIR> [options]\n\n"
         "Options:\n"
         "  --model-path <DIR>            Path to HF model directory (required)\n"
@@ -52,7 +53,11 @@ void print_usage() {
         "  --disable-dflash              Disable DFlash speculative AQL burst\n"
         "  --disable-multimodal          Disable vision + audio encoders\n"
         "  --disable-vision              Disable vision encoder\n"
-        "  --disable-audio               Disable audio encoder\n");
+        "  --disable-audio               Disable audio encoder\n"
+        "  --lam-cache-dir <DIR>         Directory for pre-compiled .lam.r{0..3} direct-DMA binary weight cache\n"
+        "  --cache-dir <DIR>             Alias for --lam-cache-dir\n"
+        "  --no-lam-direct               Disable O_DIRECT for .lam reads/writes (use OS page cache)\n"
+        "  --lam-read-only               Load from .lam cache on hit, do not write on cache miss\n");
 }
 
 }  // namespace
@@ -73,7 +78,8 @@ int main(int argc, char** argv) {
         std::printf("\n");
         return 0;
     }
-    if (cmd != "serve") {
+    const bool is_pack = (cmd == "pack");
+    if (cmd != "serve" && !is_pack) {
         print_usage();
         return 1;
     }
@@ -116,6 +122,9 @@ int main(int argc, char** argv) {
         else if (a == "--disable-multimodal") cfg.enable_multimodal = false;
         else if (a == "--disable-vision") cfg.enable_vision = false;
         else if (a == "--disable-audio") cfg.enable_audio = false;
+        else if (a == "--lam-cache-dir" || a == "--cache-dir" || a == "--lam-cache") cfg.lam_cache_dir = need_val(a.c_str());
+        else if (a == "--no-lam-direct") cfg.lam_o_direct = false;
+        else if (a == "--lam-read-only") cfg.lam_write_on_miss = false;
         else if (a == "-h" || a == "--help") {
             print_usage();
             return 0;
@@ -128,6 +137,21 @@ int main(int argc, char** argv) {
     if (cfg.model_path.empty()) {
         std::fprintf(stderr, "Error: --model-path is required\n");
         return 2;
+    }
+
+    if (is_pack) {
+        if (cfg.lam_cache_dir.empty()) {
+            std::fprintf(stderr, "Error: laminar pack requires --lam-cache-dir <DIR>\n");
+            return 2;
+        }
+        try {
+            auto model = laminar::ModelRegistry::instance().create(cfg);
+            model->pack_cache(cfg.lam_cache_dir);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[laminar] Fatal pack error: %s\n", e.what());
+            return 1;
+        }
     }
 
     try {

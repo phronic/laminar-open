@@ -32,6 +32,7 @@ CPP_SRCS := \
     src/parsers/parsers.cpp \
     src/media/media.cpp \
     src/runtime/safetensors.cpp \
+    src/runtime/lam_cache.cpp \
     src/runtime/aql_runtime.cpp \
     src/models/model_package.cpp \
     src/models/mimo_v2/multimodal_gpu.cpp \

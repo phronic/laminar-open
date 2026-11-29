@@ -7,6 +7,7 @@
 #include "laminar/models/mimo_v2/multimodal_gpu.hpp"
 #include "laminar/models/model_package.hpp"
 #include "laminar/runtime/aql_runtime.hpp"
+#include "laminar/runtime/lam_cache.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
 #include <cstdint>
@@ -46,6 +47,7 @@ public:
     std::shared_ptr<KVTransferBackend> kv_transfer_backend() const override { return kv_xfer_; }
 
     void load() override;
+    void pack_cache(const std::string& cache_dir) override;
 
     std::unique_ptr<ReasoningParser> create_reasoning_parser(bool enable_thinking) const override;
     std::unique_ptr<ToolCallParser> create_tool_call_parser() const override;
@@ -106,8 +108,6 @@ private:
         float* s13 = nullptr;
         uint8_t* w2_p = nullptr;
         float* s2 = nullptr;
-        uint16_t* gu_bf16 = nullptr;
-        uint16_t* dn_bf16 = nullptr;
         uint8_t* gu_fp8 = nullptr;   // [8192, 4096] per-row FP8 for 16K prefill
         float* gu_fp8_s = nullptr;   // [8192]
         uint8_t* dn_fp8 = nullptr;   // [4096, 4096] per-row FP8 for 16K prefill
@@ -146,12 +146,13 @@ private:
     struct GpuState {
         int rank = 0;
         std::vector<void*> allocs;
+        void* weight_arena = nullptr;
+        size_t weight_arena_bytes = 0;
 
         // Shared IPC ring pointers
         void* mq_ipc_buf = nullptr;
         void* xo_ipc_buf = nullptr;
         void* dh_ipc_buf = nullptr;
-        void* tv_ipc_buf = nullptr;
         uint8_t* pfar_ipc_buf = nullptr;
         uint32_t* pfar_ctl = nullptr;
         uint8_t* mq_q_act = nullptr;
@@ -189,7 +190,6 @@ private:
 
         int32_t* moe_ids = nullptr;
         float* moe_tw = nullptr;
-        float* moe_router_logits = nullptr;
         float* moe_router_part = nullptr;
         uint16_t* moe_down_buf = nullptr;
         uint16_t* moe_out_buf = nullptr;
@@ -225,7 +225,6 @@ private:
         uint16_t* lm_bf16_pack = nullptr;
         uint8_t* lm_i8_pack = nullptr;
         float* lm_i8_scale = nullptr;
-        float* tv_meta = nullptr;
         int nvb = 0, n16_total = 0, shard_rows = 0;
         uint8_t* lm_fp8 = nullptr;   // [shard_rows, 4096] per-row FP8 for ultra-fast M>=64 DFlash draft head!
         float* lm_fp8_s = nullptr;   // [shard_rows]
@@ -247,12 +246,6 @@ private:
         float* stoch_stats = nullptr;          // [512 * 4]
         uint16_t* tv_hidden = nullptr;
         int64_t* tv_pred_ids = nullptr;
-        uint8_t* tv_xq_pack = nullptr;
-        uint32_t* tv_meta_row = nullptr;
-        int32_t* tv_part_blk = nullptr;
-        uint32_t* tv_rowflag = nullptr;
-        int32_t* tv_tp_out = nullptr;
-        uint32_t* tv_ctl = nullptr;
 
         uint16_t* cs_full = nullptr;
         uint16_t* cs_swa = nullptr;
@@ -263,8 +256,7 @@ private:
         uint16_t* df_norm = nullptr;
         uint16_t* df_flat_kv_p = nullptr;
         uint16_t* df_fc_bf16 = nullptr;      // [4096, 5120] col-sharded BF16 for fast single-call M>16 prefill!
-        uint16_t* df_flat_kv_bf16 = nullptr; // [2560, 4096] BF16 for fast single-call M>16 prefill!
-        uint8_t* df_fc_fp8 = nullptr;        // [4096, 5120] per-row FP8 for fast 16K prefill DFlash ctx
+        uint8_t* df_fc_fp8 = nullptr;        // [4096, 5120] per-row FP8 for fast M>=64 / 16K prefill!
         float* df_fc_fp8_s = nullptr;        // [4096]
         uint8_t* df_flat_kv_fp8 = nullptr;   // [2560, 4096] per-row FP8
         float* df_flat_kv_fp8_s = nullptr;   // [2560]
@@ -341,7 +333,6 @@ private:
         int64_t* out_hist = nullptr;
         int32_t* acc_hist = nullptr;
         int32_t* step_cnt = nullptr;
-        uint16_t* ar_scratch = nullptr;
         // High-throughput 16K Prefill 2-microbatch overlap buffers (zero per-layer alloc!)
         uint8_t* pf_x_fp8 = nullptr;         // [16384, 5120] dynamic FP8 activation buffer (also fits DFlash fc K=5120!)
         float* pf_x_fp8_s = nullptr;         // [16384] per-token FP8 scales
@@ -378,7 +369,12 @@ private:
         int32_t* batch_df_loc_i32 = nullptr;   // [512]
     };
 
+    void build_weight_arena_layout(rt::LamArenaLayout& layout, bool with_dflash) const;
+    void bind_weight_arena_pointers(int r, void* arena_base, const rt::LamArenaLayout& layout, bool with_dflash);
+    void allocate_runtime_buffers_and_kv();
+    void print_vram_audit(const char* load_mode, double load_sec, double disk_gbs) const;
     void load_all_48_layers_and_dflash();
+    void load_weights_from_safetensors(const rt::LamArenaLayout& layout);
     void build_express_aql_program();
     void run_layers_fused(
         int lid_start, int lid_end,
@@ -446,7 +442,6 @@ private:
     void* xo_ipc_ptrs_[4]{};
     void* dh_ipc_ptrs_[4]{};
     void* vdh_ipc_ptrs_[4]{};
-    void* tv_ipc_ptrs_[4]{};
     uint8_t* pfar_ipc_ptrs_[4]{};
     // Per-bucket HIP Graph cache for bs=2..64 target verify + 5L DFlash (zero CPU launch overhead!)
     struct BatchGraphSlot {
@@ -459,6 +454,9 @@ private:
     int max_pos_ = 32768;
     bool has_dflash_ = false;
     bool express_ready_ = false;
+    bool loaded_from_lam_cache_ = false;
+    double weight_load_sec_ = 0.0;
+    double lam_disk_gbs_ = 0.0;
     bool loaded_ = false;
 };
 
