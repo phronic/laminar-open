@@ -2024,6 +2024,73 @@ __global__ void __launch_bounds__(256, 4) silu_mul_to_fp8_fnuz_4096_kernel(
     *reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(m) * 4096 + static_cast<size_t>(tid) * 16) =
         make_uint4(q[0], q[1], q[2], q[3]);
 }
+__global__ void __launch_bounds__(256, 4) silu_mul_to_fp8_fnuz_16384_kernel(
+    const uint16_t* __restrict__ gu, uint8_t* __restrict__ out_fp8, float* __restrict__ scale, int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const uint16_t* row_g = gu + static_cast<size_t>(m) * 32768;
+    const uint16_t* row_u = row_g + 16384;
+    float am = 0.0f;
+    // Pass 1: find row absmax across 16384 elements (4 chunks x 16 elems per thread)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const size_t off = static_cast<size_t>(c) * 4096 + static_cast<size_t>(tid) * 16;
+        const uint4 g0 = *reinterpret_cast<const uint4*>(row_g + off);
+        const uint4 g1 = *reinterpret_cast<const uint4*>(row_g + off + 8);
+        const uint4 u0 = *reinterpret_cast<const uint4*>(row_u + off);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(row_u + off + 8);
+        const uint32_t gs[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+        const uint32_t us[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float ga = bf16_to_f32(gs[i] & 0xffffu);
+            float gb = bf16_to_f32(gs[i] >> 16);
+            float ua = bf16_to_f32(us[i] & 0xffffu);
+            float ub = bf16_to_f32(us[i] >> 16);
+            float ya = (ga * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(ga * 1.44269504088896340736f)))) * ua;
+            float yb = (gb * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(gb * 1.44269504088896340736f)))) * ub;
+            am = fmaxf(am, fmaxf(fabsf(ya), fabsf(yb)));
+        }
+    }
+    am = wave_max(am);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) sm[tid >> 6] = am;
+    __syncthreads();
+    const float tot_am = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    const float am_s = fmaxf(tot_am, 1e-10f);
+    const float inv = 240.0f / am_s;
+    if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+    // Pass 2: quantize and store 16384 FP8 outputs (L2-hot!)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const size_t off = static_cast<size_t>(c) * 4096 + static_cast<size_t>(tid) * 16;
+        const uint4 g0 = *reinterpret_cast<const uint4*>(row_g + off);
+        const uint4 g1 = *reinterpret_cast<const uint4*>(row_g + off + 8);
+        const uint4 u0 = *reinterpret_cast<const uint4*>(row_u + off);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(row_u + off + 8);
+        const uint32_t gs[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+        const uint32_t us[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+        float v[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float ga = bf16_to_f32(gs[i] & 0xffffu);
+            float gb = bf16_to_f32(gs[i] >> 16);
+            float ua = bf16_to_f32(us[i] & 0xffffu);
+            float ub = bf16_to_f32(us[i] >> 16);
+            v[2 * i]     = (ga * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(ga * 1.44269504088896340736f)))) * ua * inv;
+            v[2 * i + 1] = (gb * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(gb * 1.44269504088896340736f)))) * ub * inv;
+        }
+        uint32_t q[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i], v[4 * i + 1], 0, false);
+            q[i] = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i + 2], v[4 * i + 3], lo, true);
+        }
+        *reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(m) * 16384 + off) =
+            make_uint4(q[0], q[1], q[2], q[3]);
+    }
+}
 
 __global__ void __launch_bounds__(256, 4) requant_fp8_blk128_to_per_row_kernel(
     const uint8_t* __restrict__ w_blk, const float* __restrict__ s_blk,
@@ -2608,7 +2675,12 @@ void silu_mul_to_fp8_fnuz(
                            gate_up_bf16, out_fp8, scale_f32, M);
         return;
     }
-    throw std::runtime_error("silu_mul_to_fp8_fnuz only supports inter=4096");
+    if (inter == 16384) {
+        hipLaunchKernelGGL(silu_mul_to_fp8_fnuz_16384_kernel, dim3(M), dim3(256), 0, stream,
+                           gate_up_bf16, out_fp8, scale_f32, M);
+        return;
+    }
+    throw std::runtime_error("silu_mul_to_fp8_fnuz only supports inter=4096 or 16384");
 }
 
 void requant_fp8_blk128_to_per_row(

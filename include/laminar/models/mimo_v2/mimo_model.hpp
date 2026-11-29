@@ -579,7 +579,7 @@ private:
         int lid_end = 48,
         bool use_bulk_streams = false,
         bool skip_init_upload = false);
-    void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false);
+    void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false, int stream_sel = -1);
     int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
     void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
     void capture_or_launch_draft_graph(int B, int draft_block_size);
@@ -613,7 +613,7 @@ private:
         std::array<std::vector<std::vector<int32_t>>, 4>& out_drafts);
     std::unordered_map<std::string, StepOutput> spec_decode_batch_dp4_ep4(
         const std::vector<GenerationRequest*>& reqs);
-    std::vector<float> compute_tp4_logits(int B, int row_offset, bool from_bulk = false);
+    std::vector<float> compute_tp4_logits(int B, int row_offset, bool from_bulk = false, int stream_sel = -1);
     void reset_general_ipc_state();
 
     // Active Mode 2 zero-save layer-sliced prefill state (hidden state stays in bulk pf_res0/1 + bulk_aux_cat!)

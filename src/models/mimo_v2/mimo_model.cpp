@@ -1852,8 +1852,8 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.bulk_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.bulk_swa_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.bulk_kv_slots = g_alloc<int32_t>(static_cast<size_t>(cfg_.max_seq_len) * 64, g.allocs);
-        g.bulk_q_offsets = g_alloc<int32_t>(128, g.allocs);
-        g.bulk_kv_offsets = g_alloc<int32_t>(128, g.allocs);
+        g.bulk_q_offsets = g_alloc<int32_t>(260, g.allocs);
+        g.bulk_kv_offsets = g_alloc<int32_t>(260, g.allocs);
         g.bulk_x_fp8 = g_alloc<uint8_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * 5120, g.allocs);
         g.bulk_x_fp8_s = g_alloc<float>(MAX_PREFILL_CHUNK, g.allocs);
         g.bulk_qkv = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * 3712, g.allocs);
@@ -3075,8 +3075,12 @@ void MiMoV2ModelPackage::build_express_aql_program() {
                 mq.swa_append_extend_kv = 1; mq.swa_sm_scale = SM_SCALE_TARGET;
                 mq.swa_mode = 1 | (kv_fp8_ ? 2 : 0);
                 int swa_kid = is_m16
-                                  ? (prev_dense ? rt::K_MOEAR_QKV_SWA_M16_AR_NOID : rt::K_MOEAR_QKV_SWA_M16_AR_IDS)
-                                  : (prev_dense ? rt::K_MOEAR_QKV_SWA_AR_NOID : rt::K_MOEAR_QKV_SWA_AR_IDS);
+                                  ? (kv_fp8_
+                                         ? (prev_dense ? rt::K_MOEAR_QKV_SWA_M16_AR_NOID_FP8 : rt::K_MOEAR_QKV_SWA_M16_AR_IDS_FP8)
+                                         : (prev_dense ? rt::K_MOEAR_QKV_SWA_M16_AR_NOID : rt::K_MOEAR_QKV_SWA_M16_AR_IDS))
+                                  : (kv_fp8_
+                                         ? (prev_dense ? rt::K_MOEAR_QKV_SWA_AR_NOID_FP8 : rt::K_MOEAR_QKV_SWA_AR_IDS_FP8)
+                                         : (prev_dense ? rt::K_MOEAR_QKV_SWA_AR_NOID : rt::K_MOEAR_QKV_SWA_AR_IDS));
                 add(swa_kid, mq, static_cast<uint32_t>(32 + 16 * 6 + 2 * 10 + 16 * swa_n_slots), 1, 1, 1024, 304);
             } else {
                 int fi = full_layer_map_[lid];
@@ -3836,7 +3840,8 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
 
     auto pad_gemm_m = [](int rows, int cap_rows) -> int {
         if (rows >= 512 && rows <= cap_rows) {
-            int p = (rows + 511) & ~511;
+            const int align = (rows >= 2048) ? 512 : 128;
+            int p = (rows + align - 1) & ~(align - 1);
             if (p <= cap_rows) return p;
         }
         return rows;
@@ -4286,12 +4291,13 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
     }
 }
 
-void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool from_bulk) {
+void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool from_bulk, int stream_sel) {
     if (!has_dflash_ || M <= 0) return;
     static const bool prof_pf = (std::getenv("LAMINAR_PROFILE_PF") != nullptr);
     auto df_t0 = std::chrono::steady_clock::now();
-    auto get_st = [&](int r) { return from_bulk ? aql_->bulk_stream(r) : aql_->stream(r); };
-    auto get_bl = [&](int r) { return from_bulk ? aql_->bulk_blas(r) : aql_->blas(r); };
+    const bool use_bulk_st = (stream_sel < 0) ? from_bulk : (stream_sel != 0);
+    auto get_st = [&](int r) { return use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r); };
+    auto get_bl = [&](int r) { return use_bulk_st ? aql_->bulk_blas(r) : aql_->blas(r); };
 
     if (M <= 16 && !from_bulk) {
         for (int r = 0; r < 4; ++r) {
@@ -4320,13 +4326,14 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
                 uint16_t* tmp_out = from_bulk ? g.bulk_o_tmp : g.dense_out;
                 uint8_t* xfp8 = from_bulk ? g.bulk_x_fp8 : g.pf_x_fp8;
                 float* xfp8s = from_bulk ? g.bulk_x_fp8_s : g.pf_x_fp8_s;
-                int cm_pad = (cm >= 512 && ((cm + 511) & ~511) <= (MAX_PREFILL_CHUNK - c0)) ? ((cm + 511) & ~511) : cm;
+                const int align_c = (cm >= 2048) ? 512 : 128;
+                int cm_pad = (cm >= 512 && ((cm + align_c - 1) & ~(align_c - 1)) <= (MAX_PREFILL_CHUNK - c0)) ? ((cm + align_c - 1) & ~(align_c - 1)) : cm;
                 gpu::quant_per_token_fp8_fnuz_strided(
                     aux_src + static_cast<size_t>(c0) * (5 * H_DIM) + r * 5120,
                     5 * H_DIM, xfp8, xfp8s, cm, 5120, st);
                 if (aql_->gemm_fp8_scaled_nt(r, cm_pad, H_DIM, 5120, xfp8, xfp8s,
                                              g.df_fc_fp8, g.df_fc_fp8_s,
-                                             tmp_out + static_cast<size_t>(c0) * H_DIM, st, from_bulk) != 0) {
+                                             tmp_out + static_cast<size_t>(c0) * H_DIM, st, use_bulk_st) != 0) {
                     const float alpha = 1.0f, beta = 0.0f;
                     rocblas_gemm_ex(
                         get_bl(r), rocblas_operation_transpose, rocblas_operation_none,
@@ -4357,10 +4364,11 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
                 p.mode = 2; p.grid_wgs = 128; p.hidden = H_DIM; p.eps = EPS; p.fused_op = 3;
                 p.out_fp8 = xfp8; p.out_fp8_s = xfp8s;
                 if (aql_->launch_prefill_ar(p, st) != 0) throw std::runtime_error("launch_prefill_ar (dflash fc) failed");
-                int cm_pad = (cm >= 512 && ((cm + 511) & ~511) <= (MAX_PREFILL_CHUNK - c0)) ? ((cm + 511) & ~511) : cm;
+                const int align_c = (cm >= 2048) ? 512 : 128;
+                int cm_pad = (cm >= 512 && ((cm + align_c - 1) & ~(align_c - 1)) <= (MAX_PREFILL_CHUNK - c0)) ? ((cm + align_c - 1) & ~(align_c - 1)) : cm;
                 if (aql_->gemm_fp8_scaled_nt(r, cm_pad, 2560, H_DIM, xfp8, xfp8s,
                                              g.df_flat_kv_fp8, g.df_flat_kv_fp8_s,
-                                             g.df_flat_kv + static_cast<size_t>(c0) * 2560, st, from_bulk) != 0) {
+                                             g.df_flat_kv + static_cast<size_t>(c0) * 2560, st, use_bulk_st) != 0) {
                     throw std::runtime_error("gemm_fp8_scaled_nt (dflash flat_kv) failed");
                 }
             }
@@ -4379,7 +4387,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
                 gpu::quant_per_token_fp8_fnuz_strided(
                     aux_src + r * 5120, 5 * H_DIM, xfp8, xfp8s, M, 5120, st);
                 if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 5120, xfp8, xfp8s,
-                                             g.df_fc_fp8, g.df_fc_fp8_s, tmp_out, st, from_bulk) != 0) {
+                                             g.df_fc_fp8, g.df_fc_fp8_s, tmp_out, st, use_bulk_st) != 0) {
                     const float alpha = 1.0f, beta = 0.0f;
                     rocblas_gemm_ex(
                         get_bl(r), rocblas_operation_transpose, rocblas_operation_none,
@@ -4419,7 +4427,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
             int m_pad = (M <= 128) ? 128 : ((M <= 256) ? 256 : 512);
             if (m_pad > MAX_PREFILL_CHUNK) m_pad = M;
             if (aql_->gemm_fp8_scaled_nt(r, from_bulk ? m_pad : M, 2560, H_DIM, xfp8, xfp8s,
-                                         g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st, from_bulk) != 0) {
+                                         g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st, use_bulk_st) != 0) {
                 throw std::runtime_error("gemm_fp8_scaled_nt (dflash flat_kv medium) failed");
             }
         }
@@ -4453,22 +4461,23 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
     }
 }
 
-std::vector<float> MiMoV2ModelPackage::compute_tp4_logits(int B, int row_offset, bool from_bulk) {
+std::vector<float> MiMoV2ModelPackage::compute_tp4_logits(int B, int row_offset, bool from_bulk, int stream_sel) {
+    const bool use_bulk_st = (stream_sel < 0) ? from_bulk : (stream_sel != 0);
     int sr = gpus_[0].shard_rows;
     std::vector<float> logits(static_cast<size_t>(B) * vocab_size_);
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        hipStream_t st = from_bulk ? aql_->bulk_stream(r) : aql_->stream(r);
+        hipStream_t st = use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r);
         auto& g = gpus_[r];
         const uint16_t* src_res = from_bulk ? g.pf_res0 : g.resid_a;
         uint16_t* tmp_norm = from_bulk ? g.pf_norm0 : g.norm_buf;
         gpu::rmsnorm_bf16(src_res + static_cast<size_t>(row_offset) * H_DIM, g.final_norm, tmp_norm, B, H_DIM, EPS, st);
-        gpu::gemm_bf16_to_f32_nt(from_bulk ? aql_->bulk_blas(r) : aql_->blas(r), B, sr, H_DIM, tmp_norm, g.lm_bf16, g.lm_logits_shard);
+        gpu::gemm_bf16_to_f32_nt(use_bulk_st ? aql_->bulk_blas(r) : aql_->blas(r), B, sr, H_DIM, tmp_norm, g.lm_bf16, g.lm_logits_shard);
     }
     std::vector<std::vector<float>> tmp(4, std::vector<float>(static_cast<size_t>(B) * sr));
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
-        hipStream_t st = from_bulk ? aql_->bulk_stream(r) : aql_->stream(r);
+        hipStream_t st = use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r);
         (void)hipMemcpyAsync(tmp[r].data(), gpus_[r].lm_logits_shard, tmp[r].size() * sizeof(float),
                              hipMemcpyDeviceToHost, st);
     }
@@ -4668,14 +4677,8 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
 
     if (has_dflash_) {
         if (h2d_handle.consumer_id >= 0 && kv_xfer_) kv_xfer_->sync_h2d(h2d_handle);
-        if (!use_bulk_st) {
-            for (int r = 0; r < 4; ++r) {
-                (void)hipSetDevice(r);
-                (void)hipStreamSynchronize(aql_->stream(r));
-            }
-        }
-        materialize_dflash_ctx_kv(M, /*sync_after=*/true, /*from_bulk=*/true);
-    } else {
+        materialize_dflash_ctx_kv(M, /*sync_after=*/!is_last_chunk, /*from_bulk=*/true, /*stream_sel=*/use_bulk_st ? 1 : 0);
+    } else if (!is_last_chunk) {
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
             (void)hipStreamSynchronize(use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r));
@@ -4696,7 +4699,7 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
         // 72us exact BF16 MFMA TP4 argmax head (eliminates ~5ms host logits D2H + rocBLAS!)
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            hipStream_t st = aql_->bulk_stream(r);
+            hipStream_t st = use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r);
             auto& g = gpus_[r];
             gpu::rmsnorm_bf16(g.pf_res0 + static_cast<size_t>(M - 1) * H_DIM, g.final_norm, g.pf_norm0, 1, H_DIM, EPS, st);
             rt::DraftHeadParams vhp{};
@@ -4710,14 +4713,14 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
         }
         for (int r = 0; r < 4; ++r) {
             (void)hipSetDevice(r);
-            (void)hipStreamSynchronize(aql_->bulk_stream(r));
+            (void)hipStreamSynchronize(use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r));
         }
         int64_t pred64 = 0;
         (void)hipSetDevice(0);
         (void)hipMemcpy(&pred64, gpus_[0].batch_df_next, sizeof(int64_t), hipMemcpyDeviceToHost);
         tok = static_cast<int32_t>(pred64);
     } else {
-        auto logits = compute_tp4_logits(1, M - 1, /*from_bulk=*/true);
+        auto logits = compute_tp4_logits(1, M - 1, /*from_bulk=*/true, /*stream_sel=*/use_bulk_st ? 1 : 0);
         tok = sample_next_token(logits.data(), vocab_size_, req.sampling, &req.prompt_token_ids);
         out.logits = std::move(logits);
     }
@@ -4825,16 +4828,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         static_cast<int>(pf_swa_pfx_slots.size()),
         0, NUM_LAYERS, /*use_bulk_streams=*/false, /*skip_init_upload=*/false);
     if (has_dflash_) {
-        for (int r = 0; r < 4; ++r) {
-            (void)hipSetDevice(r);
-            (void)hipStreamSynchronize(aql_->stream(r));
-        }
-        materialize_dflash_ctx_kv(M, /*sync_after=*/true, /*from_bulk=*/true);
-    } else {
-        for (int r = 0; r < 4; ++r) {
-            (void)hipSetDevice(r);
-            (void)hipStreamSynchronize(aql_->stream(r));
-        }
+        materialize_dflash_ctx_kv(M, /*sync_after=*/false, /*from_bulk=*/true, /*stream_sel=*/0);
     }
 
     bool all_greedy = true;
@@ -4893,7 +4887,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         for (int b = 0; b < B; ++b) new_prefs[b] = reqs[b]->prompt_len();
     } else {
         for (int b = 0; b < B; ++b) {
-            auto logits = compute_tp4_logits(1, last_row_idx[b], /*from_bulk=*/true);
+            auto logits = compute_tp4_logits(1, last_row_idx[b], /*from_bulk=*/true, /*stream_sel=*/0);
             first_toks[b] = sample_next_token(logits.data(), vocab_size_, reqs[b]->sampling, &reqs[b]->prompt_token_ids);
             new_prefs[b] = reqs[b]->prompt_len();
         }
@@ -6663,24 +6657,26 @@ bool MiMoV2ModelPackage::spec_decode_batch_launch_async(
         capture_or_launch_mega_step_graph(B_pad, W, head_mode);
     }
 
-    // Enqueue tiny pinned D2H ring readbacks on Rank 0 right behind the Mega-Graph burst
-    {
-        (void)hipSetDevice(0);
-        hipStream_t st0 = aql_->stream(0);
-        auto& g0 = gpus_[0];
-        (void)hipMemcpyAsync(
-            pinned_batch_.ring_acc_lens, g0.br_ring_acc_lens,
-            static_cast<size_t>(burst_steps) * 64 * sizeof(int32_t),
-            hipMemcpyDeviceToHost, st0);
-        (void)hipMemcpyAsync(
-            pinned_batch_.ring_tokens, g0.br_ring_tokens,
-            static_cast<size_t>(burst_steps) * 64 * 8 * sizeof(int32_t),
-            hipMemcpyDeviceToHost, st0);
-        (void)hipMemcpyAsync(
-            pinned_batch_.final_drafts, g0.br_final_drafts,
-            static_cast<size_t>(B) * 7 * sizeof(int32_t),
-            hipMemcpyDeviceToHost, st0);
-        (void)hipEventRecord(g0.br_done_ev, st0);
+    // Enqueue tiny pinned D2H ring readbacks on Rank 0 and completion events on ALL 4 ranks!
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        if (r == 0) {
+            (void)hipMemcpyAsync(
+                pinned_batch_.ring_acc_lens, g.br_ring_acc_lens,
+                static_cast<size_t>(burst_steps) * 64 * sizeof(int32_t),
+                hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(
+                pinned_batch_.ring_tokens, g.br_ring_tokens,
+                static_cast<size_t>(burst_steps) * 64 * 8 * sizeof(int32_t),
+                hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(
+                pinned_batch_.final_drafts, g.br_final_drafts,
+                static_cast<size_t>(B) * 7 * sizeof(int32_t),
+                hipMemcpyDeviceToHost, st);
+        }
+        (void)hipEventRecord(g.br_done_ev, st);
     }
 
     inflight_batch_.active = true;
@@ -6705,8 +6701,10 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     std::unordered_map<std::string, StepOutput> results;
     if (!inflight_batch_.active) return results;
 
-    (void)hipSetDevice(0);
-    (void)hipEventSynchronize(gpus_[0].br_done_ev);
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipEventSynchronize(gpus_[r].br_done_ev);
+    }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inflight_batch_.t0).count();
 
     const int B = inflight_batch_.B;
@@ -6794,23 +6792,25 @@ bool MiMoV2ModelPackage::spec_decode_batch_continue_async(int burst_steps) {
     for (int s = 0; s < burst_steps; ++s) {
         capture_or_launch_mega_step_graph(B_pad, W, head_mode);
     }
-    {
-        (void)hipSetDevice(0);
-        hipStream_t st0 = aql_->stream(0);
-        auto& g0 = gpus_[0];
-        (void)hipMemcpyAsync(
-            pinned_batch_.ring_acc_lens, g0.br_ring_acc_lens,
-            static_cast<size_t>(burst_steps) * 64 * sizeof(int32_t),
-            hipMemcpyDeviceToHost, st0);
-        (void)hipMemcpyAsync(
-            pinned_batch_.ring_tokens, g0.br_ring_tokens,
-            static_cast<size_t>(burst_steps) * 64 * 8 * sizeof(int32_t),
-            hipMemcpyDeviceToHost, st0);
-        (void)hipMemcpyAsync(
-            pinned_batch_.final_drafts, g0.br_final_drafts,
-            static_cast<size_t>(B) * 7 * sizeof(int32_t),
-            hipMemcpyDeviceToHost, st0);
-        (void)hipEventRecord(g0.br_done_ev, st0);
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        if (r == 0) {
+            (void)hipMemcpyAsync(
+                pinned_batch_.ring_acc_lens, g.br_ring_acc_lens,
+                static_cast<size_t>(burst_steps) * 64 * sizeof(int32_t),
+                hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(
+                pinned_batch_.ring_tokens, g.br_ring_tokens,
+                static_cast<size_t>(burst_steps) * 64 * 8 * sizeof(int32_t),
+                hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(
+                pinned_batch_.final_drafts, g.br_final_drafts,
+                static_cast<size_t>(B) * 7 * sizeof(int32_t),
+                hipMemcpyDeviceToHost, st);
+        }
+        (void)hipEventRecord(g.br_done_ev, st);
     }
 
     inflight_batch_.active = true;
@@ -9042,8 +9042,10 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     const int K_tgt = M_tgt - 1;
     int cur_len = req.total_len();
     int prefix_len = cur_len - 1;
-    int needed_slots = prefix_len + M_tgt * (burst_steps + 2);
-    if (!has_dflash_ || !express_ready_ || static_cast<int>(req.kv_slot_ids.size()) < needed_slots) {
+    int max_avail_burst = (static_cast<int>(req.kv_slot_ids.size()) - prefix_len) / M_tgt - 1;
+    if (max_avail_burst < burst_steps) burst_steps = max_avail_burst;
+    int needed_slots = prefix_len + M_tgt * (std::max(1, burst_steps) + 1);
+    if (!has_dflash_ || !express_ready_ || burst_steps < 1 || static_cast<int>(req.kv_slot_ids.size()) < needed_slots) {
         std::vector<GenerationRequest*> one = {&req};
         return decode_step(one).at(req.request_id);
     }
@@ -9083,6 +9085,11 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     const size_t dh_ipc_b = aql_->draft_head_ipc_bytes();
     const size_t dh_part_b = aql_->draft_head_part_bytes();
     const size_t va_done_u32 = 4 * 16 * (16 + MAX_BS_X_SPLITS * 16);
+    // Drain all 4 primary streams before resetting shared IPC flags on exp_stream(r)!
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipStreamSynchronize(aql_->stream(r));
+    }
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
         hipStream_t st = aql_->exp_stream(r);
@@ -9101,7 +9108,6 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
         (void)hipMemsetAsync(g.acc_hist, 0, 128 * 4, st);
         (void)hipMemsetAsync(g.step_cnt, 0, 4, st);
         int n_copy_slots = static_cast<int>(std::min<size_t>(req.kv_slot_ids.size(), static_cast<size_t>(max_pos_)));
-        (void)hipMemsetAsync(g.req_to_token, 0, static_cast<size_t>(max_pos_) * 4, st);
         (void)hipMemcpyAsync(g.req_to_token, req.kv_slot_ids.data(), static_cast<size_t>(n_copy_slots) * 4, hipMemcpyHostToDevice, st);
         int32_t df_qo[2] = {0, 8};
         (void)hipMemcpyAsync(g.df_qo_indptr, df_qo, 8, hipMemcpyHostToDevice, st);

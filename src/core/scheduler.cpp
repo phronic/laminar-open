@@ -479,11 +479,12 @@ bool LaminarScheduler::step_once() {
                     finalize_request_locked(r->request_id, FinishReason::Length);
                     continue;
                 }
-                int rem_gen = std::max(16, r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size()) + 16);
+                const int min_headroom = max_blk_reserve * (std::clamp(cfg_.spec_burst_steps, 1, 8) + 2);
+                int rem_gen = std::max(min_headroom, r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size()) + min_headroom);
                 int target_reserve = std::min(std::max(extra_reserve, 256), rem_gen);
                 int need = std::min(cfg_.max_seq_len, r->total_len() + target_reserve);
                 int cur = static_cast<int>(r->kv_slot_ids.size());
-                if (cur < r->total_len() + 32) {
+                if (cur < r->total_len() + min_headroom) {
                     int delta = need - cur;
                     if (delta > 0 && kv_.available_slots() >= delta) {
                         auto extra = kv_.extend_request(r->request_id, delta);

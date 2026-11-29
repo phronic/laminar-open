@@ -1176,7 +1176,7 @@ __device__ __forceinline__ void swa_stage_a(const Params& p, unsigned* s_epoch_p
   }
 }
 
-template <bool SKIP_AR, bool PRELOAD_KV>
+template <bool SKIP_AR, bool PRELOAD_KV, bool KV_FP8 = false>
 __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoch_ptr,
                                                float2* s_ml, float (*s_o)[128],
                                                int q_size, int k_wgs, int v_wgs, int stage_b_wgs) {
@@ -1263,7 +1263,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
     const uint16_t* v_base = p.v_cache + (size_t)kvh * V_DIM + sub * 8;
     const uint8_t* k_base8 = reinterpret_cast<const uint8_t*>(p.k_cache) + (size_t)kvh * HEAD_DIM;
     const uint8_t* v_base8 = reinterpret_cast<const uint8_t*>(p.v_cache) + (size_t)kvh * V_DIM + sub * 8;
-    const bool kv_is_fp8 = ((p.swa_mode & 2) != 0);
+    constexpr bool kv_is_fp8 = KV_FP8;
     uint32_t pre_mask = 0u;
 #pragma unroll
     for (int it = 0; it < 4; it++) pre_mask |= ((pre_sl[it] >= 0) ? (1u << it) : 0u);
@@ -1274,7 +1274,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
       if constexpr (!SKIP_AR) {
         if (p.tp > 1) __builtin_amdgcn_s_sleep(16);
       }
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
         v4i kk0[4]; v2i kk1[4]; v4i vv[4];
 #pragma unroll
         for (int it = 0; it < 4; it++) {
@@ -1368,7 +1368,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
     const v4i q0 = BLD(r_qp, sub * 16, A_SC1);
     const v2i q1 = __builtin_amdgcn_raw_buffer_load_b64(r_qp, 256 + sub * 8, 0, A_SC1);
     if constexpr (!PRELOAD_KV) {
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
         v4i kk0[4]; v2i kk1[4]; v4i vv[4];
 #pragma unroll
         for (int it = 0; it < 4; it++) {
@@ -1448,7 +1448,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
     if (do_ext && !__any(kv_f != epoch)) {
       ext_loaded = true;
       if (ext_sl >= 0) {
-        if (!kv_is_fp8) {
+        if constexpr (!kv_is_fp8) {
           const uint16_t* kp = k_base + ext_sl * p.k_stride0;
           const uint16_t* vp = v_base + ext_sl * p.v_stride0;
           asm volatile(
@@ -1506,7 +1506,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
           if (kv_f != epoch) kv_f = (unsigned)BLD1(r_sb, ext_target_sb * 128, A_SC1);
         }
         if (ext_sl >= 0) {
-          if (!kv_is_fp8) {
+          if constexpr (!kv_is_fp8) {
             const uint16_t* kp = k_base + ext_sl * p.k_stride0;
             const uint16_t* vp = v_base + ext_sl * p.v_stride0;
             load_ext_kv_sc1(kp + sub * 8, kp + 128 + sub * 4, vp, ek0, ek1, ev);
@@ -1520,7 +1520,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       }
       v2f ek2[6];
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
 #pragma unroll
         for (int i = 0; i < 4; i++) ek2[i] = (v2f){bf2f((uint32_t)ek0[i] & 0xffffu), bf2f((uint32_t)ek0[i] >> 16)};
         ek2[4] = (v2f){bf2f((uint32_t)ek1[0] & 0xffffu), bf2f((uint32_t)ek1[0] >> 16)};
@@ -1553,7 +1553,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
     if (do_ext) {
       const float pf = (ext_sl >= 0 && wm > -1e20f) ? fast_exp2f(esc - wm) : 0.f;
       wl += pf;
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
           o[i * 2 + 0] = fmaf(pf, bf2f((uint32_t)ev[i] & 0xffffu), o[i * 2 + 0]);
@@ -1612,7 +1612,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
   // ctl[0] advanced by zero-wbl2 LLC last-WG barrier in mimo_moear_qkv_swa_kernel
 }
 
-template <bool SKIP_AR, bool PRELOAD_KV>
+template <bool SKIP_AR, bool PRELOAD_KV, bool KV_FP8 = false>
 __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epoch_ptr,
                                                 float2 (*s_ml)[8], float (*s_o)[8][128],
                                                 int q_size, int k_wgs, int v_wgs, int stage_b_wgs) {
@@ -1709,7 +1709,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
   const uint16_t* v_base = p.v_cache + (size_t)kvh * V_DIM + sub * 8;
   const uint8_t* k_base8 = reinterpret_cast<const uint8_t*>(p.k_cache) + (size_t)kvh * HEAD_DIM;
   const uint8_t* v_base8 = reinterpret_cast<const uint8_t*>(p.v_cache) + (size_t)kvh * V_DIM + sub * 8;
-  const bool kv_is_fp8 = ((p.swa_mode & 2) != 0);
+  constexpr bool kv_is_fp8 = KV_FP8;
   uint32_t pre_mask = 0u;
 #pragma unroll
   for (int it = 0; it < 4; it++) pre_mask |= ((pre_sl[it] >= 0) ? (1u << it) : 0u);
@@ -1721,7 +1721,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
       if (p.tp > 1) __builtin_amdgcn_s_sleep(16);
     }
     if (valid_row) {
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
         v4i kk0[4]; v2i kk1[4]; v4i vv[4];
 #pragma unroll
         for (int it = 0; it < 4; it++) {
@@ -1817,7 +1817,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
     const v4i q0 = BLD(r_qp, sub * 16, A_SC1);
     const v2i q1 = __builtin_amdgcn_raw_buffer_load_b64(r_qp, 256 + sub * 8, 0, A_SC1);
     if constexpr (!PRELOAD_KV) {
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
         v4i kk0[4]; v2i kk1[4]; v4i vv[4];
 #pragma unroll
         for (int it = 0; it < 4; it++) {
@@ -1897,7 +1897,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
     if (do_ext && !__any(kv_f != epoch)) {
       ext_loaded = true;
       if (ext_sl >= 0) {
-        if (!kv_is_fp8) {
+        if constexpr (!kv_is_fp8) {
           const uint16_t* kp = k_base + ext_sl * p.k_stride0;
           const uint16_t* vp = v_base + ext_sl * p.v_stride0;
           asm volatile(
@@ -1955,7 +1955,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
           if (kv_f != epoch) kv_f = (unsigned)BLD1(r_sb, ext_target_sb * 128, A_SC1);
         }
         if (ext_sl >= 0) {
-          if (!kv_is_fp8) {
+          if constexpr (!kv_is_fp8) {
             const uint16_t* kp = k_base + ext_sl * p.k_stride0;
             const uint16_t* vp = v_base + ext_sl * p.v_stride0;
             load_ext_kv_sc1(kp + sub * 8, kp + 128 + sub * 4, vp, ek0, ek1, ev);
@@ -1969,7 +1969,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       }
       v2f ek2[6];
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
 #pragma unroll
         for (int i = 0; i < 4; i++) ek2[i] = (v2f){bf2f((uint32_t)ek0[i] & 0xffffu), bf2f((uint32_t)ek0[i] >> 16)};
         ek2[4] = (v2f){bf2f((uint32_t)ek1[0] & 0xffffu), bf2f((uint32_t)ek1[0] >> 16)};
@@ -2002,7 +2002,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
     if (do_ext) {
       const float pf = (ext_sl >= 0 && wm > -1e20f) ? fast_exp2f(esc - wm) : 0.f;
       wl += pf;
-      if (!kv_is_fp8) {
+      if constexpr (!kv_is_fp8) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
           o[i * 2 + 0] = fmaf(pf, bf2f((uint32_t)ev[i] & 0xffffu), o[i * 2 + 0]);
@@ -2060,7 +2060,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
   // ctl[0] advanced by zero-wbl2 LLC last-WG barrier in mimo_moear_qkv_swa_kernel
 }
 
-template <bool SKIP_AR, bool HAS_MOE, bool M_LE_8, bool PRELOAD_KV>
+template <bool SKIP_AR, bool HAS_MOE, bool M_LE_8, bool PRELOAD_KV, bool KV_FP8 = false>
 __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
   __shared__ union {
     struct {
@@ -2091,9 +2091,9 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
     swa_stage_a<SKIP_AR, HAS_MOE, M_LE_8>(p, &s_epoch, sm.topk.buf);
   } else if (b >= NCH + stage_b_wgs) {
     if constexpr (M_LE_8) {
-      swa_stage_c_m8<SKIP_AR, PRELOAD_KV>(p, &s_epoch, sm.swa.ml[0], sm.swa.o[0], q_size, k_wgs, v_wgs, stage_b_wgs);
+      swa_stage_c_m8<SKIP_AR, PRELOAD_KV, KV_FP8>(p, &s_epoch, sm.swa.ml[0], sm.swa.o[0], q_size, k_wgs, v_wgs, stage_b_wgs);
     } else {
-      swa_stage_c_m16<SKIP_AR, PRELOAD_KV>(p, &s_epoch, sm.swa.ml, sm.swa.o, q_size, k_wgs, v_wgs, stage_b_wgs);
+      swa_stage_c_m16<SKIP_AR, PRELOAD_KV, KV_FP8>(p, &s_epoch, sm.swa.ml, sm.swa.o, q_size, k_wgs, v_wgs, stage_b_wgs);
     }
   } else {
 
@@ -2247,7 +2247,7 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
           asm volatile("global_store_dword %0, %1, off sc1" :: "v"(dst + d0), "v"(p0) : "memory");
           asm volatile("global_store_dword %0, %1, off sc1" :: "v"(dst + d1), "v"(q0) : "memory");
         }
-      } else if ((p.swa_mode & 2) == 0) {
+      } else if constexpr (!KV_FP8) {
         const uint32_t bx = f2bf(fx_out);
         const uint32_t by = f2bf(fy_out);
         const uint32_t p0 = bx | (__shfl_xor(bx, 1) << 16);
@@ -3523,43 +3523,49 @@ extern "C" int mimo_moear_qkv_launch(const void* params_ptr, void* stream) {
       const int n_slots = (p.M <= 8) ? p.M : ((p.M + 1) >> 1);
       const int grid_swa = mimo_moear_qkv::NCH + stage_b_pair + p.num_q_heads * n_slots;
       const bool preload_kv = ((p.swa_mode & 1) != 0);
-      if (p.M <= 8) {
-        if (preload_kv) {
-          if (p.skip_ar) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, true, true>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          } else if (p.moe_ids) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, true, true>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+      const bool kv_fp8 = ((p.swa_mode & 2) != 0);
+      auto launch_swa = [&](auto kv_tag) {
+        constexpr bool KFP8 = decltype(kv_tag)::value;
+        if (p.M <= 8) {
+          if (preload_kv) {
+            if (p.skip_ar) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, true, true, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else if (p.moe_ids) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, true, true, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, true, true, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            }
           } else {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, true, true>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            if (p.skip_ar) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, true, false, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else if (p.moe_ids) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, true, false, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, true, false, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            }
           }
         } else {
-          if (p.skip_ar) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, true, false>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          } else if (p.moe_ids) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, true, false>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+          if (preload_kv) {
+            if (p.skip_ar) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, false, true, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else if (p.moe_ids) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, false, true, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, false, true, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            }
           } else {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, true, false>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            if (p.skip_ar) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, false, false, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else if (p.moe_ids) {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, false, false, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            } else {
+              hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, false, false, KFP8>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
+            }
           }
         }
-      } else {
-        if (preload_kv) {
-          if (p.skip_ar) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, false, true>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          } else if (p.moe_ids) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, false, true>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          } else {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, false, true>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          }
-        } else {
-          if (p.skip_ar) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<true, false, false, false>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          } else if (p.moe_ids) {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, true, false, false>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          } else {
-            hipLaunchKernelGGL((mimo_moear_qkv::mimo_moear_qkv_swa_kernel<false, false, false, false>), dim3(grid_swa), dim3(1024), 0, (hipStream_t)stream, p);
-          }
-        }
-      }
+      };
+      if (kv_fp8) launch_swa(std::true_type{});
+      else launch_swa(std::false_type{});
       return (int)hipGetLastError();
     }
     const int grid_pair = mimo_moear_qkv::NCH + stage_b_pair;

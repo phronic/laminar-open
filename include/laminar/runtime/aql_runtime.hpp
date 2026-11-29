@@ -93,6 +93,10 @@ enum KernelId : int {
     K_VERIFY_ATTN_SPLIT_S2 = 72,
     K_GLUE_CHAIN16_STAGE2_PRE = 73,
     K_GLUE_CHAIN16_COMBINE = 74,
+    K_MOEAR_QKV_SWA_AR_NOID_FP8 = 75,
+    K_MOEAR_QKV_SWA_AR_IDS_FP8 = 76,
+    K_MOEAR_QKV_SWA_M16_AR_NOID_FP8 = 77,
+    K_MOEAR_QKV_SWA_M16_AR_IDS_FP8 = 78,
 };
 
 // ---------------------------------------------------------------------------
