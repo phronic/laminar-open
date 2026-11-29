@@ -3054,6 +3054,23 @@ __device__ void bv_sample_row_256t(
     __syncthreads();
 }
 
+__device__ __forceinline__ int bv_req_w(const GpuSamplingParam& sp, int W_max) {
+    int rw = static_cast<int>((sp.flags >> 8) & 0xFFu);
+    if (rw < 2 || rw > W_max) rw = W_max;
+    return rw;
+}
+
+__device__ __forceinline__ uint32_t bv_adapt_req_w_flags(uint32_t flags, int al, int cur_w, int W_max) {
+    if ((flags & 8u) == 0u) return flags;  // bit3=elastic_adapt disabled
+    int next_w = cur_w;
+    if (al >= cur_w && cur_w < W_max) {
+        next_w = min(W_max, cur_w + 1);
+    } else if (al <= 1 && cur_w > 2) {
+        next_w = max(2, cur_w - 1);
+    }
+    return (flags & ~0xFF00u) | (static_cast<uint32_t>(next_w & 0xFF) << 8);
+}
+
 __global__ void batch_build_verify_meta_kernel(
     const int32_t* __restrict__ req_to_token,
     int max_pos_stride,
@@ -3076,69 +3093,90 @@ __global__ void batch_build_verify_meta_kernel(
     int32_t* __restrict__ dyn_swa_offsets,
     int32_t* __restrict__ dyn_q_offsets,
     float* __restrict__ stoch_inv_t,
-    int32_t* __restrict__ stoch_draft_toks) {
+    int32_t* __restrict__ stoch_draft_toks,
+    int32_t* __restrict__ out_valid_rows) {
     const int tid = threadIdx.x;
     const int active_b = *active_b_ptr;
-    const int K = W - 1;
+    const int M_pad = B_pad * W;
+    __shared__ int32_t sm_qo[65];
 
     if (tid == 0) {
         int32_t kv_acc = 0;
         int32_t swa_acc = 0;
+        int32_t q_acc = 0;
         dyn_kv_offsets[0] = 0;
         dyn_swa_offsets[0] = 0;
         dyn_q_offsets[0] = 0;
+        sm_qo[0] = 0;
         for (int b = 0; b < B_pad; ++b) {
             if (b < active_b) {
+                const int wb = bv_req_w(sp[b], W);
                 const int pref = prefix_lens[b];
-                const int total_kv = pref + W;
+                const int total_kv = pref + wb;
                 const int swa_start = (pref > sliding_window) ? (pref - sliding_window) : 0;
                 kv_acc += total_kv;
                 swa_acc += (total_kv - swa_start);
+                q_acc += wb;
             } else {
-                kv_acc += W;
-                swa_acc += W;
+                const int wp = (q_acc < M_pad) ? 1 : 0;
+                kv_acc += wp;
+                swa_acc += wp;
+                q_acc += wp;
             }
             dyn_kv_offsets[b + 1] = kv_acc;
             dyn_swa_offsets[b + 1] = swa_acc;
-            dyn_q_offsets[b + 1] = (b + 1) * W;
+            dyn_q_offsets[b + 1] = q_acc;
+            sm_qo[b + 1] = q_acc;
+        }
+        if (out_valid_rows) {
+            const int act_rows = (active_b > 0 && active_b <= B_pad) ? sm_qo[active_b] : 0;
+            out_valid_rows[0] = max(1, act_rows);
         }
     }
+    __syncthreads();
 
-    const int M_pad = B_pad * W;
+    // Initialize all M_pad rows to safe dummy defaults first so trailing compacted rows are clean!
     for (int idx = tid; idx < M_pad; idx += blockDim.x) {
+        dyn_tok_ids[idx] = 151675ll;  // MASK_TOKEN_ID
+        dyn_pos[idx] = 0ll;
+        dyn_loc[idx] = 0ll;
+        dyn_loc_i32[idx] = 0;
+        if (dyn_swa_loc && dyn_swa_loc_i32) {
+            dyn_swa_loc[idx] = 0ll;
+            dyn_swa_loc_i32[idx] = 0;
+        }
+        if (stoch_inv_t) stoch_inv_t[idx] = 1.0f;
+        if (stoch_draft_toks) stoch_draft_toks[idx] = -1;
+    }
+    __syncthreads();
+
+    // Populate active compacted ragged rows [sm_qo[b] .. sm_qo[b] + wb) for each active request b!
+    for (int idx = tid; idx < active_b * W; idx += blockDim.x) {
         const int b = idx / W;
         const int j = idx - b * W;
-        if (b < active_b) {
+        const int qo = sm_qo[b];
+        const int wb = sm_qo[b + 1] - qo;
+        if (j < wb) {
+            const int dst = qo + j;
             const int pref = prefix_lens[b];
             const int pos = pref + j;
             const int32_t tok = cand_tokens[b * 8 + j];
             const int32_t slot = req_to_token[static_cast<size_t>(b) * max_pos_stride + pos];
-            dyn_tok_ids[idx] = static_cast<int64_t>(tok);
-            dyn_pos[idx] = static_cast<int64_t>(pos);
-            dyn_loc[idx] = static_cast<int64_t>(slot);
-            dyn_loc_i32[idx] = slot;
+            dyn_tok_ids[dst] = static_cast<int64_t>(tok);
+            dyn_pos[dst] = static_cast<int64_t>(pos);
+            dyn_loc[dst] = static_cast<int64_t>(slot);
+            dyn_loc_i32[dst] = slot;
             if (dyn_swa_loc && dyn_swa_loc_i32) {
                 const int32_t rb = (swa_ring_bases && swa_ring_stride > 0) ? swa_ring_bases[b] : -1;
                 const int32_t sl = (rb >= 0) ? (rb + (pos % swa_ring_stride)) : slot;
-                dyn_swa_loc[idx] = static_cast<int64_t>(sl);
-                dyn_swa_loc_i32[idx] = sl;
+                dyn_swa_loc[dst] = static_cast<int64_t>(sl);
+                dyn_swa_loc_i32[dst] = sl;
             }
-            if (stoch_inv_t) stoch_inv_t[idx] = sp[b].inv_temp;
+            if (stoch_inv_t) stoch_inv_t[dst] = sp[b].inv_temp;
             if (stoch_draft_toks) {
                 const bool hd = ((sp[b].flags & 2u) != 0u);
-                stoch_draft_toks[idx] = (hd && j < K) ? cand_tokens[b * 8 + 1 + j] : -1;
+                stoch_draft_toks[dst] = (hd && j < (wb - 1)) ? cand_tokens[b * 8 + 1 + j] : -1;
             }
-        } else {
-            dyn_tok_ids[idx] = 151675ll;  // MASK_TOKEN_ID
-            dyn_pos[idx] = 0ll;
-            dyn_loc[idx] = 0ll;
-            dyn_loc_i32[idx] = 0;
-            if (dyn_swa_loc && dyn_swa_loc_i32) {
-                dyn_swa_loc[idx] = 0ll;
-                dyn_swa_loc_i32[idx] = 0;
-            }
-            if (stoch_inv_t) stoch_inv_t[idx] = 1.0f;
-            if (stoch_draft_toks) stoch_draft_toks[idx] = -1;
         }
     }
 }
@@ -3148,7 +3186,7 @@ __global__ void batch_copy_verify_kv_slots_kernel(
     int max_pos_stride,
     const int32_t* __restrict__ prefix_lens,
     const int32_t* __restrict__ active_b_ptr,
-    int W,
+    const int32_t* __restrict__ dyn_q_offsets,
     int sliding_window,
     const int32_t* __restrict__ swa_ring_bases,
     int swa_ring_stride,
@@ -3161,9 +3199,10 @@ __global__ void batch_copy_verify_kv_slots_kernel(
     const int active_b = *active_b_ptr;
     const int kv_off = dyn_kv_offsets[b];
     const int swa_off = dyn_swa_offsets[b];
+    const int wb = dyn_q_offsets[b + 1] - dyn_q_offsets[b];
     if (b < active_b) {
         const int pref = prefix_lens[b];
-        const int total_kv = pref + W;
+        const int total_kv = pref + wb;
         const int32_t* src = req_to_token + static_cast<size_t>(b) * max_pos_stride;
         for (int i = tid; i < total_kv; i += blockDim.x) {
             dyn_kv_slots[kv_off + i] = src[i];
@@ -3181,13 +3220,12 @@ __global__ void batch_copy_verify_kv_slots_kernel(
             }
         }
     } else {
-        if (tid < W) {
+        if (tid < wb) {
             dyn_kv_slots[kv_off + tid] = 0;
             dyn_swa_slots[swa_off + tid] = 0;
         }
     }
 }
-
 __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
     uint8_t* ipc0, uint8_t* ipc1, uint8_t* ipc2, uint8_t* ipc3,
     uint32_t* __restrict__ ctl,
@@ -3215,11 +3253,15 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
     int32_t* __restrict__ out_df_sel_idx,
     const int32_t* __restrict__ step_idx_ptr,
     int32_t* __restrict__ out_ring_acc_lens,
-    int32_t* __restrict__ out_ring_tokens) {
+    int32_t* __restrict__ out_ring_tokens,
+    const int32_t* __restrict__ dyn_q_offsets) {
     const int b = blockIdx.x;
     if (b >= B_pad) return;
     const int tid = threadIdx.x;
     const int active_b = *active_b_ptr;
+    const int qo_b = dyn_q_offsets ? dyn_q_offsets[b] : (b * W);
+    const int wb = dyn_q_offsets ? (dyn_q_offsets[b + 1] - qo_b) : W;
+    const int Kb = max(0, wb - 1);
     const int K = W - 1;
     const bool need_xgmi = (head_mode == 2) || (head_mode == 1 && (B_pad * W) > 64);
     uint8_t* ipcs[4] = {ipc0, ipc1, ipc2, ipc3};
@@ -3231,9 +3273,9 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         const size_t my_slot_off = bank_off + static_cast<size_t>(rank) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
 
         if (head_mode == 1) {
-            // Greedy M_pad > 64: push W argmax (val, id) to all 3 peers
-            if (tid < W) {
-                const int row = b * W + tid;
+            // Greedy M_pad > 64: push wb argmax (val, id) to all 3 peers
+            if (tid < wb) {
+                const int row = qo_b + tid;
                 const int v_bits = __float_as_int(argmax_vals[row]);
                 const int id_bits = argmax_ids[row];
 #pragma unroll
@@ -3245,17 +3287,17 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
                 }
             }
         } else {
-            // Stochastic: push W*64 vals, W*64 ids, W*4 stats to all 3 peers (W <= 8 -> W*16 <= 128 v4i)
-            const v4i* src_v = reinterpret_cast<const v4i*>(stoch_top_vals + static_cast<size_t>(b) * W * 64);
-            const v4i* src_i = reinterpret_cast<const v4i*>(stoch_top_ids + static_cast<size_t>(b) * W * 64);
-            const v4i* src_s = reinterpret_cast<const v4i*>(stoch_stats + static_cast<size_t>(b) * W * 4);
-            const int n_v4 = W * 16;
+            // Stochastic: push wb*64 vals, wb*64 ids, wb*4 stats to all 3 peers (wb <= 8 -> wb*16 <= 128 v4i)
+            const v4i* src_v = reinterpret_cast<const v4i*>(stoch_top_vals + static_cast<size_t>(qo_b) * 64);
+            const v4i* src_i = reinterpret_cast<const v4i*>(stoch_top_ids + static_cast<size_t>(qo_b) * 64);
+            const v4i* src_s = reinterpret_cast<const v4i*>(stoch_stats + static_cast<size_t>(qo_b) * 4);
+            const int n_v4 = wb * 16;
             v4i vv{}, vi{}, vs{};
             if (tid < n_v4) {
                 vv = src_v[tid];
                 vi = src_i[tid];
             }
-            if (tid < W) {
+            if (tid < wb) {
                 vs = src_s[tid];
             }
 #pragma unroll
@@ -3266,7 +3308,7 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
                     bv_st4(vv, r_dst, static_cast<int>(BV_VALS_OFF) + tid * 16, BV_A_SYS);
                     bv_st4(vi, r_dst, static_cast<int>(BV_IDS_OFF) + tid * 16, BV_A_SYS);
                 }
-                if (tid < W) {
+                if (tid < wb) {
                     bv_st4(vs, r_dst, static_cast<int>(BV_STATS_OFF) + tid * 16, BV_A_SYS);
                 }
             }
@@ -3297,25 +3339,36 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         __syncthreads();
     }
 
+    if (b == 0 && dyn_q_offsets != nullptr) {
+        // Mask out trailing compacted rows [dyn_q_offsets[B_pad] .. B_pad*W) so dflash_ctx_kv_scatter skips them!
+        const int tail_beg = dyn_q_offsets[B_pad];
+        const int M_pad = B_pad * W;
+        for (int idx = tail_beg + tid; idx < M_pad; idx += blockDim.x) {
+            out_ctx_pos[idx] = 0ll;
+            out_ctx_loc[idx] = -1ll;
+        }
+    }
     if (b >= active_b) {
+        if (tid < wb) {
+            out_ctx_pos[qo_b + tid] = 0ll;
+            out_ctx_loc[qo_b + tid] = -1ll;
+        }
         if (tid < W) {
-            out_ctx_pos[b * W + tid] = 0ll;
-            out_ctx_loc[b * W + tid] = -1ll;
             out_df_pos[b * W + tid] = 0ll;
             out_df_loc[b * W + tid] = 0ll;
             out_df_loc_i32[b * W + tid] = 0;
         }
         if (tid < K) out_df_sel_idx[b * K + tid] = b * W + tid + 1;
     } else if (head_mode == 1) {
-        // Greedy chain walk (single thread computes 1..W accepted tokens)
+        // Greedy chain walk (single thread computes 1..wb accepted tokens + live Elastic-W update!)
         if (tid == 0) {
             int32_t preds[8];
             if ((B_pad * W) <= 64) {
-                for (int j = 0; j < W; ++j) preds[j] = static_cast<int32_t>(pred_ids_i64[b * W + j]);
+                for (int j = 0; j < wb; ++j) preds[j] = static_cast<int32_t>(pred_ids_i64[qo_b + j]);
             } else {
-                for (int j = 0; j < W; ++j) {
-                    float bv = argmax_vals[b * W + j];
-                    int32_t bi = argmax_ids[b * W + j];
+                for (int j = 0; j < wb; ++j) {
+                    float bv = argmax_vals[qo_b + j];
+                    int32_t bi = argmax_ids[qo_b + j];
                     for (int src = 0; src < 4; ++src) {
                         if (src == rank) continue;
                         const size_t soff = bank_off + static_cast<size_t>(src) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
@@ -3331,27 +3384,30 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
             const bool has_draft = ((sp.flags & 2u) != 0u);
             int32_t acc[8];
             int al = 0;
-            for (int j = 0; j < K; ++j) {
+            for (int j = 0; j < Kb; ++j) {
                 const int32_t p = preds[j];
                 acc[al++] = p;
                 if (!has_draft || p != cand_tokens[b * 8 + 1 + j]) break;
-                if (j == K - 1) acc[al++] = preds[K];
+                if (j == Kb - 1) acc[al++] = preds[Kb];
             }
             if (al < 1) al = 1;
-            if (al > W) al = W;
+            if (al > wb) al = wb;
             const int32_t old_pref = prefix_lens[b];
             const int32_t new_pref = old_pref + al;
             prefix_lens[b] = new_pref;
             cand_tokens[b * 8 + 0] = acc[al - 1];
+            sp_arr[b].flags = bv_adapt_req_w_flags(sp.flags, al, wb, W);
             const int32_t* slots = req_to_token + static_cast<size_t>(b) * max_pos_stride;
-            for (int j = 0; j < W; ++j) {
+            for (int j = 0; j < wb; ++j) {
                 if (j < al) {
-                    out_ctx_pos[b * W + j] = static_cast<int64_t>(old_pref + j);
-                    out_ctx_loc[b * W + j] = static_cast<int64_t>(slots[old_pref + j]);
+                    out_ctx_pos[qo_b + j] = static_cast<int64_t>(old_pref + j);
+                    out_ctx_loc[qo_b + j] = static_cast<int64_t>(slots[old_pref + j]);
                 } else {
-                    out_ctx_pos[b * W + j] = 0ll;
-                    out_ctx_loc[b * W + j] = -1ll;
+                    out_ctx_pos[qo_b + j] = 0ll;
+                    out_ctx_loc[qo_b + j] = -1ll;
                 }
+            }
+            for (int j = 0; j < W; ++j) {
                 const int32_t df_s = slots[new_pref + j];
                 out_df_pos[b * W + j] = static_cast<int64_t>(new_pref + j);
                 out_df_loc[b * W + j] = static_cast<int64_t>(df_s);
@@ -3388,10 +3444,10 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
             const int r_src = tid >> 6;   // 0..3
             const int k_loc = tid & 63;   // 0..63
             if (r_src == rank) {
-                sm_row_vals[tid] = stoch_top_vals[(static_cast<size_t>(b) * W + j) * 64 + k_loc];
-                sm_row_ids[tid] = stoch_top_ids[(static_cast<size_t>(b) * W + j) * 64 + k_loc];
+                sm_row_vals[tid] = stoch_top_vals[(static_cast<size_t>(qo_b) + j) * 64 + k_loc];
+                sm_row_ids[tid] = stoch_top_ids[(static_cast<size_t>(qo_b) + j) * 64 + k_loc];
                 if (k_loc < 4) {
-                    sm_row_stats[r_src * 4 + k_loc] = stoch_stats[(static_cast<size_t>(b) * W + j) * 4 + k_loc];
+                    sm_row_stats[r_src * 4 + k_loc] = stoch_stats[(static_cast<size_t>(qo_b) + j) * 4 + k_loc];
                 }
             } else {
                 const size_t soff = bank_off + static_cast<size_t>(r_src) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
@@ -3406,7 +3462,7 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         };
 
         bool all_acc = true;
-        for (int j = 0; j < K; ++j) {
+        for (int j = 0; j < Kb; ++j) {
             load_row_to_lds(j);
             const int32_t dtok = has_draft ? cand_tokens[b * 8 + 1 + j] : -1;
             const uint4 r4 = bv_philox4x32_10(
@@ -3424,9 +3480,9 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
             }
         }
         if (all_acc) {
-            load_row_to_lds(K);
+            load_row_to_lds(Kb);
             const uint4 r4 = bv_philox4x32_10(
-                make_uint4(sp.rng_ctr, static_cast<uint32_t>(K), static_cast<uint32_t>(b), 0u),
+                make_uint4(sp.rng_ctr, static_cast<uint32_t>(Kb), static_cast<uint32_t>(b), 0u),
                 make_uint2(sp.rng_key0, sp.rng_key1));
             bv_sample_row_256t(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, -1, false,
                                r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
@@ -3437,21 +3493,24 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         if (tid == 0) {
             int al = sm_al;
             if (al < 1) al = 1;
-            if (al > W) al = W;
+            if (al > wb) al = wb;
             const int32_t old_pref = prefix_lens[b];
             const int32_t new_pref = old_pref + al;
             prefix_lens[b] = new_pref;
             cand_tokens[b * 8 + 0] = sm_chain[al - 1];
             sp_arr[b].rng_ctr = sp.rng_ctr + 1u;
+            sp_arr[b].flags = bv_adapt_req_w_flags(sp.flags, al, wb, W);
             const int32_t* slots = req_to_token + static_cast<size_t>(b) * max_pos_stride;
-            for (int j = 0; j < W; ++j) {
+            for (int j = 0; j < wb; ++j) {
                 if (j < al) {
-                    out_ctx_pos[b * W + j] = static_cast<int64_t>(old_pref + j);
-                    out_ctx_loc[b * W + j] = static_cast<int64_t>(slots[old_pref + j]);
+                    out_ctx_pos[qo_b + j] = static_cast<int64_t>(old_pref + j);
+                    out_ctx_loc[qo_b + j] = static_cast<int64_t>(slots[old_pref + j]);
                 } else {
-                    out_ctx_pos[b * W + j] = 0ll;
-                    out_ctx_loc[b * W + j] = -1ll;
+                    out_ctx_pos[qo_b + j] = 0ll;
+                    out_ctx_loc[qo_b + j] = -1ll;
                 }
+            }
+            for (int j = 0; j < W; ++j) {
                 const int32_t df_s = slots[new_pref + j];
                 out_df_pos[b * W + j] = static_cast<int64_t>(new_pref + j);
                 out_df_loc[b * W + j] = static_cast<int64_t>(df_s);
@@ -3739,6 +3798,271 @@ __global__ void test_gpu_verify_sampler_kernel(
     }
 }
 
+// Single-GPU Local DP4+EP4 Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + Advance (ZERO xGMI IPC!)
+__global__ void __launch_bounds__(256, 2) dp4_verify_reject_advance_kernel(
+    int B_pad,
+    int W,
+    int head_mode,
+    const int32_t* __restrict__ active_b_ptr,
+    const int32_t* __restrict__ argmax_ids,
+    const float* __restrict__ stoch_top_vals,
+    const int32_t* __restrict__ stoch_top_ids,
+    const float* __restrict__ stoch_stats,
+    const int32_t* __restrict__ req_to_token,
+    int max_pos_stride,
+    int32_t* __restrict__ prefix_lens,
+    int32_t* __restrict__ cand_tokens,
+    GpuSamplingParam* __restrict__ sp_arr,
+    int64_t* __restrict__ out_ctx_pos,
+    int64_t* __restrict__ out_ctx_loc,
+    int64_t* __restrict__ out_df_pos,
+    int64_t* __restrict__ out_df_loc,
+    int32_t* __restrict__ out_df_loc_i32,
+    int32_t* __restrict__ out_df_sel_idx,
+    const int32_t* __restrict__ step_idx_ptr,
+    int32_t* __restrict__ out_ring_acc_lens,
+    int32_t* __restrict__ out_ring_tokens,
+    const int32_t* __restrict__ dyn_q_offsets) {
+    const int b = blockIdx.x;
+    if (b >= B_pad) return;
+    const int tid = threadIdx.x;
+    const int active_b = *active_b_ptr;
+    const int qo_b = dyn_q_offsets ? dyn_q_offsets[b] : (b * W);
+    const int wb = dyn_q_offsets ? (dyn_q_offsets[b + 1] - qo_b) : W;
+    const int Kb = max(0, wb - 1);
+    const int K = W - 1;
+
+    if (b == 0 && dyn_q_offsets != nullptr) {
+        const int tail_beg = dyn_q_offsets[B_pad];
+        const int M_pad = B_pad * W;
+        for (int idx = tail_beg + tid; idx < M_pad; idx += blockDim.x) {
+            out_ctx_pos[idx] = 0ll;
+            out_ctx_loc[idx] = -1ll;
+        }
+    }
+    if (b >= active_b) {
+        if (tid < wb) {
+            out_ctx_pos[qo_b + tid] = 0ll;
+            out_ctx_loc[qo_b + tid] = -1ll;
+        }
+        if (tid < W) {
+            out_df_pos[b * W + tid] = 0ll;
+            out_df_loc[b * W + tid] = 0ll;
+            out_df_loc_i32[b * W + tid] = 0;
+        }
+        if (tid < K) out_df_sel_idx[b * K + tid] = b * W + tid + 1;
+        return;
+    }
+    if (head_mode == 1) {
+        if (tid == 0) {
+            const GpuSamplingParam sp = sp_arr[b];
+            const bool has_draft = ((sp.flags & 2u) != 0u);
+            int32_t acc[8];
+            int al = 0;
+            for (int j = 0; j < Kb; ++j) {
+                const int32_t p = argmax_ids[qo_b + j];
+                acc[al++] = p;
+                if (!has_draft || p != cand_tokens[b * 8 + 1 + j]) break;
+                if (j == Kb - 1) acc[al++] = argmax_ids[qo_b + Kb];
+            }
+            if (al < 1) al = 1;
+            if (al > wb) al = wb;
+            const int32_t old_pref = prefix_lens[b];
+            const int32_t new_pref = old_pref + al;
+            prefix_lens[b] = new_pref;
+            cand_tokens[b * 8 + 0] = acc[al - 1];
+            sp_arr[b].flags = bv_adapt_req_w_flags(sp.flags, al, wb, W);
+            const int32_t* slots = req_to_token + static_cast<size_t>(b) * max_pos_stride;
+            for (int j = 0; j < wb; ++j) {
+                if (j < al) {
+                    out_ctx_pos[qo_b + j] = static_cast<int64_t>(old_pref + j);
+                    out_ctx_loc[qo_b + j] = static_cast<int64_t>(slots[old_pref + j]);
+                } else {
+                    out_ctx_pos[qo_b + j] = 0ll;
+                    out_ctx_loc[qo_b + j] = -1ll;
+                }
+            }
+            for (int j = 0; j < W; ++j) {
+                const int32_t df_s = slots[new_pref + j];
+                out_df_pos[b * W + j] = static_cast<int64_t>(new_pref + j);
+                out_df_loc[b * W + j] = static_cast<int64_t>(df_s);
+                out_df_loc_i32[b * W + j] = df_s;
+            }
+            for (int j = 0; j < K; ++j) out_df_sel_idx[b * K + j] = b * W + j + 1;
+            if (out_ring_acc_lens && out_ring_tokens) {
+                const int s = *step_idx_ptr;
+                out_ring_acc_lens[s * 64 + b] = al;
+                for (int j = 0; j < 8; ++j) {
+                    out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? acc[j] : 0;
+                }
+            }
+        }
+        return;
+    }
+
+    // Single-GPU full-vocab stochastic rejection sampling (reuses bv_sample_row_256t with rank 0 populated!)
+    __shared__ float sm_v[512];
+    __shared__ int32_t sm_id[512];
+    __shared__ float sm_p[260];
+    __shared__ float sm_row_vals[256];
+    __shared__ int32_t sm_row_ids[256];
+    __shared__ float sm_row_stats[16];
+    __shared__ int32_t sm_tok;
+    __shared__ int32_t sm_acc;
+    __shared__ int32_t sm_chain[8];
+    __shared__ int32_t sm_al;
+
+    const GpuSamplingParam sp = sp_arr[b];
+    const bool has_draft = ((sp.flags & 2u) != 0u);
+    if (tid == 0) sm_al = 0;
+    __syncthreads();
+
+    auto load_local_row = [&](int j) {
+        if (tid < 64) {
+            sm_row_vals[tid] = stoch_top_vals[(static_cast<size_t>(qo_b) + j) * 64 + tid];
+            sm_row_ids[tid] = stoch_top_ids[(static_cast<size_t>(qo_b) + j) * 64 + tid];
+            if (tid < 4) {
+                sm_row_stats[tid] = stoch_stats[(static_cast<size_t>(qo_b) + j) * 4 + tid];
+            }
+        } else {
+            sm_row_vals[tid] = -1e30f;
+            sm_row_ids[tid] = -1;
+            if (tid < 16) {
+                const int sub = tid & 3;
+                sm_row_stats[tid] = (sub == 0 || sub == 2) ? -1e30f : 0.0f;
+            }
+        }
+        __syncthreads();
+    };
+
+    bool all_acc = true;
+    for (int j = 0; j < Kb; ++j) {
+        load_local_row(j);
+        const int32_t dtok = has_draft ? cand_tokens[b * 8 + 1 + j] : -1;
+        const uint4 r4 = bv_philox4x32_10(
+            make_uint4(sp.rng_ctr, static_cast<uint32_t>(j), static_cast<uint32_t>(b), 0u),
+            make_uint2(sp.rng_key0, sp.rng_key1));
+        bv_sample_row_256t(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, dtok, has_draft,
+                           r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
+        if (tid == 0) sm_chain[sm_al++] = sm_tok;
+        __syncthreads();
+        if (!has_draft || sm_acc == 0) { all_acc = false; break; }
+    }
+    if (all_acc) {
+        load_local_row(Kb);
+        const uint4 r4 = bv_philox4x32_10(
+            make_uint4(sp.rng_ctr, static_cast<uint32_t>(Kb), static_cast<uint32_t>(b), 0u),
+            make_uint2(sp.rng_key0, sp.rng_key1));
+        bv_sample_row_256t(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, -1, false,
+                           r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
+        if (tid == 0) sm_chain[sm_al++] = sm_tok;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int al = sm_al;
+        if (al < 1) al = 1;
+        if (al > wb) al = wb;
+        const int32_t old_pref = prefix_lens[b];
+        const int32_t new_pref = old_pref + al;
+        prefix_lens[b] = new_pref;
+        cand_tokens[b * 8 + 0] = sm_chain[al - 1];
+        sp_arr[b].rng_ctr = sp.rng_ctr + 1u;
+        sp_arr[b].flags = bv_adapt_req_w_flags(sp.flags, al, wb, W);
+        const int32_t* slots = req_to_token + static_cast<size_t>(b) * max_pos_stride;
+        for (int j = 0; j < wb; ++j) {
+            if (j < al) {
+                out_ctx_pos[qo_b + j] = static_cast<int64_t>(old_pref + j);
+                out_ctx_loc[qo_b + j] = static_cast<int64_t>(slots[old_pref + j]);
+            } else {
+                out_ctx_pos[qo_b + j] = 0ll;
+                out_ctx_loc[qo_b + j] = -1ll;
+            }
+        }
+        for (int j = 0; j < W; ++j) {
+            const int32_t df_s = slots[new_pref + j];
+            out_df_pos[b * W + j] = static_cast<int64_t>(new_pref + j);
+            out_df_loc[b * W + j] = static_cast<int64_t>(df_s);
+            out_df_loc_i32[b * W + j] = df_s;
+        }
+        for (int j = 0; j < K; ++j) out_df_sel_idx[b * K + j] = b * W + j + 1;
+        if (out_ring_acc_lens && out_ring_tokens) {
+            const int s = *step_idx_ptr;
+            out_ring_acc_lens[s * 64 + b] = al;
+            for (int j = 0; j < 8; ++j) {
+                out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? sm_chain[j] : 0;
+            }
+        }
+    }
+}
+
+__global__ void dp4_draft_post_advance_kernel(
+    int B_pad,
+    int W,
+    const int32_t* __restrict__ active_b_ptr,
+    const int32_t* __restrict__ argmax_ids,
+    int32_t* __restrict__ cand_tokens,
+    GpuSamplingParam* __restrict__ sp_arr,
+    int32_t* __restrict__ step_idx_ptr,
+    int32_t* __restrict__ out_final_drafts) {
+    const int b = blockIdx.x;
+    if (b >= B_pad) return;
+    const int tid = threadIdx.x;
+    const int active_b = *active_b_ptr;
+    const int K = W - 1;
+    if (b < active_b && tid < K) {
+        const int32_t dt = argmax_ids[b * W + tid + 1];
+        cand_tokens[b * 8 + 1 + tid] = dt;
+        if (out_final_drafts) out_final_drafts[b * 7 + tid] = dt;
+        if (tid == 0) sp_arr[b].flags |= 2u;
+    }
+    if (b == 0 && tid == 0 && step_idx_ptr) {
+        *step_idx_ptr += 1;
+    }
+}
+
+// Online MoE Expert-Affinity Telemetry kernel: 1 WG (64 threads) per request b in [0..B).
+__global__ void accumulate_expert_affinity_kernel(
+    const int32_t* __restrict__ moe_ids,
+    const int32_t* __restrict__ q_offsets,
+    int B,
+    int default_w,
+    int topk,
+    int num_experts,
+    int ep_size,
+    float* __restrict__ out_ep_hist,
+    uint64_t* __restrict__ out_hot_mask) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+    const int r_beg = q_offsets ? q_offsets[b] : (b * default_w);
+    const int r_end = q_offsets ? q_offsets[b + 1] : ((b + 1) * default_w);
+    const int n_slots = max(0, r_end - r_beg) * topk;
+    const int exp_per_rank = max(1, num_experts / max(1, ep_size));
+
+    __shared__ uint32_t sm_rcnt[8];
+    __shared__ unsigned long long sm_mask[4];
+    if (tid < 8) sm_rcnt[tid] = 0u;
+    if (tid < 4) sm_mask[tid] = 0ull;
+    __syncthreads();
+
+    for (int i = tid; i < n_slots; i += blockDim.x) {
+        const int row = r_beg + (i / topk);
+        const int k = i % topk;
+        const int32_t eid = moe_ids[row * topk + k];
+        if (eid >= 0 && eid < num_experts) {
+            const int ep_r = min(ep_size - 1, eid / exp_per_rank);
+            if (ep_r >= 0 && ep_r < 8) atomicAdd(&sm_rcnt[ep_r], 1u);
+            const uint32_t e256 = static_cast<uint32_t>(eid) & 255u;
+            atomicOr(&sm_mask[e256 >> 6], 1ull << (e256 & 63u));
+        }
+    }
+    __syncthreads();
+    if (tid < 4) {
+        out_ep_hist[b * 4 + tid] = static_cast<float>(sm_rcnt[tid]);
+        out_hot_mask[b * 4 + tid] = static_cast<uint64_t>(sm_mask[tid]);
+    }
+}
+
 }  // namespace
 
 size_t batch_verify_ipc_bytes() {
@@ -3755,18 +4079,20 @@ void batch_build_verify_inputs_gpu(
     int64_t* dyn_swa_loc, int32_t* dyn_swa_loc_i32,
     int32_t* dyn_kv_slots, int32_t* dyn_kv_offsets,
     int32_t* dyn_swa_slots, int32_t* dyn_swa_offsets, int32_t* dyn_q_offsets,
-    float* stoch_inv_t, int32_t* stoch_draft_toks, hipStream_t stream) {
+    float* stoch_inv_t, int32_t* stoch_draft_toks, hipStream_t stream,
+    int32_t* out_valid_rows) {
     if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
     hipLaunchKernelGGL(
         batch_build_verify_meta_kernel, dim3(1), dim3(256), 0, stream,
         req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp, active_b_ptr,
         B_pad, block_size, sliding_window, swa_ring_bases, swa_ring_stride,
         dyn_tok_ids, dyn_pos, dyn_loc, dyn_loc_i32, dyn_swa_loc, dyn_swa_loc_i32,
-        dyn_kv_offsets, dyn_swa_offsets, dyn_q_offsets, stoch_inv_t, stoch_draft_toks);
+        dyn_kv_offsets, dyn_swa_offsets, dyn_q_offsets, stoch_inv_t, stoch_draft_toks,
+        out_valid_rows);
     hipLaunchKernelGGL(
         batch_copy_verify_kv_slots_kernel, dim3(B_pad), dim3(256), 0, stream,
-        req_to_token, max_pos_stride, prefix_lens, active_b_ptr,
-        block_size, sliding_window, swa_ring_bases, swa_ring_stride,
+        req_to_token, max_pos_stride, prefix_lens, active_b_ptr, dyn_q_offsets,
+        sliding_window, swa_ring_bases, swa_ring_stride,
         dyn_kv_offsets, dyn_swa_offsets, dyn_kv_slots, dyn_swa_slots);
 }
 
@@ -3782,7 +4108,7 @@ void tp4_verify_reject_advance_gpu(
     int64_t* out_df_pos, int64_t* out_df_loc, int32_t* out_df_loc_i32,
     int32_t* out_df_sel_idx,
     const int32_t* step_idx_ptr, int32_t* out_ring_acc_lens, int32_t* out_ring_tokens,
-    hipStream_t stream) {
+    hipStream_t stream, const int32_t* dyn_q_offsets) {
     if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
     hipLaunchKernelGGL(
         tp4_verify_reject_advance_kernel, dim3(B_pad), dim3(256), 0, stream,
@@ -3791,7 +4117,7 @@ void tp4_verify_reject_advance_gpu(
         stoch_top_vals, stoch_top_ids, stoch_stats,
         req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp,
         out_ctx_pos, out_ctx_loc, out_df_pos, out_df_loc, out_df_loc_i32, out_df_sel_idx,
-        step_idx_ptr, out_ring_acc_lens, out_ring_tokens);
+        step_idx_ptr, out_ring_acc_lens, out_ring_tokens, dyn_q_offsets);
 }
 
 void batch_build_draft_inputs_gpu(
@@ -3824,6 +4150,51 @@ void tp4_draft_post_advance_gpu(
         ipc_0, ipc_1, ipc_2, ipc_3, ctl, rank, B_pad, block_size, use_pre_reduced_i64 ? 1 : 0,
         active_b_ptr, draft_next_i64, argmax_vals, argmax_ids,
         cand_tokens, sp, step_idx_ptr, out_final_drafts);
+}
+
+void dp4_verify_reject_advance_gpu(
+    int B_pad, int block_size, int head_mode,
+    const int32_t* active_b_ptr,
+    const int32_t* argmax_ids,
+    const float* stoch_top_vals, const int32_t* stoch_top_ids, const float* stoch_stats,
+    const int32_t* req_to_token, int max_pos_stride,
+    int32_t* prefix_lens, int32_t* cand_tokens, GpuSamplingParam* sp,
+    int64_t* out_ctx_pos, int64_t* out_ctx_loc,
+    int64_t* out_df_pos, int64_t* out_df_loc, int32_t* out_df_loc_i32,
+    int32_t* out_df_sel_idx,
+    const int32_t* step_idx_ptr, int32_t* out_ring_acc_lens, int32_t* out_ring_tokens,
+    const int32_t* dyn_q_offsets, hipStream_t stream) {
+    if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
+    hipLaunchKernelGGL(
+        dp4_verify_reject_advance_kernel, dim3(B_pad), dim3(256), 0, stream,
+        B_pad, block_size, head_mode, active_b_ptr, argmax_ids,
+        stoch_top_vals, stoch_top_ids, stoch_stats,
+        req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp,
+        out_ctx_pos, out_ctx_loc, out_df_pos, out_df_loc, out_df_loc_i32, out_df_sel_idx,
+        step_idx_ptr, out_ring_acc_lens, out_ring_tokens, dyn_q_offsets);
+}
+
+void dp4_draft_post_advance_gpu(
+    int B_pad, int block_size,
+    const int32_t* active_b_ptr, const int32_t* argmax_ids,
+    int32_t* cand_tokens, GpuSamplingParam* sp,
+    int32_t* step_idx_ptr, int32_t* out_final_drafts, hipStream_t stream) {
+    if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
+    hipLaunchKernelGGL(
+        dp4_draft_post_advance_kernel, dim3(B_pad), dim3(64), 0, stream,
+        B_pad, block_size, active_b_ptr, argmax_ids,
+        cand_tokens, sp, step_idx_ptr, out_final_drafts);
+}
+
+void accumulate_expert_affinity_gpu(
+    const int32_t* moe_ids, const int32_t* q_offsets,
+    int B, int default_w, int topk, int num_experts, int ep_size,
+    float* out_ep_hist, uint64_t* out_hot_mask, hipStream_t stream) {
+    if (B <= 0 || topk <= 0 || num_experts <= 0 || ep_size <= 0) return;
+    hipLaunchKernelGGL(
+        accumulate_expert_affinity_kernel, dim3(B), dim3(64), 0, stream,
+        moe_ids, q_offsets, B, default_w, topk, num_experts, ep_size,
+        out_ep_hist, out_hot_mask);
 }
 
 void test_gpu_verify_sampler_single_gpu(

@@ -251,7 +251,7 @@ struct alignas(16) GpuSamplingParam {
     uint32_t rng_key0;  // Philox4x32 key low
     uint32_t rng_key1;  // Philox4x32 key high
     uint32_t rng_ctr;   // Philox4x32 monotonic counter (incremented on GPU each step)
-    uint32_t flags;     // bit0=is_greedy, bit1=has_draft, bit2=active
+    uint32_t flags;     // bit0=is_greedy, bit1=has_draft, bit2=active, bit3=elastic_adapt, bits8..15=req_w (0->W_max)
 };
 static_assert(sizeof(GpuSamplingParam) == 32, "GpuSamplingParam must be 32 bytes");
 
@@ -284,8 +284,8 @@ void batch_build_verify_inputs_gpu(
     int32_t* dyn_q_offsets,          // [B_pad + 1]
     float* stoch_inv_t,              // [B_pad * W]
     int32_t* stoch_draft_toks,       // [B_pad * W]
-    hipStream_t stream);
-
+    hipStream_t stream,
+    int32_t* out_valid_rows = nullptr);  // optional [1] int32 active compacted row count M_active for V17 MoE
 // Cross-GPU TP4 Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + DFlash Context Prep (single launch!).
 // head_mode: 1 = greedy (if M_pad<=64 reads pre-reduced pred_ids_i64; else xGMI reduces shard_argmax_vals/ids),
 //            2 = stochastic (xGMI reduces shard top-64 + exact LSE + dtok_logit, runs Philox4x32 rejection sampling).
@@ -317,8 +317,8 @@ void tp4_verify_reject_advance_gpu(
     const int32_t* step_idx_ptr,     // [1] burst step index 0..MAX_BURST-1 (rank 0 output ring)
     int32_t* out_ring_acc_lens,      // [MAX_BURST * 64] (non-null on rank 0)
     int32_t* out_ring_tokens,        // [MAX_BURST * 64 * 8] (non-null on rank 0)
-    hipStream_t stream);
-
+    hipStream_t stream,
+    const int32_t* dyn_q_offsets = nullptr);  // optional [B_pad+1] ragged verify row offsets for Elastic-W
 // Build 5L DFlash Draft inputs on GPU right after materialize_dflash_ctx_kv.
 void batch_build_draft_inputs_gpu(
     const int32_t* req_to_token,     // [64, max_pos_stride]
@@ -353,7 +353,58 @@ void tp4_draft_post_advance_gpu(
     int32_t* out_final_drafts,       // [64 * 7] (non-null on rank 0)
     hipStream_t stream);
 
-// Single-GPU unit-test wrapper for exact Philox4x32 + top-k/min-p/top-p rejection sampling & greedy chain walk.
+// Single-GPU Local DP4+EP4 Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + Advance (ZERO xGMI IPC!).
+void dp4_verify_reject_advance_gpu(
+    int B_pad,
+    int block_size,
+    int head_mode,                   // 1=greedy (argmax_ids), 2=stochastic (stoch_top_vals/ids/stats)
+    const int32_t* active_b_ptr,
+    const int32_t* argmax_ids,
+    const float* stoch_top_vals,
+    const int32_t* stoch_top_ids,
+    const float* stoch_stats,
+    const int32_t* req_to_token,
+    int max_pos_stride,
+    int32_t* prefix_lens,
+    int32_t* cand_tokens,
+    GpuSamplingParam* sp,
+    int64_t* out_ctx_pos,
+    int64_t* out_ctx_loc,
+    int64_t* out_df_pos,
+    int64_t* out_df_loc,
+    int32_t* out_df_loc_i32,
+    int32_t* out_df_sel_idx,
+    const int32_t* step_idx_ptr,
+    int32_t* out_ring_acc_lens,
+    int32_t* out_ring_tokens,
+    const int32_t* dyn_q_offsets,
+    hipStream_t stream);
+
+// Single-GPU Local DP4+EP4 Post-Draft Advance (ZERO xGMI IPC!).
+void dp4_draft_post_advance_gpu(
+    int B_pad,
+    int block_size,
+    const int32_t* active_b_ptr,
+    const int32_t* argmax_ids,       // [B_pad * W] full-vocab argmax per draft token
+    int32_t* cand_tokens,            // [64, 8] in/out
+    GpuSamplingParam* sp,            // [64] in/out
+    int32_t* step_idx_ptr,           // [1] incremented on this GPU
+    int32_t* out_final_drafts,       // [64 * 7]
+    hipStream_t stream);
+
+// Online GPU MoE Expert-Affinity Telemetry: reduces router `moe_ids [M, topk]` into per-request
+// EP-rank routing histograms [B, ep_size] and 256-bit hot-expert masks [B, 4] in ~4 us!
+void accumulate_expert_affinity_gpu(
+    const int32_t* moe_ids,          // [M, topk] expert IDs
+    const int32_t* q_offsets,        // [B+1] ragged row offsets (nullptr -> uniform stride `default_w`)
+    int B,
+    int default_w,
+    int topk,
+    int num_experts,
+    int ep_size,
+    float* out_ep_hist,              // [B, 4] float counts per EP rank (overwritten per call)
+    uint64_t* out_hot_mask,          // [B, 4] 256-bit hot-expert mask (overwritten per call)
+    hipStream_t stream);
 void test_gpu_verify_sampler_single_gpu(
     int B,
     int head_mode,

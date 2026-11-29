@@ -402,6 +402,27 @@ bool LaminarScheduler::step_once() {
     }
 
     if (!has_decode && !has_prefill) return false;
+    // Drain fast async KV/State H2D restores for short/medium waiting prefills (<0.1 ms) so
+    // full CPU state caches NEVER block `prefill_batch` coalescing or `piggyback` eligibility!
+    if (has_prefill) {
+        std::vector<std::pair<std::string, RequestCacheAllocation>> restores;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& prid : prefilling_) {
+                auto it = active_.find(prid);
+                if (it == active_.end() || !it->second.cache_restore_pending) continue;
+                auto& pr = *it->second.req;
+                int rem = pr.prompt_len() - pr.prefill_cursor;
+                if (pr.prefill_layer_cursor == 0 && pr.multimodal.empty() && rem > 0 && rem <= 2048) {
+                    restores.emplace_back(prid, std::move(it->second.cache_alloc));
+                    it->second.cache_restore_pending = false;
+                }
+            }
+        }
+        for (auto& [prid, alloc] : restores) {
+            kv_.wait_allocation_ready(alloc);
+        }
+    }
 
     // Check whether piggybacking eligible short/medium prefill chunks onto active decode is available,
     // OR whether a pure-prefill batch of short prompts should coalesce!
@@ -444,10 +465,13 @@ bool LaminarScheduler::step_once() {
                                           ((short_cnt >= 2) || (!has_decode && short_cnt >= 1));
         }
     }
-    // In Mode 2 concurrent stream mode, if an async bulk slice is already running on LOW-prio stream,
-    // always run HIGH-prio Express decode immediately so decode & bulk prefill overlap!
+    // Query engine execution contract (100% model-agnostic!):
+    const EngineCapabilities caps = model_.capabilities();
+    const SpatialPartitionPlan sp_plan = model_.spatial_plan();
+    const bool spatial_dual_q =
+        cfg_.enable_spatial_partition && caps.spatial_dual_queue && sp_plan.valid && !spatial_throttled_by_hbm_;
     const bool bulk_running = model_.is_bulk_slice_running();
-    const int max_dec_turns = (cfg_.mode2_concurrent_streams && bulk_running) ? 4 : 1;
+    const int max_dec_turns = ((spatial_dual_q || cfg_.mode2_concurrent_streams) && bulk_running) ? 4 : 1;
     bool run_decode = has_decode &&
                       (!has_prefill || bulk_running ||
                        (cfg_.enable_piggyback && model_.supports_piggyback() && has_piggyback_eligible_prefill &&
@@ -511,6 +535,10 @@ bool LaminarScheduler::step_once() {
                 dec_n >= 1 && dec_n <= pb_max_dec && pb_tok_budget >= 1 && !bulk_running) {
                 // Only skip piggybacking if a solo greedy decode is competing with a huge >2048-tok Mode 2 prompt
                 // (where Zero-Save 2-MB Mode 2 + Express AQL burst is strictly faster!)
+                // Expert-Affinity Piggyback Selection: collect eligible waiting prefills, then weave
+                // candidates whose hot MoE experts best overlap the active decode batch's union mask!
+                std::vector<std::shared_ptr<GenerationRequest>> pb_cand_sp;
+                std::vector<const ExpertAffinityProfile*> pb_cand_prof;
                 for (const auto& prid : prefilling_) {
                     auto it = active_.find(prid);
                     if (it == active_.end() || it->second.req->aborted.load()) continue;
@@ -520,23 +548,55 @@ bool LaminarScheduler::step_once() {
                         !pr.multimodal.empty() || rem <= 0) {
                         continue;
                     }
-                    // Large prompts (>2048 remaining) use Mode 2 2-MB overlapped prefill instead of 512-tok piggyback
                     if (rem > std::max(cfg_.piggyback_max_tokens * 4, 2048)) continue;
-                    // For solo greedy bs=1 decode, only piggyback genuinely short prompts (total prompt_len <= 512),
-                    // NOT tail chunks of a 10K Mode 2 bulk prompt (which stay in 2-MB Mode 2 for 30K+ tok/s!).
                     if (dec_n == 1 && reqs_raw[0]->sampling.is_greedy() &&
                         (rem > cfg_.piggyback_max_tokens || pr.prompt_len() > cfg_.piggyback_max_tokens)) {
                         continue;
                     }
-                    int avail_budget = pb_tok_budget - pb_total_toks;
-                    if (avail_budget <= 0 || static_cast<int>(pb_items.size()) >= 32) break;
-                    int take = std::min(rem, avail_budget);
-                    int c0 = pr.prefill_cursor;
-                    int c1 = c0 + take;
-                    bool is_last = (c1 >= pr.prompt_len());
-                    pb_sp.push_back(it->second.req);
-                    pb_items.push_back(PiggybackPrefillItem{it->second.req.get(), c0, c1, is_last});
-                    pb_total_toks += take;
+                    pb_cand_sp.push_back(it->second.req);
+                    pb_cand_prof.push_back(&pr.expert_affinity);
+                }
+                if (!pb_cand_sp.empty()) {
+                    ExpertAffinityProfile dec_union;
+                    if (cfg_.enable_expert_weaving && caps.expert_affinity_weaving) {
+                        for (auto* dr : reqs_raw) {
+                            if (!dr->expert_affinity.valid()) continue;
+                            for (int w = 0; w < ExpertAffinityProfile::kMaskWords; ++w) {
+                                dec_union.hot_mask[w] |= dr->expert_affinity.hot_mask[w];
+                            }
+                            dec_union.samples += dr->expert_affinity.samples;
+                        }
+                    }
+                    std::vector<uint8_t> picked(pb_cand_sp.size(), 0);
+                    for (size_t step = 0; step < pb_cand_sp.size(); ++step) {
+                        int avail_budget = pb_tok_budget - pb_total_toks;
+                        if (avail_budget <= 0 || static_cast<int>(pb_items.size()) >= 32) break;
+                        int pick_idx = -1;
+                        if (dec_union.valid()) {
+                            std::vector<const ExpertAffinityProfile*> rem_profs;
+                            std::vector<int> rem_map;
+                            for (size_t i = 0; i < pb_cand_sp.size(); ++i) {
+                                if (!picked[i]) { rem_profs.push_back(pb_cand_prof[i]); rem_map.push_back(static_cast<int>(i)); }
+                            }
+                            int rel = select_best_affinity_prefill_candidate(dec_union, rem_profs);
+                            if (rel >= 0) pick_idx = rem_map[rel];
+                        } else {
+                            for (size_t i = 0; i < pb_cand_sp.size(); ++i) {
+                                if (!picked[i]) { pick_idx = static_cast<int>(i); break; }
+                            }
+                        }
+                        if (pick_idx < 0) break;
+                        picked[pick_idx] = 1;
+                        auto& pr = *pb_cand_sp[pick_idx];
+                        int rem = pr.prompt_len() - pr.prefill_cursor;
+                        int take = std::min(rem, avail_budget);
+                        int c0 = pr.prefill_cursor;
+                        int c1 = c0 + take;
+                        bool is_last = (c1 >= pr.prompt_len());
+                        pb_sp.push_back(pb_cand_sp[pick_idx]);
+                        pb_items.push_back(PiggybackPrefillItem{pb_cand_sp[pick_idx].get(), c0, c1, is_last});
+                        pb_total_toks += take;
+                    }
                 }
             }
         }
@@ -606,16 +666,115 @@ bool LaminarScheduler::step_once() {
         if (solo_greedy_aql) {
             auto* req = reqs_raw[0];
             int burst = std::clamp(cfg_.spec_burst_steps, 1, 4);
-            if (has_prefill) burst = 1;  // Fine preemption cadence when bulk prefill is active
+            if (has_prefill) burst = 1;  // Fine cadence while bulk prefill is active (or spatial concurrent!)
             int rem = req->sampling.max_tokens - static_cast<int>(req->output_token_ids.size());
             if (rem <= max_blk_reserve) burst = 1;
-            StepOutput out = model_.spec_decode_step(*req, burst);
+            // Elastic Spatial Lane selection: use strictly disjoint SpatialExpress CUs when a bulk slice
+            // is running concurrently, and full-chip 304 CUs when no bulk prefill is active!
+            ExecutionLane dec_lane = (spatial_dual_q && bulk_running)
+                                         ? ExecutionLane::SpatialExpress
+                                         : ExecutionLane::FullChip;
+            StepOutput out = model_.spec_decode_step(*req, burst, dec_lane);
+            if (out.step_ms > 0.1) {
+                if (dec_lane == ExecutionLane::FullChip) {
+                    fullchip_dec_ms_ema_ = (fullchip_dec_ms_ema_ < 0.1) ? out.step_ms
+                                                                        : (0.8 * fullchip_dec_ms_ema_ + 0.2 * out.step_ms);
+                } else if (dec_lane == ExecutionLane::SpatialExpress) {
+                    spatial_dec_ms_ema_ = (spatial_dec_ms_ema_ < 0.1) ? out.step_ms
+                                                                      : (0.8 * spatial_dec_ms_ema_ + 0.2 * out.step_ms);
+                    ++spatial_probe_samples_;
+                    if (spatial_probe_samples_ >= 3 && fullchip_dec_ms_ema_ > 0.5 &&
+                        spatial_dec_ms_ema_ > 1.75 * fullchip_dec_ms_ema_) {
+                        spatial_throttled_by_hbm_ = true;
+                        std::fprintf(stderr,
+                            "[laminar] Closed-loop HBM controller: SpatialExpress dec=%.2fms vs FullChip=%.2fms (%.2fx > 1.75x) "
+                            "-> auto-switching Mode 2 to Zero-Save Cooperative Full-Chip (304 CUs)!\n",
+                            spatial_dec_ms_ema_, fullchip_dec_ms_ema_, spatial_dec_ms_ema_ / fullchip_dec_ms_ema_);
+                    }
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 last_decode_step_ms_ = out.step_ms;
             }
             handle_new_tokens(req->request_id, out);
         } else if (model_.supports_dflash() && reqs_raw.size() <= 256) {
+            // Engine-Owned Slot-Sticky Expert-Affinity Queue Weaving:
+            // Re-order ONLY when batch membership changes so steady-state GPU-resident page tables stay 100% zero-copy!
+            if (cfg_.enable_expert_weaving && caps.expert_affinity_weaving && reqs_raw.size() >= 3 && reqs_raw.size() <= 64) {
+                bool same_set = (reqs_raw.size() == last_woven_batch_ids_.size());
+                if (same_set) {
+                    std::unordered_set<std::string> prev_set(last_woven_batch_ids_.begin(), last_woven_batch_ids_.end());
+                    for (auto* r : reqs_raw) {
+                        if (!prev_set.count(r->request_id)) { same_set = false; break; }
+                    }
+                }
+                if (same_set) {
+                    // Preserve exact GPU-resident slot order for zero page-table re-uploads!
+                    std::unordered_map<std::string, GenerationRequest*> by_id;
+                    by_id.reserve(reqs_raw.size());
+                    for (auto* r : reqs_raw) by_id[r->request_id] = r;
+                    std::vector<GenerationRequest*> sticky;
+                    sticky.reserve(reqs_raw.size());
+                    for (const auto& id : last_woven_batch_ids_) {
+                        auto it = by_id.find(id);
+                        if (it != by_id.end()) sticky.push_back(it->second);
+                    }
+                    if (sticky.size() == reqs_raw.size()) reqs_raw.swap(sticky);
+                } else {
+                    std::vector<const ExpertAffinityProfile*> profs;
+                    profs.reserve(reqs_raw.size());
+                    for (auto* r : reqs_raw) profs.push_back(&r->expert_affinity);
+                    auto order = weave_indices_by_expert_affinity(profs);
+                    std::vector<GenerationRequest*> woven;
+                    woven.reserve(reqs_raw.size());
+                    last_woven_batch_ids_.clear();
+                    last_woven_batch_ids_.reserve(reqs_raw.size());
+                    for (int idx : order) {
+                        woven.push_back(reqs_raw[idx]);
+                        last_woven_batch_ids_.push_back(reqs_raw[idx]->request_id);
+                    }
+                    reqs_raw.swap(woven);
+                }
+            }
+
+            // Engine-Owned Per-Request Ragged Elastic-W Plan (unified across TP4 bs=2..64 AND DP4+EP4 bs=65..256!):
+            ElasticSpecPlan elastic_plan;
+            const ElasticSpecPlan* elastic_ptr = nullptr;
+            if (cfg_.enable_elastic_spec && caps.elastic_ragged_spec && reqs_raw.size() <= 256) {
+                const int B = static_cast<int>(reqs_raw.size());
+                double batch_ema_sum = 0.0;
+                int batch_ema_cnt = 0;
+                for (auto* r : reqs_raw) {
+                    if (r->accept_ema > 0.05) { batch_ema_sum += r->accept_ema; ++batch_ema_cnt; }
+                }
+                double batch_ema = (batch_ema_cnt > 0) ? (batch_ema_sum / batch_ema_cnt) : 0.0;
+                elastic_plan.req_w.resize(B, 8);
+                int max_w = 2, min_w = 8;
+                for (int b = 0; b < B; ++b) {
+                    int w = select_per_request_spec_width(
+                        B, cfg_.adaptive_spec, cfg_.spec_block_size,
+                        reqs_raw[b]->accept_ema, batch_ema, reqs_raw[b]->draft_confidence,
+                        caps.max_spec_block);
+                    if (!reqs_raw[b]->pending_draft_tokens.empty()) {
+                        w = std::min(w, static_cast<int>(reqs_raw[b]->pending_draft_tokens.size()) + 1);
+                    }
+                    w = std::clamp(w, 2, std::min(8, std::max(2, caps.max_spec_block)));
+                    reqs_raw[b]->target_spec_width = w;
+                    elastic_plan.req_w[b] = w;
+                    elastic_plan.total_active_rows += w;
+                    max_w = std::max(max_w, w);
+                    min_w = std::min(min_w, w);
+                }
+                // Keep bucket max_w in clean graph-cacheable set {3, 4, 6, 8}
+                if (max_w == 5) max_w = 6;
+                else if (max_w == 7) max_w = 8;
+                else if (max_w == 2) max_w = 3;
+                elastic_plan.max_w = max_w;
+                elastic_plan.is_ragged = (min_w < max_w);
+                elastic_ptr = &elastic_plan;
+            }
+
             auto compute_safe_burst = [&](const std::vector<GenerationRequest*>& batch, bool prefill_pending) -> int {
                 if (prefill_pending) return 1;
                 int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
@@ -634,7 +793,7 @@ bool LaminarScheduler::step_once() {
 
             if (model_.supports_gpu_resident_batch(reqs_raw)) {
                 int burst = compute_safe_burst(reqs_raw, has_prefill);
-                if (model_.spec_decode_batch_launch_async(reqs_raw, burst)) {
+                if (model_.spec_decode_batch_launch_async(reqs_raw, burst, elastic_ptr)) {
                     constexpr int kMaxShadowRounds = 32;
                     for (int round = 0; round < kMaxShadowRounds; ++round) {
                         auto outputs = model_.spec_decode_batch_collect_async();
@@ -850,7 +1009,25 @@ bool LaminarScheduler::step_once() {
     int slice_layers = (has_decode && cfg_.prefill_slice_layers > 0 && cfg_.prefill_slice_layers < 48)
                            ? cfg_.prefill_slice_layers
                            : 48;
-    auto [chunk_done, out] = model_.prefill_chunk_sliced(*req_sp, c0, c1, is_last, slice_layers);
+    // Spatial Dual-Queue: when solo greedy decode is active alongside bulk prefill and auto-profiled
+    // disjoint CU masks are ready, run bulk slices asynchronously on `ExecutionLane::SpatialBulk`!
+    bool solo_greedy_active = false;
+    if (has_decode && spatial_dual_q) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (decoding_.size() == 1) {
+            auto dit = active_.find(decoding_[0]);
+            if (dit != active_.end() && dit->second.req->sampling.is_greedy() &&
+                dit->second.req->sampling.repetition_penalty == 1.0f &&
+                dit->second.req->sampling.presence_penalty == 0.0f &&
+                dit->second.req->sampling.frequency_penalty == 0.0f) {
+                solo_greedy_active = true;
+            }
+        }
+    }
+    ExecutionLane pf_lane = (has_decode && solo_greedy_active && slice_layers < 48)
+                                ? ExecutionLane::SpatialBulk
+                                : ExecutionLane::FullChip;
+    auto [chunk_done, out] = model_.prefill_chunk_sliced(*req_sp, c0, c1, is_last, slice_layers, pf_lane);
     if (!chunk_done) {
         // Intermediate layer slice completed -> yield back to step_once() so Express Decode preempts immediately!
         std::lock_guard<std::mutex> lk(mu_);

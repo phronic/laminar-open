@@ -212,23 +212,47 @@ struct Parser {
 
 void escape_string(std::string& out, const std::string& s) {
     out.push_back('"');
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+            }
+            ++i;
+        } else {
+            // Validate UTF-8 multibyte sequence; replace truncated/invalid bytes (e.g. mid-char max_tokens cut) with U+FFFD
+            size_t seq_len = 0;
+            if ((c & 0xE0) == 0xC0 && c >= 0xC2) seq_len = 2;
+            else if ((c & 0xF0) == 0xE0) seq_len = 3;
+            else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seq_len = 4;
+            bool ok = (seq_len > 0 && i + seq_len <= n);
+            if (ok) {
+                for (size_t k = 1; k < seq_len; ++k) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { ok = false; break; }
                 }
+            }
+            if (ok) {
+                out.append(s, i, seq_len);
+                i += seq_len;
+            } else {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
         }
     }
     out.push_back('"');

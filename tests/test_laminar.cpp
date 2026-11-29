@@ -109,6 +109,7 @@ public:
     std::string model_type() const override { return "scripted_cpp"; }
     int vocab_size() const override { return 256; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+    EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
     bool supports_vision() const override { return true; }
     bool supports_audio() const override { return true; }
     void load() override {}
@@ -747,6 +748,7 @@ void test_dp4_ep4_config_and_kv_state_invariants() {
         std::string model_type() const override { return "hook_test"; }
         int vocab_size() const override { return 256; }
         const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
         void load() override {}
         std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
             return std::make_unique<ThinkTagReasoningParser>();
@@ -980,7 +982,9 @@ void test_adaptive_spec_policy_and_chain_walk() {
     assert(select_adaptive_block_size(1, true, 0, 3.5, true, "auto") == 8);
     assert(select_adaptive_block_size(1, true, 0, 3.5, true, "direct16") == 16);
     assert(select_adaptive_block_size(1, true, 0, 3.5, true, "chained16") == 16);
-    assert(select_adaptive_block_size(8, true, 0, 2.8, false, "auto") == 4);
+    assert(select_adaptive_block_size(8, true, 0, 0.0, false, "auto") == 8);
+    assert(select_adaptive_block_size(8, true, 0, 2.1, false, "auto") == 4);
+    assert(select_adaptive_block_size(8, true, 0, 2.8, false, "auto") == 5);
     assert(select_adaptive_block_size(8, true, 0, 3.6, false, "auto") == 6);
     assert(select_adaptive_block_size(8, true, 0, 4.5, false, "auto") == 8);
     assert(select_adaptive_block_size(16, true, 0, 2.7, false, "auto") == 4);
@@ -1055,6 +1059,13 @@ void test_gpu_verify_sampler_and_shadow_scheduler() {
         std::string model_type() const override { return "async_shadow_mock"; }
         int vocab_size() const override { return 256; }
         const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        EngineCapabilities capabilities() const override {
+            EngineCapabilities c;
+            c.max_spec_block = 8;
+            c.gpu_resident_burst = true;
+            c.elastic_ragged_spec = true;
+            return c;
+        }
         bool supports_dflash() const override { return true; }
         bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>&) const override { return true; }
         void load() override {}
@@ -1089,7 +1100,8 @@ void test_gpu_verify_sampler_and_shadow_scheduler() {
             for (auto* r : reqs) { StepOutput o; o.next_token_ids = {'z'}; out.emplace(r->request_id, std::move(o)); }
             return out;
         }
-        bool spec_decode_batch_launch_async(const std::vector<GenerationRequest*>& reqs, int burst_steps) override {
+        bool spec_decode_batch_launch_async(const std::vector<GenerationRequest*>& reqs, int burst_steps,
+                                            const ElasticSpecPlan* = nullptr) override {
             inflight_rids_.clear();
             for (auto* r : reqs) inflight_rids_.push_back(r->request_id);
             inflight_burst_ = burst_steps;
@@ -1350,6 +1362,12 @@ public:
     std::string model_type() const override { return "mock_mixed"; }
     int vocab_size() const override { return 256; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+    EngineCapabilities capabilities() const override {
+        EngineCapabilities c;
+        c.max_spec_block = 8;
+        c.piggyback_mixed_batch = true;
+        return c;
+    }
     bool supports_dflash() const override { return true; }
     bool supports_piggyback() const override { return true; }
     void load() override {}
@@ -1378,7 +1396,8 @@ public:
         return o;
     }
     std::pair<bool, StepOutput> prefill_chunk_sliced(
-        GenerationRequest& req, int chunk_start, int chunk_end, bool is_last, int max_layers) override {
+        GenerationRequest& req, int chunk_start, int chunk_end, bool is_last, int max_layers,
+        ExecutionLane /*lane*/ = ExecutionLane::FullChip) override {
         ++sliced_calls;
         last_slice_chunk_size = std::max(last_slice_chunk_size, chunk_end - chunk_start);
         int next_l = std::min(48, req.prefill_layer_cursor + std::max(1, max_layers));
@@ -1394,7 +1413,7 @@ public:
         }
         return {true, o};
     }
-    StepOutput spec_decode_step(GenerationRequest&, int) override {
+    StepOutput spec_decode_step(GenerationRequest&, int, ExecutionLane /*lane*/ = ExecutionLane::FullChip) override {
         ++express_calls;
         StepOutput o;
         o.next_token_ids = {'E'};
@@ -1580,6 +1599,269 @@ void test_mixed_mode2_and_piggyback_scheduler() {
     std::printf("  [PASS] test_mixed_mode2_and_piggyback_scheduler (4K/10K Mode 2 slicing + chunked piggyback accounting)\n");
 }
 
+void test_laminar3_execution_contract() {
+    // 1. Engine-owned Elastic-W per-request ragged speculation width:
+    //    Hard request (ema=1.4 @ bs=64) shrinks to W=2, easy request (ema=6.5 @ bs=4) stays W=8,
+    //    and cold bs=4 (ema=0.0) stays W=8 (fixing v2.0 premature under-speculation)!
+    assert(select_per_request_spec_width(4, true, 0, 6.5, 0.0, 1.0f, 8) == 8);
+    assert(select_per_request_spec_width(4, true, 0, 3.4, 0.0, 1.0f, 8) == 6);
+    assert(select_per_request_spec_width(4, true, 0, 0.0, 0.0, 1.0f, 8) == 8);
+    assert(select_per_request_spec_width(64, true, 0, 1.4, 0.0, 1.0f, 8) == 2);
+    assert(select_per_request_spec_width(64, true, 0, 5.0, 0.0, 1.0f, 8) == 6);
+
+    // 2. Engine-owned Expert-Affinity DP4 Placement (hot-rank affinity + strict balance!)
+    std::vector<ExpertAffinityProfile> dp_profs(16);
+    std::vector<const ExpertAffinityProfile*> dp_ptrs;
+    std::vector<int> existing(16, -1);
+    for (int i = 0; i < 16; ++i) {
+        dp_profs[i].samples = 4;
+        int pref_r = i % 4;
+        for (int r = 0; r < 4; ++r) dp_profs[i].ep_rank_hist[r] = (r == pref_r) ? 0.85f : 0.05f;
+        dp_ptrs.push_back(&dp_profs[i]);
+    }
+    auto assigned = assign_dp_ep_ranks_by_affinity(dp_ptrs, existing, 4, 4);
+    assert(assigned.size() == 16);
+    int rcnt[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 16; ++i) {
+        assert(assigned[i] == (i % 4));
+        rcnt[assigned[i]]++;
+    }
+    for (int r = 0; r < 4; ++r) assert(rcnt[r] == 4);
+
+    // 3. Engine-owned Expert-Affinity Queue Weaving (clusters overlapping 256-bit hot-expert masks adjacent!)
+    ExpertAffinityProfile wa, wb, wc, wd;
+    wa.samples = 2; wa.hot_mask[0] = 0xFFULL;
+    wb.samples = 2; wb.hot_mask[1] = 0xFFULL;
+    wc.samples = 2; wc.hot_mask[0] = 0xFEULL;
+    wd.samples = 2; wd.hot_mask[1] = 0xFEULL;
+    std::vector<const ExpertAffinityProfile*> wreqs = {&wa, &wb, &wc, &wd};
+    auto order = weave_indices_by_expert_affinity(wreqs);
+    assert(order.size() == 4);
+    assert(order[0] == 0 && order[1] == 2);
+    assert((order[2] == 1 && order[3] == 3) || (order[2] == 3 && order[3] == 1));
+
+    // 4. Engine-owned Spatial Dual-Queue Lane Contract in LaminarScheduler:
+    //    Verifies SpatialBulk + SpatialExpress are BOTH issued concurrently when both queues active,
+    //    AND auto-promotes back to FullChip when prefill drains!
+    class SpatialMockModel final : public ModelPackage {
+    public:
+        SpatialMockModel() {
+            eos_.insert(0);
+            sp_.valid = true; sp_.total_cus = 304; sp_.decode_cus = 228; sp_.bulk_cus = 76;
+            sp_.decode_overhead = 1.02; sp_.overlap_ratio = 1.43;
+        }
+        std::string model_type() const override { return "mock_spatial"; }
+        int vocab_size() const override { return 256; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        EngineCapabilities capabilities() const override {
+            EngineCapabilities c;
+            c.max_spec_block = 8;
+            c.spatial_dual_queue = true;
+            c.elastic_ragged_spec = true;
+            return c;
+        }
+        SpatialPartitionPlan spatial_plan() const override { return sp_; }
+        void load() override {}
+        std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
+            return std::make_unique<ThinkTagReasoningParser>();
+        }
+        std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
+            return std::make_unique<MiMoToolCallParser>();
+        }
+        std::vector<int32_t> encode_text(std::string_view t) const override {
+            std::vector<int32_t> ids;
+            for (unsigned char c : t) if (c != 0) ids.push_back(c);
+            return ids;
+        }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+            std::string s;
+            for (int32_t id : ids) if (id > 0 && id < 256) s.push_back(static_cast<char>(id));
+            return s;
+        }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override { return {}; }
+        StepOutput prefill_chunk(GenerationRequest&, int, int, bool is_last, bool) override {
+            StepOutput o;
+            if (is_last) { o.next_token_ids = {'P'}; o.draft_next_tokens = {'a','b','c','d','e','f','g'}; }
+            return o;
+        }
+        std::pair<bool, StepOutput> prefill_chunk_sliced(
+            GenerationRequest& req, int, int, bool is_last, int max_layers, ExecutionLane lane) override {
+            if (lane == ExecutionLane::SpatialBulk) ++spatial_bulk_calls;
+            int next_l = std::min(48, req.prefill_layer_cursor + std::max(1, max_layers));
+            if (next_l < 48) {
+                req.prefill_layer_cursor = next_l;
+                bulk_running_ = (lane == ExecutionLane::SpatialBulk);
+                return {false, StepOutput{}};
+            }
+            req.prefill_layer_cursor = 0;
+            bulk_running_ = false;
+            StepOutput o;
+            if (is_last) { o.next_token_ids = {'P'}; o.draft_next_tokens = {'a','b','c','d','e','f','g'}; }
+            return {true, o};
+        }
+        bool is_bulk_slice_running() const override { return bulk_running_.load(); }
+        StepOutput spec_decode_step(GenerationRequest&, int, ExecutionLane lane) override {
+            if (lane == ExecutionLane::SpatialExpress) ++spatial_exp_calls;
+            if (lane == ExecutionLane::FullChip) ++fullchip_exp_calls;
+            bulk_running_ = false;  // Simulate async bulk slice completing while decode ran concurrently!
+            StepOutput o;
+            o.next_token_ids = {'E'};
+            o.used_aql_switch = true;
+            o.spec_steps_executed = 1;
+            o.draft_next_tokens = {'a','b','c','d','e','f','g'};
+            return o;
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>& reqs) override {
+            std::unordered_map<std::string, StepOutput> out;
+            for (auto* r : reqs) { StepOutput o; o.next_token_ids = {'D'}; out.emplace(r->request_id, std::move(o)); }
+            return out;
+        }
+        std::atomic<int> spatial_bulk_calls{0};
+        std::atomic<int> spatial_exp_calls{0};
+        std::atomic<int> fullchip_exp_calls{0};
+    private:
+        std::unordered_set<int32_t> eos_;
+        SpatialPartitionPlan sp_;
+        std::atomic<bool> bulk_running_{false};
+    };
+    {
+        LaminarConfig scfg;
+        scfg.kv_pool_tokens = 16384;
+        scfg.enable_prefix_cache = false;
+        scfg.enable_spatial_partition = true;
+        scfg.enable_piggyback = false;
+        scfg.prefill_slice_layers = 8;
+        scfg.mode2_prefill_chunk_size = 4096;
+        SpatialMockModel smodel;
+        LaminarScheduler sched(scfg, smodel);
+        sched.start();
+        std::atomic<int> done_cnt{0};
+        auto mk = [&](const std::string& id, int plen, int mt) {
+            auto r = std::make_shared<GenerationRequest>();
+            r->request_id = id;
+            r->prompt_token_ids.assign(static_cast<size_t>(plen), 66);
+            r->sampling.temperature = 0.0f;
+            r->sampling.max_tokens = mt;
+            r->parse_chat = false;
+            r->on_delta = [&](const EngineOutputDelta&, bool done) { if (done) done_cnt.fetch_add(1); };
+            return r;
+        };
+        sched.submit(mk("sp_dec", 32, 10000));
+        auto tw = std::chrono::steady_clock::now();
+        while (sched.snapshot_metrics().at("queue_decoding").as_int() < 1) {
+            assert(std::chrono::steady_clock::now() - tw < std::chrono::seconds(2));
+            std::this_thread::yield();
+        }
+        sched.submit(mk("sp_bulk", 4096, 4));
+        auto t0 = std::chrono::steady_clock::now();
+        while (done_cnt.load() < 1) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        while (smodel.fullchip_exp_calls.load() < 1) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        sched.abort("sp_dec");
+        while (done_cnt.load() < 2) {
+            assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        sched.stop();
+        assert(smodel.spatial_bulk_calls.load() >= 6);
+        assert(smodel.spatial_exp_calls.load() >= 1);
+        assert(smodel.fullchip_exp_calls.load() >= 1);  // Auto-promoted back to FullChip once bulk drained!
+    }
+
+    // 5. Live GPU verification of Elastic-W ragged batch_build_verify_inputs_gpu + accumulate_expert_affinity_gpu!
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) == hipSuccess && ndev >= 1) {
+        (void)hipSetDevice(0);
+        constexpr int B_pad = 4, W = 8, max_pos = 64, topk = 8;
+        int32_t *d_r2t = nullptr, *d_pref = nullptr, *d_cand = nullptr, *d_act = nullptr, *d_vr = nullptr;
+        gpu::GpuSamplingParam* d_sp = nullptr;
+        int64_t *d_tids = nullptr, *d_pos = nullptr, *d_loc = nullptr;
+        int32_t *d_loc32 = nullptr, *d_kvs = nullptr, *d_kvo = nullptr, *d_swas = nullptr, *d_swao = nullptr, *d_qo = nullptr;
+        int32_t* d_moe_ids = nullptr;
+        float* d_ep_hist = nullptr;
+        uint64_t* d_hot_mask = nullptr;
+        (void)hipMalloc(&d_r2t, B_pad * max_pos * 4);
+        (void)hipMalloc(&d_pref, B_pad * 4);
+        (void)hipMalloc(&d_cand, B_pad * 8 * 4);
+        (void)hipMalloc(&d_act, 4);
+        (void)hipMalloc(&d_vr, 4);
+        (void)hipMalloc(&d_sp, B_pad * sizeof(gpu::GpuSamplingParam));
+        (void)hipMalloc(&d_tids, B_pad * W * 8);
+        (void)hipMalloc(&d_pos, B_pad * W * 8);
+        (void)hipMalloc(&d_loc, B_pad * W * 8);
+        (void)hipMalloc(&d_loc32, B_pad * W * 4);
+        (void)hipMalloc(&d_kvs, B_pad * max_pos * 4);
+        (void)hipMalloc(&d_kvo, (B_pad + 1) * 4);
+        (void)hipMalloc(&d_swas, B_pad * max_pos * 4);
+        (void)hipMalloc(&d_swao, (B_pad + 1) * 4);
+        (void)hipMalloc(&d_qo, (B_pad + 1) * 4);
+        (void)hipMalloc(&d_moe_ids, B_pad * W * topk * 4);
+        (void)hipMalloc(&d_ep_hist, B_pad * 4 * sizeof(float));
+        (void)hipMalloc(&d_hot_mask, B_pad * 4 * sizeof(uint64_t));
+
+        std::vector<int32_t> h_r2t(B_pad * max_pos);
+        for (int i = 0; i < B_pad * max_pos; ++i) h_r2t[i] = i + 1;
+        int32_t h_pref[4] = {10, 12, 14, 16};
+        int32_t h_cand[32]{};
+        for (int b = 0; b < 4; ++b) for (int j = 0; j < 8; ++j) h_cand[b * 8 + j] = 1000 + b * 10 + j;
+        int32_t h_act = 4;
+        gpu::GpuSamplingParam h_sp[4]{};
+        // Per-request ragged widths: [8, 4, 2, 6] -> total_active = 20 (vs uniform 32 = 37.5% trimmed!)
+        int req_ws[4] = {8, 4, 2, 6};
+        for (int b = 0; b < 4; ++b) h_sp[b].flags = 1u | 2u | 4u | (static_cast<uint32_t>(req_ws[b]) << 8);
+
+        (void)hipMemcpy(d_r2t, h_r2t.data(), B_pad * max_pos * 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_pref, h_pref, 16, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_cand, h_cand, 128, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_act, &h_act, 4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_sp, h_sp, sizeof(h_sp), hipMemcpyHostToDevice);
+
+        gpu::batch_build_verify_inputs_gpu(
+            d_r2t, max_pos, d_pref, d_cand, d_sp, d_act, B_pad, W, 128, nullptr, 0,
+            d_tids, d_pos, d_loc, d_loc32, nullptr, nullptr,
+            d_kvs, d_kvo, d_swas, d_swao, d_qo, nullptr, nullptr, nullptr, d_vr);
+
+        // Build deterministic moe_ids: req b routes exclusively to EP rank b!
+        std::vector<int32_t> h_mids(B_pad * W * topk, 0);
+        int row = 0;
+        for (int b = 0; b < 4; ++b) {
+            for (int j = 0; j < req_ws[b]; ++j, ++row) {
+                for (int k = 0; k < topk; ++k) h_mids[row * topk + k] = b * 64 + k;
+            }
+        }
+        (void)hipMemcpy(d_moe_ids, h_mids.data(), h_mids.size() * 4, hipMemcpyHostToDevice);
+        gpu::accumulate_expert_affinity_gpu(d_moe_ids, d_qo, B_pad, W, topk, 256, /*ep_size=*/4, d_ep_hist, d_hot_mask, nullptr);
+        (void)hipDeviceSynchronize();
+
+        int32_t out_vr = 0;
+        int32_t out_qo[5]{};
+        float out_hist[16]{};
+        uint64_t out_mask[16]{};
+        (void)hipMemcpy(&out_vr, d_vr, 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(out_qo, d_qo, 20, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(out_hist, d_ep_hist, sizeof(out_hist), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(out_mask, d_hot_mask, sizeof(out_mask), hipMemcpyDeviceToHost);
+
+        assert(out_vr == 20);
+        assert(out_qo[0] == 0 && out_qo[1] == 8 && out_qo[2] == 12 && out_qo[3] == 14 && out_qo[4] == 20);
+        for (int b = 0; b < 4; ++b) {
+            assert(out_hist[b * 4 + b] > 0.99f);
+            assert(out_mask[b * 4 + b] == 0xFFULL);
+        }
+
+        (void)hipFree(d_r2t); (void)hipFree(d_pref); (void)hipFree(d_cand); (void)hipFree(d_act); (void)hipFree(d_vr);
+        (void)hipFree(d_sp); (void)hipFree(d_tids); (void)hipFree(d_pos); (void)hipFree(d_loc); (void)hipFree(d_loc32);
+        (void)hipFree(d_kvs); (void)hipFree(d_kvo); (void)hipFree(d_swas); (void)hipFree(d_swao); (void)hipFree(d_qo);
+        (void)hipFree(d_moe_ids); (void)hipFree(d_ep_hist); (void)hipFree(d_hot_mask);
+    }
+    std::printf("  [PASS] test_laminar3_execution_contract (Spatial Dual-Queue + Elastic-W ragged GPU + Expert-Affinity DP4/Weaving/GPU)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1597,6 +1879,7 @@ int main() {
     test_gpu_verify_sampler_and_shadow_scheduler();
     test_mixed_mode2_and_piggyback_scheduler();
     test_dp4_ep4_config_and_kv_state_invariants();
+    test_laminar3_execution_contract();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

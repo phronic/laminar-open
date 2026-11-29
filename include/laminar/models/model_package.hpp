@@ -2,6 +2,7 @@
 #pragma once
 
 #include "laminar/core/config.hpp"
+#include "laminar/core/execution_contract.hpp"
 #include "laminar/core/json.hpp"
 #include "laminar/core/kv_cache.hpp"
 #include "laminar/core/types.hpp"
@@ -41,12 +42,19 @@ public:
     virtual int vocab_size() const = 0;
     virtual const std::unordered_set<int32_t>& eos_token_ids() const = 0;
 
+    /// Mandatory engine execution contract: every ModelPackage MUST advertise its architectural
+    /// & hardware-lane capabilities so the core scheduler drives Spatial Dual-Queue, Elastic-W,
+    /// Expert-Affinity Weaving, and DP+EP Hot-Switch generically without model-specific branches.
+    virtual EngineCapabilities capabilities() const = 0;
+
+    /// Startup auto-profiled spatial CU-mask hardware plan (populated after `load()`).
+    virtual SpatialPartitionPlan spatial_plan() const { return SpatialPartitionPlan{}; }
+
     /// Capability flags advertised in `/v1/models` and `/health`.
-    virtual bool supports_dflash() const { return false; }
-    virtual bool supports_piggyback() const { return false; }
+    virtual bool supports_dflash() const { return capabilities().max_spec_block > 1; }
+    virtual bool supports_piggyback() const { return capabilities().piggyback_mixed_batch; }
     virtual bool supports_vision() const { return false; }
     virtual bool supports_audio() const { return false; }
-    /// Advertise KV / SWA / Recurrent-State layout for generic PagedKVCacheManager + TandemStateCacheManager.
     virtual ModelCacheSpec cache_spec() const { return ModelCacheSpec{}; }
 
     /// Optional GPU <-> Host pinned DMA transfer backend for overlapped shared CPU KV prefix cache.
@@ -96,13 +104,15 @@ public:
         int chunk_start,
         int chunk_end,
         bool is_last_chunk,
-        int max_layers) {
+        int max_layers,
+        ExecutionLane lane = ExecutionLane::FullChip) {
         (void)max_layers;
+        (void)lane;
         req.prefill_layer_cursor = 0;
         return {true, prefill_chunk(req, chunk_start, chunk_end, is_last_chunk, true)};
     }
 
-    /// True if an asynchronous low-priority bulk prefill slice is currently running on GPU.
+    /// True if an asynchronous spatial/bulk prefill slice is currently executing on GPU.
     virtual bool is_bulk_slice_running() const { return false; }
 
     /// Wait for any in-flight asynchronous bulk prefill slice to finish (no-op if none).
@@ -139,8 +149,9 @@ public:
     /// Launch `burst_steps` of GPU-resident batched decode asynchronously (returns immediately after
     /// GPU graph launch; returns false if fallback to synchronous path is required, e.g. penalties).
     virtual bool spec_decode_batch_launch_async(
-        const std::vector<GenerationRequest*>& reqs, int burst_steps) {
-        (void)reqs; (void)burst_steps;
+        const std::vector<GenerationRequest*>& reqs, int burst_steps,
+        const ElasticSpecPlan* elastic_plan = nullptr) {
+        (void)reqs; (void)burst_steps; (void)elastic_plan;
         return false;
     }
 
@@ -185,7 +196,10 @@ public:
         const std::vector<GenerationRequest*>& reqs) = 0;
 
     /// Optional GPU-resident HSA/AQL speculative verify+draft burst for solo greedy requests.
-    virtual StepOutput spec_decode_step(GenerationRequest& req, int burst_steps = 1) {
+    virtual StepOutput spec_decode_step(
+        GenerationRequest& req, int burst_steps = 1,
+        ExecutionLane lane = ExecutionLane::FullChip) {
+        (void)lane;
         std::vector<GenerationRequest*> one = {&req};
         return decode_step(one).at(req.request_id);
     }

@@ -136,6 +136,13 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-slice-layers") cfg.prefill_slice_layers = std::stoi(need_val("--prefill-slice-layers"));
         else if (a == "--mode2-chunk-size") cfg.mode2_prefill_chunk_size = std::stoi(need_val("--mode2-chunk-size"));
         else if (a == "--mode2-concurrent-streams") cfg.mode2_concurrent_streams = true;
+        else if (a == "--disable-spatial-partition") cfg.enable_spatial_partition = false;
+        else if (a == "--spatial-decode-cus") cfg.spatial_decode_cus = std::stoi(need_val("--spatial-decode-cus"));
+        else if (a == "--disable-elastic-spec") cfg.enable_elastic_spec = false;
+        else if (a == "--disable-expert-weaving") cfg.enable_expert_weaving = false;
+        else if (a == "--dflash-prune-tau") cfg.dflash_prob_prune_tau = std::stof(need_val("--dflash-prune-tau"));
+        else if (a == "--enable-targeted-verify-i8") cfg.enable_targeted_verify_i8 = true;
+        else if (a == "--disable-targeted-verify-i8") cfg.enable_targeted_verify_i8 = false;
         else if (a == "--disable-piggyback") cfg.enable_piggyback = false;
         else if (a == "--piggyback-max-tokens") cfg.piggyback_max_tokens = std::stoi(need_val("--piggyback-max-tokens"));
         else if (a == "--piggyback-max-decode-seqs") cfg.piggyback_max_decode_seqs = std::stoi(need_val("--piggyback-max-decode-seqs"));

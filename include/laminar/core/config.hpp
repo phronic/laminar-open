@@ -29,10 +29,16 @@ struct LaminarConfig {
     std::string kv_cache_dtype = "bf16";  // Target KV cache storage dtype: bf16 (default, fastest short-ctx) | fp8 (E4M3FNUZ, 2x cap / 1M+ KV)
     bool enable_prefix_cache = true;
     int prefill_chunk_size = 16384;
-    int prefill_slice_layers = 2;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
+    int prefill_slice_layers = 4;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
     int mode2_prefill_chunk_size = 8192;  // Mode 2 bulk prefill chunk size in tokens when decode is active
-    bool mode2_concurrent_streams = false;// True concurrent LOW-prio bulk + HIGH-prio express stream execution
-    bool enable_piggyback = true;         // Piggyback short/medium prefill chunks onto active decode batches
+    bool mode2_concurrent_streams = false;// Legacy unmasked concurrent streams (superseded by auto spatial_partition)
+    bool enable_spatial_partition = true; // Auto-profiled HSA CU-Mask spatial concurrent prefill + decode
+    int spatial_decode_cus = 0;           // 0 = auto-profiled optimal split; >0 = explicit decode CU count
+    bool enable_elastic_spec = true;      // Per-request ragged Elastic-W speculation inside GPU-Resident Mega-Graph
+    bool enable_expert_weaving = true;    // Online MoE expert-affinity DP/EP placement & batch weaving
+    float dflash_prob_prune_tau = 0.112f; // L0 DFlash cumulative probability pre-trim threshold (0 = disabled)
+    bool enable_targeted_verify_i8 = false;   // Opt-in W8A16 Targeted INT8->BF16 verify head (BF16 head + L0 prob pre-trim avoids 17ms outlier fallback cliff!)
+    bool enable_piggyback = true;             // Piggyback short/medium prefill chunks onto active decode batches
     int piggyback_max_tokens = 512;       // Max total prefill tokens piggybacked onto a single decode step
     int piggyback_max_decode_seqs = 32;   // Max active decode seqs eligible for piggybacking
     int spec_burst_steps = 4;

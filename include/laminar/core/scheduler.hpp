@@ -93,6 +93,14 @@ private:
     int64_t piggyback_prefill_tokens_total_ = 0;
     double last_decode_step_ms_ = 0.0;
     double last_prefill_chunk_ms_ = 0.0;
+    // Online closed-loop memory-hierarchy contention controller for Spatial Dual-Queue:
+    // compares real `spatial_dec_ms_ema_` vs `fullchip_dec_ms_ema_` and auto-switches
+    // to Zero-Save Cooperative Full-Chip slicing if HBM3e/xGMI bandwidth saturates!
+    double fullchip_dec_ms_ema_ = 0.0;
+    double spatial_dec_ms_ema_ = 0.0;
+    int spatial_probe_samples_ = 0;
+    bool spatial_throttled_by_hbm_ = false;
+    std::vector<std::string> last_woven_batch_ids_;
 };
 
 }  // namespace laminar

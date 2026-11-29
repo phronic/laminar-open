@@ -61,6 +61,8 @@ public:
     std::string model_type() const override { return "mimo_v2"; }
     int vocab_size() const override { return vocab_size_; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_ids_; }
+    EngineCapabilities capabilities() const override;
+    SpatialPartitionPlan spatial_plan() const override;
     bool supports_dflash() const override { return has_dflash_; }
     bool supports_piggyback() const override { return has_dflash_; }
     bool supports_vision() const override { return mm_enc_ && mm_enc_->has_vision(); }
@@ -96,7 +98,8 @@ public:
         int chunk_start,
         int chunk_end,
         bool is_last_chunk,
-        int max_layers) override;
+        int max_layers,
+        ExecutionLane lane = ExecutionLane::FullChip) override;
 
     bool is_bulk_slice_running() const override;
     void sync_bulk_slice() override;
@@ -109,7 +112,8 @@ public:
     std::unordered_map<std::string, StepOutput> spec_decode_batch_burst(
         const std::vector<GenerationRequest*>& reqs, int burst_steps) override;
     bool spec_decode_batch_launch_async(
-        const std::vector<GenerationRequest*>& reqs, int burst_steps) override;
+        const std::vector<GenerationRequest*>& reqs, int burst_steps,
+        const ElasticSpecPlan* elastic_plan = nullptr) override;
     std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override;
     bool spec_decode_batch_continue_async(int burst_steps) override;
     bool has_inflight_batch() const override { return inflight_batch_.active; }
@@ -120,7 +124,9 @@ public:
     std::unordered_map<std::string, StepOutput> decode_step(
         const std::vector<GenerationRequest*>& reqs) override;
 
-    StepOutput spec_decode_step(GenerationRequest& req, int burst_steps = 1) override;
+    StepOutput spec_decode_step(
+        GenerationRequest& req, int burst_steps = 1,
+        ExecutionLane lane = ExecutionLane::FullChip) override;
     void on_request_finished(GenerationRequest& req) override;
 
     Json runtime_info() const override;
@@ -306,10 +312,22 @@ private:
         float* stoch_stats = nullptr;          // [512 * 4]
         uint16_t* tv_hidden = nullptr;
         int64_t* tv_pred_ids = nullptr;
+        // W8A16 Targeted INT8->BF16 bit-exact verify head + L0 DFlash prob pre-trim buffers
+        float* lm_tv_meta = nullptr;           // [nvb * 128 * 4] VocabMeta16 (610 KB/GPU, derived from lm_bf16!)
+        uint8_t* tv_ipc_buf = nullptr;         // 4 KB/GPU
+        uint8_t* tv_xq_pack = nullptr;         // [8 * 4224]
+        uint8_t* tv_meta = nullptr;            // [8 * 32] MetaRow
+        int32_t* tv_part_blk = nullptr;        // [8 * n_prod * 4]
+        uint64_t* tv_tp_out = nullptr;         // [16]
+        uint32_t* tv_ctl = nullptr;            // [64]
+        int32_t* dflash_valid_rows = nullptr;  // [1] L0 cum_prod_prob pre-trim cap (1..8)
+        // Separate INT8 draft head IPC/part/ctl for Express AQL (isolated from BF16 vdh_*!)
+        uint8_t* edh_ipc_buf = nullptr;
+        int64_t* edh_part = nullptr;
+        uint32_t* edh_ctl = nullptr;
 
         uint16_t* cs_full = nullptr;
         uint16_t* cs_swa = nullptr;
-
         std::vector<LayerWeights> layers;
         uint16_t* df_fc_p = nullptr;
         uint16_t* df_hnorm = nullptr;
@@ -480,12 +498,15 @@ private:
         int32_t* br_cand_tokens = nullptr;       // [64, 8] GPU-resident candidate block tokens
         gpu::GpuSamplingParam* br_sp = nullptr;  // [64] GPU-resident sampling params + Philox RNG state
         int32_t* br_active_b = nullptr;          // [1] active real batch size B
+        int32_t* br_valid_rows = nullptr;        // [1] Elastic-W compacted active verify rows M_active
         int32_t* br_step_idx = nullptr;          // [1] burst step index 0..MAX_BURST-1
         uint8_t* br_ipc_buf = nullptr;           // xGMI IPC buffer for tp4_verify_reject_advance + tp4_draft_post_advance
         uint32_t* br_ctl = nullptr;              // [64] epoch ctl for br_ipc_buf
-        int32_t* br_ring_acc_lens = nullptr;     // [8 * 64] GPU output ring (rank 0)
-        int32_t* br_ring_tokens = nullptr;       // [8 * 64 * 8] GPU output ring (rank 0)
-        int32_t* br_final_drafts = nullptr;      // [64 * 7] GPU final drafts (rank 0)
+        int32_t* br_ring_acc_lens = nullptr;     // [8 * 64] GPU output ring (all 4 ranks for DP4 Mega-Graph!)
+        int32_t* br_ring_tokens = nullptr;       // [8 * 64 * 8] GPU output ring (all 4 ranks!)
+        int32_t* br_final_drafts = nullptr;      // [64 * 7] GPU final drafts (all 4 ranks!)
+        float* br_ep_hist = nullptr;             // [64 * 4] online MoE EP-rank affinity histogram
+        uint64_t* br_hot_mask = nullptr;         // [64 * 4] online MoE 256-bit hot-expert mask
         hipEvent_t br_done_ev = nullptr;         // Completion event for async shadow streaming
         // Piggyback prefill metadata buffers
         int32_t* pb_pf_kv_slots = nullptr;       // [max_seq_len * 16]
@@ -578,13 +599,14 @@ private:
         int lid_start = 0,
         int lid_end = 48,
         bool use_bulk_streams = false,
-        bool skip_init_upload = false);
+        bool skip_init_upload = false,
+        ExecutionLane lane = ExecutionLane::FullChip);
     void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false, int stream_sel = -1);
     int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
     void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
     void capture_or_launch_draft_graph(int B, int draft_block_size);
     void capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode);
-    void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs);
+    void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan = nullptr);
     void invalidate_gpu_resident_batch_state();
     void run_dflash_draft_batch(
         const std::vector<GenerationRequest*>& reqs,
@@ -597,13 +619,14 @@ private:
         const std::vector<int32_t>& bonus_tokens,
         const std::vector<int>& new_prefix_lens,
         std::vector<std::vector<int32_t>>& out_drafts);
-    // Dual-Topology DP4+EP4 throughput plane methods
+    // Dual-Topology DP4+EP4 throughput plane methods (including Zero-CPU GPU-Resident DP4 Mega-Graph!)
     void init_dp4_ep4_runtime_buffers();
     void ensure_kv_on_dp4(const std::vector<GenerationRequest*>& reqs);
     void ensure_kv_on_tp4(GenerationRequest& req);
     void ensure_kv_on_tp4_batch(const std::vector<GenerationRequest*>& reqs);
     void capture_or_launch_dp4_verify_graph(int B_local_pad, int head_mode);
     void capture_or_launch_dp4_draft_graph(int B_local_pad);
+    void capture_or_launch_dp4_mega_step_graph(int B_local_pad, int block_size, int head_mode);
     void materialize_dp4_dflash_ctx_kv(int M_local, bool sync_after = true);
     void run_dp4_dflash_draft_batch(
         const std::array<std::vector<GenerationRequest*>, 4>& rank_reqs,
@@ -611,6 +634,10 @@ private:
         const std::array<std::vector<int>, 4>& rank_new_prefs,
         int B_local_pad,
         std::array<std::vector<std::vector<int32_t>>, 4>& out_drafts);
+    void sync_dp4_resident_batch_state(
+        const std::array<std::vector<GenerationRequest*>, 4>& rank_reqs,
+        const ElasticSpecPlan* elastic_plan,
+        const std::unordered_map<const GenerationRequest*, int>& req_to_idx);
     std::unordered_map<std::string, StepOutput> spec_decode_batch_dp4_ep4(
         const std::vector<GenerationRequest*>& reqs);
     std::vector<float> compute_tp4_logits(int B, int row_offset, bool from_bulk = false, int stream_sel = -1);
@@ -622,14 +649,17 @@ private:
     int bulk_active_chunk_start_ = 0;
     int bulk_active_chunk_end_ = 0;
     bool bulk_slice_inflight_ = false;
+    ExecutionLane bulk_slice_lane_ = ExecutionLane::FullChip;
     int bulk_pf_prefix_count_ = 0;
     int bulk_pf_swa_prefix_count_ = 0;
+    std::vector<int64_t> bulk_h_tids_, bulk_h_pos_, bulk_h_loc_, bulk_h_swa_loc_;
+    std::vector<int32_t> bulk_pf_contig_idx_, bulk_pf_pfx_slots_, bulk_pf_pfx_dst_;
+    std::vector<int32_t> bulk_pf_swa_pfx_slots_, bulk_pf_swa_pfx_dst_;
     std::vector<int32_t> bulk_kv_slots_host_;
     int32_t bulk_kv_offs_[2]{0, 0};
     int32_t bulk_q_offs_[2]{0, 0};
     std::vector<int32_t> bulk_swa_slots_host_;
     int32_t bulk_swa_offs_[2]{0, 0};
-
     LaminarConfig cfg_;
     Json hf_cfg_;
     BpeTokenizer tokenizer_;
@@ -662,6 +692,8 @@ private:
     void* xo_ipc_ptrs_[4]{};
     void* dh_ipc_ptrs_[4]{};
     void* vdh_ipc_ptrs_[4]{};
+    void* edh_ipc_ptrs_[4]{};
+    void* tv_ipc_ptrs_[4]{};
     uint8_t* pfar_ipc_ptrs_[4]{};
     uint8_t* br_ipc_ptrs_[4]{};
     uint8_t* bulk_pfar_ipc_ptrs_[4]{};
@@ -676,23 +708,25 @@ private:
     std::unordered_map<int, BatchGraphSlot> mega_step_graphs_;
     std::unordered_map<int, BatchGraphSlot> dp4_verify_graphs_;
     std::unordered_map<int, BatchGraphSlot> dp4_draft_graphs_;
+    std::unordered_map<int, BatchGraphSlot> dp4_mega_step_graphs_;
 
     // Pinned host staging & output buffers (zero pageable hipMemcpyAsync!)
     static constexpr int MAX_GPU_BURST = 8;
     struct PinnedBatchHostBuf {
-        int32_t* prefix_lens = nullptr;      // [64]
-        int32_t* swa_ring_bases = nullptr;   // [64]
-        int32_t* cand_tokens = nullptr;      // [64 * 8]
-        gpu::GpuSamplingParam* sp = nullptr; // [64]
-        int32_t* active_b = nullptr;         // [1]
+        int32_t* prefix_lens = nullptr;      // [4 * 64] (per-rank for DP4 Mega-Graph!)
+        int32_t* swa_ring_bases = nullptr;   // [4 * 64]
+        int32_t* cand_tokens = nullptr;      // [4 * 64 * 8]
+        gpu::GpuSamplingParam* sp = nullptr; // [4 * 64]
+        int32_t* active_b = nullptr;         // [4]
         int32_t* step_zero = nullptr;        // [1]
         int32_t* slot_stage = nullptr;       // [4 * max_pos_] pinned scratch for zero-sync batched KV slot uploads
         size_t slot_stage_cap = 0;
-        int32_t* ring_acc_lens = nullptr;    // [MAX_GPU_BURST * 64]
-        int32_t* ring_tokens = nullptr;      // [MAX_GPU_BURST * 64 * 8]
-        int32_t* final_drafts = nullptr;     // [64 * 7]
+        int32_t* ring_acc_lens = nullptr;    // [4 * MAX_GPU_BURST * 64]
+        int32_t* ring_tokens = nullptr;      // [4 * MAX_GPU_BURST * 64 * 8]
+        int32_t* final_drafts = nullptr;     // [4 * 64 * 7]
+        float* ep_hist = nullptr;            // [4 * 64 * 4]
+        uint64_t* hot_mask = nullptr;        // [4 * 64 * 4]
     } pinned_batch_;
-
     // Persistent host-side mirror tracking what is currently resident in GPU slots [0..63]
     struct ResidentSlotMeta {
         std::string request_id;
@@ -706,11 +740,15 @@ private:
     };
     ResidentSlotMeta resident_slots_[64];
     int resident_active_b_ = 0;
+    ResidentSlotMeta dp4_resident_slots_[4][64];
+    int dp4_resident_active_b_[4]{};
     uint64_t next_rng_stream_id_ = 1;
 
     // State of an in-flight async GPU-resident batch (for 1-step-ahead shadow streaming in scheduler)
     struct InflightBatch {
         bool active = false;
+        bool is_dp4 = false;
+        bool last_is_dp4 = false;
         int B = 0;
         int B_pad = 0;
         int burst_steps = 0;
@@ -719,14 +757,20 @@ private:
         std::vector<std::string> req_ids;
         std::vector<GenerationRequest*> req_ptrs;
         std::vector<int> start_prefix_lens;
+        std::array<std::vector<std::string>, 4> dp4_req_ids;
+        std::array<std::vector<GenerationRequest*>, 4> dp4_req_ptrs;
+        std::array<std::vector<int>, 4> dp4_start_prefix_lens;
         std::chrono::steady_clock::time_point t0;
         std::vector<int> last_end_prefix_lens;
+        std::array<std::vector<int>, 4> dp4_last_end_prefix_lens;
         int last_B = 0;
         int last_B_pad = 0;
         int last_head_mode = 1;
         int last_block_size = 8;
         std::vector<std::string> last_req_ids;
         std::vector<GenerationRequest*> last_req_ptrs;
+        std::array<std::vector<std::string>, 4> dp4_last_req_ids;
+        std::array<std::vector<GenerationRequest*>, 4> dp4_last_req_ptrs;
     } inflight_batch_;
     int max_pos_ = 32768;
     bool has_dflash_ = false;
@@ -742,6 +786,7 @@ private:
     size_t vram_used_bytes_gpu0_ = 0;
     size_t vram_total_bytes_gpu0_ = 0;
     int64_t dp4_ep4_steps_total_ = 0;
+    int64_t dp4_mega_steps_total_ = 0;
     int64_t tp4_batch_steps_total_ = 0;
     int64_t kv_hotswitch_tp4_to_dp4_ = 0;
     int64_t kv_hotswitch_dp4_to_tp4_ = 0;

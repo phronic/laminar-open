@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "laminar/core/execution_contract.hpp"
 #include "laminar/core/json.hpp"
 
 #include <atomic>
@@ -177,7 +178,10 @@ struct GenerationRequest {
     FinishReason finish_reason = FinishReason::None;
     int spec_accepted_total = 0;
     int spec_steps_total = 0;
-    double accept_ema = 0.0;            // Live rolling EMA of accepted tokens/step for adaptive K(B)
+    double accept_ema = 0.0;            // Live rolling EMA of accepted tokens/step for elastic K(B)
+    int target_spec_width = 8;          // Engine-assigned per-request ragged verify width W_i in [2..8]
+    float draft_confidence = 1.0f;      // Live DFlash confidence signal for elastic width trimming
+    ExpertAffinityProfile expert_affinity; // Online MoE router affinity fingerprint for DP/EP placement & weaving
     std::chrono::steady_clock::time_point created_at = std::chrono::steady_clock::now();
     std::optional<std::chrono::steady_clock::time_point> first_token_at;
     std::atomic<bool> aborted{false};

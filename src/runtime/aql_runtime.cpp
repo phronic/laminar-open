@@ -42,8 +42,12 @@ AqlRuntime::~AqlRuntime() {
         if (bulk_lt_ws_[g]) (void)hipFree(bulk_lt_ws_[g]);
         if (lt_ws_[g]) (void)hipFree(lt_ws_[g]);
         if (blaslt_[g]) hipblasLtDestroy(blaslt_[g]);
+        if (spatial_bulk_blas_[g]) rocblas_destroy_handle(spatial_bulk_blas_[g]);
         if (bulk_blas_[g]) rocblas_destroy_handle(bulk_blas_[g]);
         if (blas_[g]) rocblas_destroy_handle(blas_[g]);
+        if (spatial_bulk_comm_streams_[g]) (void)hipStreamDestroy(spatial_bulk_comm_streams_[g]);
+        if (spatial_bulk_streams_[g]) (void)hipStreamDestroy(spatial_bulk_streams_[g]);
+        if (spatial_exp_streams_[g]) (void)hipStreamDestroy(spatial_exp_streams_[g]);
         if (bulk_comm_streams_[g]) (void)hipStreamDestroy(bulk_comm_streams_[g]);
         if (bulk_streams_[g]) (void)hipStreamDestroy(bulk_streams_[g]);
         if (exp_streams_[g]) (void)hipStreamDestroy(exp_streams_[g]);
@@ -105,10 +109,12 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     must_dlsym(h_aql_, "full4g_profile_ms", fn_full4g_profile_ms_);
     must_dlsym(h_aql_, "full4g_get_ep4_ipc", fn_full4g_get_ep4_ipc_);
     must_dlsym(h_aql_, "full4g_get_xcc_peer_map", fn_full4g_get_xcc_peer_map_);
+    must_dlsym(h_aql_, "full4g_get_spatial_plan", fn_full4g_get_spatial_plan_);
     must_dlsym(h_aql_, "full4g_reset_programs", fn_full4g_reset_);
     must_dlsym(h_aql_, "full4g_add_op", fn_full4g_add_op_);
     must_dlsym(h_aql_, "full4g_finalize_programs", fn_full4g_finalize_);
     must_dlsym(h_aql_, "full4g_run_express_burst", fn_full4g_run_express_burst_);
+    must_dlsym(h_aql_, "full4g_run_express_burst_ex", fn_full4g_run_express_burst_ex_);
     must_dlsym(h_aql_, "full4g_update_op_karg", fn_full4g_update_op_karg_);
     must_dlsym(h_aql_, "full4g_submit_bulk_async", fn_full4g_submit_bulk_async_);
     must_dlsym(h_aql_, "full4g_bulk_done", fn_full4g_bulk_done_);
@@ -190,6 +196,49 @@ void AqlRuntime::init(const std::string& kernel_dir) {
         }
     }
     ep4_aid_routing_valid_ = all_aid_ok;
+
+    // Fetch auto-profiled spatial CU-mask plan and instantiate disjoint CU-masked HIP streams!
+    struct SpatialPlanAbi {
+        int valid;
+        int total_cus;
+        int decode_cus;
+        int bulk_cus;
+        int mask_words;
+        uint32_t decode_mask[16];
+        uint32_t bulk_mask[16];
+        double decode_overhead;
+        double overlap_ratio;
+    };
+    SpatialPlanAbi sp_abi{};
+    fn_full4g_get_spatial_plan_(&sp_abi);
+    if (sp_abi.valid && sp_abi.mask_words > 0 && sp_abi.mask_words <= 16) {
+        bool all_streams_ok = true;
+        for (int g = 0; g < 4; ++g) {
+            (void)hipSetDevice(g);
+            if (hipExtStreamCreateWithCUMask(&spatial_exp_streams_[g], static_cast<uint32_t>(sp_abi.mask_words), sp_abi.decode_mask) != hipSuccess ||
+                hipExtStreamCreateWithCUMask(&spatial_bulk_streams_[g], static_cast<uint32_t>(sp_abi.mask_words), sp_abi.bulk_mask) != hipSuccess ||
+                hipExtStreamCreateWithCUMask(&spatial_bulk_comm_streams_[g], static_cast<uint32_t>(sp_abi.mask_words), sp_abi.bulk_mask) != hipSuccess) {
+                all_streams_ok = false;
+                break;
+            }
+            rocblas_create_handle(&spatial_bulk_blas_[g]);
+            rocblas_set_stream(spatial_bulk_blas_[g], spatial_bulk_streams_[g]);
+        }
+        (void)hipSetDevice(0);
+        if (all_streams_ok) {
+            spatial_plan_.valid = true;
+            spatial_plan_.total_cus = sp_abi.total_cus;
+            spatial_plan_.decode_cus = sp_abi.decode_cus;
+            spatial_plan_.bulk_cus = sp_abi.bulk_cus;
+            spatial_plan_.mask_words = sp_abi.mask_words;
+            for (int w = 0; w < 16; ++w) {
+                spatial_plan_.decode_mask[w] = sp_abi.decode_mask[w];
+                spatial_plan_.bulk_mask[w] = sp_abi.bulk_mask[w];
+            }
+            spatial_plan_.decode_overhead = sp_abi.decode_overhead;
+            spatial_plan_.overlap_ratio = sp_abi.overlap_ratio;
+        }
+    }
     initialized_ = true;
 }
 
@@ -198,9 +247,9 @@ void AqlRuntime::reset_programs() { fn_full4g_reset_(); }
 void AqlRuntime::add_op(
     int gpu, int kid, const void* arg_ptr, int arg_bytes,
     uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg,
-    bool is_bulk, int cov5_off, bool barrier, int acq, int rel) {
+    int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
     int rc = fn_full4g_add_op_(
-        gpu, is_bulk ? 1 : 0, kid, arg_ptr, arg_bytes, cov5_off,
+        gpu, prog_sel, kid, arg_ptr, arg_bytes, cov5_off,
         gx, gy, gz, wg, barrier ? 1 : 0, acq, rel);
     if (rc != 0) {
         throw std::runtime_error(
@@ -214,9 +263,10 @@ void AqlRuntime::finalize_programs() {
     if (rc != 0) throw std::runtime_error("full4g_finalize_programs failed: rc=" + std::to_string(rc));
 }
 
-double AqlRuntime::run_express_burst(int n_steps) {
+double AqlRuntime::run_express_burst(int n_steps, ExecutionLane lane) {
     double ms = 0.0;
-    int rc = fn_full4g_run_express_burst_(n_steps, &ms);
+    const int use_sp = (lane == ExecutionLane::SpatialExpress && spatial_plan_.valid) ? 1 : 0;
+    int rc = fn_full4g_run_express_burst_ex_(n_steps, use_sp, &ms);
     if (rc != 0) throw std::runtime_error("full4g_run_express_burst failed: rc=" + std::to_string(rc));
     return ms;
 }
