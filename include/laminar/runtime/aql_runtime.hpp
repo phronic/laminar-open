@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
 #include <rocblas/rocblas.h>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 namespace laminar::rt {
@@ -769,8 +770,16 @@ public:
         const uint8_t* A_fp8, const float* scale_a,
         const uint8_t* B_fp8, const float* scale_b,
         uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
+    /// BF16 row-major A[M,K] * B[N,K]^T, accumulated in FP32.
+    int gemm_bf16_nt(
+        int gpu, int M, int N, int K,
+        const uint16_t* A_bf16, const uint16_t* B_bf16,
+        uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
 
 private:
+    int gemm_lt_nt(int gpu, int M, int N, int K, hipDataType dtype,
+                   const void* A, const float* scale_a, const void* B, const float* scale_b,
+                   uint16_t* C, hipStream_t s, bool use_bulk_ws) const;
     void* h_aql_ = nullptr;
     void* h_mq_ = nullptr;
     void* h_va_ = nullptr;
@@ -868,7 +877,7 @@ private:
     hipblasLtHandle_t blaslt_[4]{};
     void* lt_ws_[4]{};
     void* bulk_lt_ws_[4]{};
-    size_t lt_ws_bytes_ = 64 * 1024 * 1024;
+    size_t lt_ws_bytes_ = 128 * 1024 * 1024;
     hipModule_t fmha_v3_mod_[4]{};
     hipFunction_t fmha_v3_fn_[4]{};
     struct LtPlan {
@@ -877,8 +886,14 @@ private:
         hipblasLtMatrixLayout_t layB = nullptr;
         hipblasLtMatrixLayout_t layC = nullptr;
         hipblasLtMatmulAlgo_t algo{};
+        bool has_algo = false;  // May be a capture-only heuristic; retry tuning outside capture.
+        bool tuned = false;
+        ~LtPlan();
     };
     mutable std::unordered_map<uint64_t, LtPlan> lt_plan_cache_[4];
+    mutable std::mutex lt_plan_mu_[4];  // Protects descriptors through submission (scale pointers vary).
+    mutable std::mutex lt_tune_mu_;     // Cold path only; all four ranks share a winner.
+    mutable std::unordered_map<uint64_t, hipblasLtMatmulAlgo_t> lt_best_algo_cache_;
     bool fmha_v3_ready_ = false;
     bool initialized_ = false;
 };

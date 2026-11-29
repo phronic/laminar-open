@@ -5237,7 +5237,8 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
                                  H_DIM * sizeof(uint16_t), hipMemcpyDeviceToDevice, st);
         }
         gpu::rmsnorm_bf16(g0.dp_o_out, g0.final_norm, g0.norm_buf, B, H_DIM, EPS, st);
-        gpu::gemm_bf16_nt(aql_->blas(0), B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16);
+        if (aql_->gemm_bf16_nt(0, B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16, st) != 0)
+            gpu::gemm_bf16_nt(aql_->blas(0), B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16);
         gpu::shard_argmax_bf16(g0.dp_lm_logits_bf16, 0, vocab_size_, B, g0.argmax_vals, g0.argmax_ids, st);
         (void)hipMemcpyAsync(first_toks.data(), g0.argmax_ids, B * sizeof(int32_t), hipMemcpyDeviceToHost, st);
         (void)hipStreamSynchronize(st);
@@ -7179,7 +7180,7 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
     const int ep_ns = M_global * TOPK;
     const bool use_ep4_m64 = (M_global >= 512);
     const bool use_fused_ep4 = (cfg_.enable_ep4_fp8_combine && M_global >= 256);
-    const int ep_m_blk = (M_global <= 512) ? 16 : 64;
+    const int ep_m_blk = (M_global >= 512) ? 64 : 16;
     const int ep_max_t = std::min(ep_ns, EP4_EXPERTS_PER_RANK + ep_ns / ep_m_blk + 1);
     auto emit_body = [&](int r_only) {
         const int r0 = (r_only >= 0) ? r_only : 0;
@@ -7311,6 +7312,7 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
                         v17.atomic_mode = 4;
                         v17.acc_f32 = g.moe_v17_acc_f32;
                         v17.skip_quant_x = 1;
+                        v17.force_m_blk = ep_m_blk | 0x100;  // NT weight streaming keeps xq_eo + acc_f16 in MALL!
                         if (aql_->launch_ep4_moe_v17(v17, st) != 0) throw std::runtime_error("dp4 mega ep4_moe_v17 failed");
 
                         // 3) ep4_combine_f16_fp8 -> reads+zeroes acc_f32 directly, AND fuses next layer's
@@ -7385,8 +7387,8 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
             const int final_aux = aux_slot_for_layer(NUM_LAYERS - 1);
             if (final_aux >= 0) gpu::capture_aux_slot(g.resid_a, g.aux_cat, final_aux, M_local, H_DIM, st);
             if (head_mode == 1) {
-                gpu::gemm_bf16_nt(aql_->blas(r), M_local, vocab_size_, H_DIM,
-                                  g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16);
+                if (aql_->gemm_bf16_nt(r, M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16, st) != 0)
+                    gpu::gemm_bf16_nt(aql_->blas(r), M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16);
                 gpu::shard_argmax_bf16(g.dp_lm_logits_bf16, 0, vocab_size_, M_local,
                                        g.argmax_vals, g.argmax_ids, st);
             } else {
@@ -7406,7 +7408,8 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
                 g.batch_df_pos, g.batch_df_loc, g.batch_df_loc_i32, g.batch_df_sel_idx,
                 g.br_step_idx, g.br_ring_acc_lens, g.br_ring_tokens, g.dyn_q_offsets, st);
 
-            gpu::gemm_bf16_nt(aql_->blas(r), M_local, H_DIM, 5 * H_DIM, g.aux_cat, g.dp_df_fc_bf16, g.dp_o_out);
+            if (aql_->gemm_bf16_nt(r, M_local, H_DIM, 5 * H_DIM, g.aux_cat, g.dp_df_fc_bf16, g.dp_o_out, st) != 0)
+                gpu::gemm_bf16_nt(aql_->blas(r), M_local, H_DIM, 5 * H_DIM, g.aux_cat, g.dp_df_fc_bf16, g.dp_o_out);
             gpu::rmsnorm_quant_fp8_fnuz(g.dp_o_out, g.df_hnorm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
             if (aql_->gemm_fp8_scaled_nt(r, M_local, 10240, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s,
                                          g.dp_df_flat_kv_fp8, g.dp_df_flat_kv_fp8_s, g.dp_df_flat_kv, st) != 0) {
@@ -7503,9 +7506,9 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
             (void)aql_->gemm_fp8_scaled_nt(r, M_local, 32768, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, dl.dp_gu_fp8, dl.dp_gu_fp8_s, g.dp_dense_gu, st);
             (void)aql_->gemm_fp8_scaled_nt(r, M_local, H_DIM, 16384, g.dp_x_fp8, g.dp_x_fp8_s, dl.dp_dn_fp8, dl.dp_dn_fp8_s, g.dp_o_out, st);
             (void)aql_->gemm_fp8_scaled_nt(r, M_local, vocab_size_, H_DIM, g.dp_x_fp8, g.dp_x_fp8_s, g.dp_lm_fp8, g.dp_lm_fp8_s, g.dp_lm_logits_bf16, st);
-            gpu::gemm_bf16_nt(aql_->blas(r), M_local, H_DIM, 5 * H_DIM, g.aux_cat, g.dp_df_fc_bf16, g.dp_o_out);
+            (void)aql_->gemm_bf16_nt(r, M_local, H_DIM, 5 * H_DIM, g.aux_cat, g.dp_df_fc_bf16, g.dp_o_out, st);
             if (head_mode == 1) {
-                gpu::gemm_bf16_nt(aql_->blas(r), M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16);
+                (void)aql_->gemm_bf16_nt(r, M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16, st);
             } else {
                 gpu::gemm_bf16_to_f32_nt(aql_->blas(r), M_local, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_f32);
             }

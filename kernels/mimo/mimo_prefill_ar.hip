@@ -13,7 +13,7 @@
 //   - 128-bit coalesced A_SYS (aux=17) stores/loads across xGMI; A_SC1 (aux=16) for local LLC.
 //   - Zero buffer_wbl2: LLC-scoped global_atomic_add ... off sc0 sc1 for last-WG epoch advance.
 //   - 2-parity double-buffering with separate RS and AG banks (zero cross-stage or cross-call race).
-//   - 0 VGPR spills, 0 SGPR spills, 0 private scratch bytes.
+//   - No VGPR spills or private scratch on gfx942. Production routes 0/1 also have no scalar spills.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "megakernel_model_spec.cuh"
@@ -66,7 +66,7 @@ struct Params {
   const uint16_t* resid;     // Optional input residual BF16 [M, H] (nullptr = disabled)
   uint16_t* out_resid;       // Optional output residual BF16 [M, H] (may alias resid; nullptr -> write to resid if resid!=null)
   const uint16_t* gamma;     // Optional RMSNorm weight BF16 [H] (nullptr = no RMSNorm)
-  unsigned* ctl;             // [64] uint32: [0]=epoch (init 1), [1]=wg_done_cnt, [8..15]=RS cursors, [63]=guard_trips
+  unsigned* ctl;             // [64]: epoch, completion count, AID owners [4..7], RS/AG cursors [8..23], guard [63]
   int rank;                  // This rank [0..tp-1]
   int tp;                    // Runtime TP degree (== TP)
   int numel;                 // Total BF16 elements (must be divisible by 128, <= MAX_ELEMS)
@@ -80,12 +80,13 @@ struct Params {
   int in_is_f16_x4;          // 1 = input `x` is FP16 scaled by 0.25 (from V17 atomic_mode=4 acc_f16): decode *4.0f & zero in-place!
   void* out_fp8;             // fused_op==3: uint8_t[M, H] per-row FP8; fused_op==4: uint32_t[M, H/128, 32] blk128 FP8-eo
   float* out_fp8_s;          // fused_op==3: float[M] per-row scales;   fused_op==4: float[M, H/128] blk128 scales
-  int routing_mode;          // 0 = uniform, 1 = AID-localized RS push (FullChip all-AIDs only)
+  int routing_mode;          // 0 = uniform; 1 = AID-first RS; 2 = experimental link-local RS + staged AG
   int xcc_peer_map[8];       // Physical XCC -> remote peer rank (-1 = local AID)
 };
 static_assert(sizeof(Params) == (TP == 4 ? 176 : 208), "PrefillArParams size mismatch");
 
 __device__ __forceinline__ int rs_cursor_base(unsigned ep) { return 8 + (ep & 1u) * 4; }
+__device__ __forceinline__ int ag_cursor_base(unsigned ep) { return rs_cursor_base(ep) + 8; }
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
   const unsigned long long a = (unsigned long long)p;
@@ -112,12 +113,16 @@ __device__ __forceinline__ void bar() {
   asm volatile("s_waitcnt lgkmcnt(0)\n s_barrier" ::: "memory");
 }
 
-// 8-lane sub-group max reduction (8 lanes * 16 elems/lane = 128 elements = 1 block!).
-// Uses only 3 DPP/ds_swizzle XOR shuffles — zero LDS traffic!
+// The first two quad-permutations replicate the reduction of lanes [0:3],
+// [4:7], ... . Half-row mirror then exchanges those quad reductions.
+template <int CTRL>
+__device__ __forceinline__ float dpp(float v) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), CTRL, 15, 15, false));
+}
 __device__ __forceinline__ float dpp_max8_f(float v) {
-  v = fmaxf(v, __shfl_xor(v, 1));
-  v = fmaxf(v, __shfl_xor(v, 2));
-  v = fmaxf(v, __shfl_xor(v, 4));
+  v = fmaxf(v, dpp<0xb1>(v));
+  v = fmaxf(v, dpp<0x4e>(v));
+  v = fmaxf(v, dpp<0x141>(v));
   return v;
 }
 
@@ -154,28 +159,19 @@ __device__ __forceinline__ int pack4_fp8(float f0, float f1, float f2, float f3)
   return __builtin_amdgcn_cvt_pk_fp8_f32(f2, f3, lo, true);
 }
 
-__device__ __forceinline__ float dpp_sum8_f(float v) {
-  v += __shfl_xor(v, 1);
-  v += __shfl_xor(v, 2);
-  v += __shfl_xor(v, 4);
-  return v;
-}
-
 __device__ __forceinline__ float warp_sum64_f(float v) {
-  v += __shfl_xor(v, 1);
-  v += __shfl_xor(v, 2);
-  v += __shfl_xor(v, 4);
-  v += __shfl_xor(v, 8);
+  v += dpp<0xb1>(v);
+  v += dpp<0x4e>(v);
+  v += dpp<0x141>(v);
+  v += dpp<0x140>(v);
   v += __shfl_xor(v, 16);
   v += __shfl_xor(v, 32);
   return v;
 }
 
 __device__ __forceinline__ float warp_max64_f(float v) {
-  v = fmaxf(v, __shfl_xor(v, 1));
-  v = fmaxf(v, __shfl_xor(v, 2));
-  v = fmaxf(v, __shfl_xor(v, 4));
-  v = fmaxf(v, __shfl_xor(v, 8));
+  v = dpp_max8_f(v);
+  v = fmaxf(v, dpp<0x140>(v));
   v = fmaxf(v, __shfl_xor(v, 16));
   v = fmaxf(v, __shfl_xor(v, 32));
   return v;
@@ -420,9 +416,10 @@ __device__ __forceinline__ void load_input_16(const uint16_t* base, size_t elem_
   const v4i p1 = *reinterpret_cast<const v4i*>(base + elem_off + 8);
   if (is_f16_x4) {
     const v4i z = {0, 0, 0, 0};
-    uint16_t* mut_base = const_cast<uint16_t*>(base);
-    *reinterpret_cast<v4i*>(mut_base + elem_off) = z;
-    *reinterpret_cast<v4i*>(mut_base + elem_off + 8) = z;
+    // V17 accumulators are rank-local. No system-scope store or per-store wait.
+    asm volatile("global_store_dwordx4 %0, %1, off sc0\n\t"
+                 "global_store_dwordx4 %0, %1, off offset:16 sc0"
+                 :: "v"(base + elem_off), "v"(z) : "memory");
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       const v2h h0 = __builtin_bit_cast(v2h, (uint32_t)p0[i]);
@@ -663,22 +660,71 @@ __device__ __forceinline__ void store_add_resid_16(
   }
 }
 
-// Drain one destination without waiting for work from any other WG. A logical
-// tile owns exactly the same chunk and flag as blockIdx.x in the uniform path.
-template <int MODE>
-__device__ __forceinline__ void drain_rs_peer(
-    const Params& p, int peer, unsigned ep, size_t rs_base, int total_units,
-    int blks_per_row, int n_wgs, volatile int& claimed_tile) {
+// Only an admitted WG advertises a link. If an AID has no workgroups
+// (e.g. a CU mask), another link may steal; never wait for an absent XCC.
+// The claim is uniformly broadcast before any wave enters a tile barrier.
+__device__ __forceinline__ int claim(const Params& p, unsigned* cursor, int peer,
+                                     bool preferred, volatile int& shared_tile) {
+  if (threadIdx.x == 0) {
+    shared_tile = (!preferred && BLD1(rsrc(p.ctl), (4 + peer) * 4, A_SC1))
+                      ? MAX_TILES : (int)atomic_inc_llc(cursor);
+  }
+  bar();
+  return __builtin_amdgcn_readfirstlane(shared_tile);
+}
+
+// Issue both rows' reads before packing/forwarding either. Only a tail
+// shorter than two WG strips uses N=1. All stores are retired at tile release.
+template <int MODE, bool AG, int N>
+__device__ __forceinline__ void push_strips(const Params& p,
+    __amdgpu_buffer_rsrc_t local, __amdgpu_buffer_rsrc_t dst,
+    int start_blk, int lb, int lane8) {
+  if constexpr (AG) {
+    v4i pk[N];
+    int lo[N], sc[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      const int b = lb + i * 32;
+      pk[i] = BLD4(local, b * 128 + lane8 * 16, A_SC1);
+      if constexpr (MODE == 1) lo[i] = BLD1(local, (int)LO2_OFF + b * 32 + lane8 * 4, A_SC1);
+      if (lane8 == 0) sc[i] = BLD1(local, (int)SC_OFF + b * 4, A_SC1);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      const int b = lb + i * 32;
+      BST4(pk[i], dst, b * 128 + lane8 * 16, A_SYS);
+      if constexpr (MODE == 1) BST1(lo[i], dst, (int)LO2_OFF + b * 32 + lane8 * 4, A_SYS);
+      if (lane8 == 0) BST1(sc[i], dst, (int)SC_OFF + b * 4, A_SYS);
+    }
+  } else {
+    float v[N][16];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      const size_t elem = (size_t)(start_blk + lb + i * 32) * BLK + lane8 * 16;
+      load_input_16(p.x, elem, v[i], p.in_is_f16_x4);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) quant_and_store_16<MODE>(v[i], dst, lb + i * 32, lane8);
+  }
+}
+
+template <int MODE, bool AG, bool STAGED>
+__device__ __forceinline__ void drain_peer(
+    const Params& p, int peer, bool preferred, unsigned ep, size_t stage_base,
+    int total_units, int blks_per_row, int n_wgs, volatile int& claimed_tile) {
   const int tid = threadIdx.x;
   const int lane8 = tid & 7;
   int start, count;
-  rank_slice(total_units, 4, peer, start, count);
-  const auto dst = rsrc(p.ipc[peer] + rs_base + (size_t)p.rank * PEER_STRIDE);
-  unsigned* cursor = p.ctl + rs_cursor_base(ep) + peer;
+  rank_slice(total_units, 4, AG ? p.rank : peer, start, count);
+  const size_t slot = stage_base + (size_t)p.rank * PEER_STRIDE;
+  const auto dst = rsrc(p.ipc[peer] + slot);
+  const auto local = rsrc(p.ipc[p.rank] + slot);
+  unsigned* cursor = p.ctl + (AG ? ag_cursor_base(ep) : rs_cursor_base(ep)) + peer;
   for (;;) {
-    if (tid == 0) claimed_tile = (int)atomic_inc_llc(cursor);
-    bar();
-    const int tile = __builtin_amdgcn_readfirstlane(claimed_tile);
+    // RS-only scheduling claims adjacent pairs: one cursor op and one
+    // release barrier publishes both tiles. The receiver's ABI is unchanged.
+    constexpr int batch = STAGED ? 1 : 2;
+    const int tile = batch * claim(p, cursor, peer, !STAGED || preferred, claimed_tile);
     if (tile >= n_wgs) {
       bar();  // All waves must consume this claim before reusing LDS for another peer.
       break;
@@ -686,15 +732,52 @@ __device__ __forceinline__ void drain_rs_peer(
 
     int beg, end;
     wg_chunk(count, n_wgs, tile, beg, end);
-    for (int lb = beg * blks_per_row + (tid >> 3); lb < end * blks_per_row; lb += 32) {
-      const size_t elem = ((size_t)start * blks_per_row + lb) * BLK + lane8 * 16;
-      float v[16];
-      load_input_16(p.x, elem, v, p.in_is_f16_x4);
-      quant_and_store_16<MODE>(v, dst, lb, lane8);
+    if constexpr (batch == 2) {
+      if (tile + 1 < n_wgs) {
+        int unused;
+        wg_chunk(count, n_wgs, tile + 1, unused, end);
+      }
     }
+    if constexpr (AG) {
+      if (tid == 0) poll_peer_flag(p, local, (int)FLG_OFF + tile * 64, ep, __LINE__);
+      bar();
+    }
+    int lb = beg * blks_per_row + (tid >> 3);
+    const int limit = end * blks_per_row;
+    for (; lb + 32 < limit; lb += 64)
+      push_strips<MODE, AG, 2>(p, local, dst, start * blks_per_row, lb, lane8);
+    if (lb < limit)
+      push_strips<MODE, AG, 1>(p, local, dst, start * blks_per_row, lb, lane8);
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();  // All waves' payloads (if any) are visible before publishing the tile.
-    if (tid == 0) BST1((int)ep, dst, (int)FLG_OFF + tile * 64, A_SYS);
+    if (tid < batch && tile + tid < n_wgs)
+      BST1((int)ep, dst, (int)FLG_OFF + (tile + tid) * 64, A_SYS);
+  }
+}
+
+template <int MODE, bool AG, bool STAGED>
+__device__ __forceinline__ void drain_links(const Params& p, int preferred, unsigned ep,
+    size_t stage_base, int total_units, int blks_per_row, int n_wgs, volatile int& tile) {
+  const int first = preferred >= 0 ? preferred : (p.rank + 1 + blockIdx.x % 3) & 3;
+#pragma unroll 1
+  for (int d = 0; d < 4; ++d) {
+    const int peer = (first + d) & 3;
+    if (peer != p.rank) drain_peer<MODE, AG, STAGED>(p, peer, peer == preferred, ep,
+        stage_base, total_units, blks_per_row, n_wgs, tile);
+  }
+}
+
+template <int MODE>
+__device__ __forceinline__ void store_ag(const Params& p, size_t slot, bool routed,
+    int lb, int lane8, v4i pk, int lo, float sc) {
+  // Routed reducers stage one local copy in the otherwise unused self-slot.
+  // Link workers forward the already packed bytes, never rereading/zeroing x.
+  for (int d = routed ? 0 : 1; d < (routed ? 1 : TP); ++d) {
+    const int peer = (p.rank + d) & (TP - 1);
+    const auto dst = rsrc(p.ipc[peer] + slot);
+    BST4(pk, dst, lb * 128 + lane8 * 16, A_SYS);
+    if constexpr (MODE == 1) BST1(lo, dst, (int)LO2_OFF + lb * 32 + lane8 * 4, A_SYS);
+    if (lane8 == 0) BST1(__float_as_int(sc), dst, (int)SC_OFF + lb * 4, A_SYS);
   }
 }
 
@@ -703,8 +786,8 @@ __device__ __forceinline__ void drain_rs_peer(
 // MODE: 0 = INT8, 1 = INT10, 2 = FP8 E4M3FNUZ
 // FUSED: 0 = plain AR, 1 = AR + add_residual, 2 = AR + add_residual + rmsnorm
 // ============================================================================
-template <int MODE, int FUSED>
-__global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Params p) {
+template <int MODE, int FUSED, bool ROUTED, bool STAGED = false>
+__device__ __forceinline__ void rs_ag(const Params& p) {
   const int tid = threadIdx.x;
   const int wg = blockIdx.x;
   const int n_wgs = gridDim.x;
@@ -720,31 +803,34 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
   const size_t ag_base = bank_off + STAGE_BYTES;
   const int total_blks = p.numel >> 7;
   const int rank = p.rank;
-  const int tp = p.tp;
+  constexpr int tp = TP;  // validated by both launch entry points
 
   // Row-aligned partitioning when FUSED >= 2 (each row is owned by one rank & one WG).
-  const int blks_per_row = (FUSED >= 2) ? (p.hidden >> 7) : 1;
+  const int blks_per_row = FUSED >= 3 ? 32 : FUSED == 2 ? (p.hidden >> 7) : 1;
   const int total_units = (FUSED >= 2) ? (total_blks / blks_per_row) : total_blks;
   uint16_t* const out_res = (p.out_resid != nullptr) ? p.out_resid : const_cast<uint16_t*>(p.resid);
   // --------------------------------------------------------------------------
   // STAGE 1A: Quantize & Push remote peers' slices (RS Scatter)
   // Uniform routing interleaves links; AID routing drains the local link first.
   // --------------------------------------------------------------------------
+  __shared__ int claimed_tile;
+  int preferred = -1;
 #if defined(__gfx942__)
-  const bool aid_routing = TP == 4 && tp == 4 && p.routing_mode == 1 && n_wgs >= 4 && (n_wgs & 3) == 0;
-  if (aid_routing) {
-    __shared__ int claimed_tile;
+  constexpr bool aid_routing = STAGED;
+  if constexpr (ROUTED) {
     unsigned xcc;
     asm volatile("s_getreg_b32 %0, hwreg(20, 0, 4)" : "=s"(xcc));
-    const int my_peer = xcc < 8 ? p.xcc_peer_map[xcc] : -1;
-    const int first = (unsigned)my_peer < 4 && my_peer != rank ? my_peer : (rank + 1 + wg % 3) & 3;
-    // Every WG visits every remote queue, even if a peer's AID received no WGs.
-#pragma unroll 1
-    for (int d = 0; d < 4; ++d) {
-      const int peer = (first + d) & 3;
-      if (peer != rank) drain_rs_peer<MODE>(p, peer, ep, rs_base, total_units, blks_per_row, n_wgs, claimed_tile);
+    const int mapped = xcc < 8 ? p.xcc_peer_map[xcc] : -1;
+    if ((unsigned)mapped < 4 && mapped != rank) {
+      preferred = mapped;
+      if constexpr (STAGED) {
+        if (tid == 0) BST1(1, rsrc(p.ctl), (4 + preferred) * 4, A_SC1);
+      }
     }
+    drain_links<MODE, false, STAGED>(p, preferred, ep, rs_base, total_units, blks_per_row, n_wgs, claimed_tile);
   } else
+#else
+  constexpr bool aid_routing = false;
 #endif
   {
     const int base_u = total_units / tp;
@@ -793,16 +879,25 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
   // Quantize reduced slice & Push to all peers (AG), AND write own slice output
   // (with optional fused residual add / RMSNorm!).
   // --------------------------------------------------------------------------
-  {
+  const size_t ag_slot = ag_base + (size_t)rank * PEER_STRIDE;
+  for (;;) {
+    // An advertised RS link has a resident producer that drains it before
+    // polling anything. All reduction tiles must in turn be claimed before
+    // any AG forwarder can poll the self-slot: no grid-wide rendezvous.
+    const int tile = aid_routing ? claim(p, p.ctl + rs_cursor_base(ep) + rank, rank, true, claimed_tile) : wg;
+    if (tile >= n_wgs) {
+      bar();
+      break;
+    }
     int my_u_start, my_u_n, u_beg, u_end;
     rank_slice(total_units, tp, rank, my_u_start, my_u_n);
-    wg_chunk(my_u_n, n_wgs, wg, u_beg, u_end);
+    wg_chunk(my_u_n, n_wgs, tile, u_beg, u_end);
 
     const auto r_loc_rs = rsrc(p.ipc[rank] + rs_base);
     if (tid < tp - 1) {
       int src = rank + 1 + tid;
       if (src >= tp) src -= tp;
-      const int foff = src * (int)PEER_STRIDE + (int)FLG_OFF + wg * 64;
+      const int foff = src * (int)PEER_STRIDE + (int)FLG_OFF + tile * 64;
       poll_peer_flag(p, r_loc_rs, foff, ep, __LINE__);
     }
     bar();
@@ -810,7 +905,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
     uint8_t* loc_rs_bank = p.ipc[rank] + rs_base;
 
     if constexpr (FUSED >= 2) {
-      if (p.hidden == 4096) {
+      if (FUSED >= 3 || p.hidden == 4096) {
         // Fast path: 1 row = 32 blk128 = 256 threads * 16 elems, all in registers!
         const v4i g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
         const v4i g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
@@ -820,7 +915,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
           const size_t g_elem = row_base + (size_t)tid * 16ull;
           float acc[16];
           load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
-#pragma unroll 1
+#pragma clang loop unroll_count((MODE == 2 && TP == 4) ? 3 : 1)
           for (int d = 1; d < tp; d++) {
             int src = rank + d;
             if (src >= tp) src -= tp;
@@ -832,19 +927,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
           int lo_w;
           float sc;
           quant_pack_16<MODE>(acc, pk, lo_w, sc);
-#pragma unroll 1
-          for (int d = 1; d < tp; d++) {
-            int peer = rank + d;
-            if (peer >= tp) peer -= tp;
-            const auto r_ag = rsrc(p.ipc[peer] + ag_base + (size_t)rank * PEER_STRIDE);
-            BST4(pk, r_ag, lb * 128 + lane8 * 16, A_SYS);
-            if constexpr (MODE == 1) {
-              BST1(lo_w, r_ag, (int)LO2_OFF + lb * 32 + lane8 * 4, A_SYS);
-            }
-            if (lane8 == 0) {
-              BST1(__float_as_int(sc), r_ag, (int)SC_OFF + lb * 4, A_SYS);
-            }
-          }
+          store_ag<MODE>(p, ag_slot, aid_routing, lb, lane8, pk, lo_w, sc);
           // Fused residual add + RMSNorm on own slice row in registers!
           fused_rmsnorm_row_4096<FUSED>(
               acc, p.resid, out_res, g0, g1, p.out, p.out_fp8, p.out_fp8_s,
@@ -862,7 +945,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
             const size_t col = (size_t)b * 128ull + (size_t)lane8 * 16ull;
             const size_t g_elem = row_base + col;
             float acc[16];
-            load_bf16_16(p.x, g_elem, acc);
+            load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 #pragma unroll 1
             for (int d = 1; d < tp; d++) {
               int src = rank + d;
@@ -874,19 +957,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
             int lo_w;
             float sc;
             quant_pack_16<MODE>(acc, pk, lo_w, sc);
-#pragma unroll 1
-            for (int d = 1; d < tp; d++) {
-              int peer = rank + d;
-              if (peer >= tp) peer -= tp;
-              const auto r_ag = rsrc(p.ipc[peer] + ag_base + (size_t)rank * PEER_STRIDE);
-              BST4(pk, r_ag, lb * 128 + lane8 * 16, A_SYS);
-              if constexpr (MODE == 1) {
-                BST1(lo_w, r_ag, (int)LO2_OFF + lb * 32 + lane8 * 4, A_SYS);
-              }
-              if (lane8 == 0) {
-                BST1(__float_as_int(sc), r_ag, (int)SC_OFF + lb * 4, A_SYS);
-              }
-            }
+            store_ag<MODE>(p, ag_slot, aid_routing, lb, lane8, pk, lo_w, sc);
             float r[16];
             load_bf16_16(p.resid, g_elem, r);
 #pragma unroll
@@ -922,7 +993,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
         float acc[16];
         load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 
-#pragma unroll 1
+#pragma clang loop unroll_count((MODE == 2 && TP == 4) ? 3 : 1)
         for (int d = 1; d < tp; d++) {
           int src = rank + d;
           if (src >= tp) src -= tp;
@@ -941,19 +1012,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
         float sc;
         quant_pack_16<MODE>(acc, pk, lo_w, sc);
 
-#pragma unroll 1
-        for (int d = 1; d < tp; d++) {
-          int peer = rank + d;
-          if (peer >= tp) peer -= tp;
-          const auto r_ag = rsrc(p.ipc[peer] + ag_base + (size_t)rank * PEER_STRIDE);
-          BST4(pk, r_ag, lb * 128 + lane8 * 16, A_SYS);
-          if constexpr (MODE == 1) {
-            BST1(lo_w, r_ag, (int)LO2_OFF + lb * 32 + lane8 * 4, A_SYS);
-          }
-          if (lane8 == 0) {
-            BST1(__float_as_int(sc), r_ag, (int)SC_OFF + lb * 4, A_SYS);
-          }
-        }
+        store_ag<MODE>(p, ag_slot, aid_routing, lb, lane8, pk, lo_w, sc);
       }
     }
 
@@ -961,13 +1020,16 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
     bar();
     if (tid == 0) {
 #pragma unroll 1
-      for (int d = 1; d < tp; d++) {
-        int peer = rank + d;
-        if (peer >= tp) peer -= tp;
-        const auto r_ag = rsrc(p.ipc[peer] + ag_base + (size_t)rank * PEER_STRIDE);
-        BST1((int)ep, r_ag, (int)FLG_OFF + wg * 64, A_SYS);
+      for (int d = aid_routing ? 0 : 1; d < (aid_routing ? 1 : tp); d++) {
+        const int peer = (rank + d) & (TP - 1);
+        const auto r_ag = rsrc(p.ipc[peer] + ag_slot);
+        BST1((int)ep, r_ag, (int)FLG_OFF + tile * 64, A_SYS);
       }
     }
+    if (!aid_routing) break;
+  }
+  if (aid_routing) {
+    drain_links<MODE, true, true>(p, preferred, ep, ag_base, total_units, blks_per_row, n_wgs, claimed_tile);
   }
 
   // --------------------------------------------------------------------------
@@ -978,7 +1040,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
     uint8_t* loc_ag_bank = p.ipc[rank] + ag_base;
     v4i g0 = {0, 0, 0, 0}, g1 = {0, 0, 0, 0};
     if constexpr (FUSED >= 2) {
-      if (p.hidden == 4096) {
+      if (FUSED >= 3 || p.hidden == 4096) {
         g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
         g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
       }
@@ -998,7 +1060,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
       bar();
 
       if constexpr (FUSED >= 2) {
-        if (p.hidden == 4096) {
+        if (FUSED >= 3 || p.hidden == 4096) {
           for (int ur = u_beg; ur < u_end; ur++) {
             const int lb = ur * 32 + blk_in_wg;
             float v[16];
@@ -1073,14 +1135,33 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Param
       const auto r_ctl = rsrc(p.ctl);
       BST1(0, r_ctl, 4, A_SC1);
 #if defined(__gfx942__)
-      if (aid_routing) {
+      if constexpr (ROUTED) {
         BST4(((v4i){0, 0, 0, 0}), r_ctl, rs_cursor_base(ep) * 4, A_SC1);
+        if constexpr (STAGED) {
+          BST4(((v4i){0, 0, 0, 0}), r_ctl, ag_cursor_base(ep) * 4, A_SC1);
+          BST4(((v4i){0, 0, 0, 0}), r_ctl, 4 * 4, A_SC1);
+        }
       }
 #endif
       asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       BST1((int)(ep + 1u), r_ctl, 0, A_SC1);
     }
   }
+}
+
+template <int MODE, int FUSED>
+__global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_kernel(Params p) {
+  rs_ag<MODE, FUSED, false>(p);
+}
+
+template <int MODE, int FUSED>
+__global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_rs_ag_routed_kernel(Params p) {
+  rs_ag<MODE, FUSED, true>(p);
+}
+
+template <int MODE, int FUSED>
+__global__ void __launch_bounds__(THREADS, 3) mimo_prefill_ar_rs_ag_staged_kernel(Params p) {
+  rs_ag<MODE, FUSED, true, true>(p);
 }
 
 // ============================================================================
@@ -1120,7 +1201,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase1_rs_push_ker
       if (lb < b_end) {
         const size_t g_elem = (size_t)(s_start + lb) * 128ull + (size_t)lane8 * 16ull;
         float v[16];
-        load_bf16_16(p.x, g_elem, v);
+        load_input_16(p.x, g_elem, v, p.in_is_f16_x4);
         const auto r_dst = rsrc(p.ipc[peer] + rs_base + (size_t)rank * PEER_STRIDE);
         quant_and_store_16<MODE>(v, r_dst, lb, lane8);
       }
@@ -1171,7 +1252,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
   uint8_t* loc_rs_bank = p.ipc[rank] + rs_base;
 
   if constexpr (FUSED >= 2) {
-    if (p.hidden == 4096) {
+    if (FUSED >= 3 || p.hidden == 4096) {
       const v4i g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
       const v4i g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
       for (int ur = u_beg; ur < u_end; ur++) {
@@ -1179,7 +1260,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
         const size_t row_base = (size_t)(my_u_start + ur) * 4096ull;
         const size_t g_elem = row_base + (size_t)tid * 16ull;
         float acc[16];
-        load_bf16_16(p.x, g_elem, acc);
+        load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 #pragma unroll 1
         for (int d = 1; d < tp; d++) {
           int src = rank + d;
@@ -1219,7 +1300,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
           const size_t col = (size_t)b * 128ull + (size_t)lane8 * 16ull;
           const size_t g_elem = row_base + col;
           float acc[16];
-          load_bf16_16(p.x, g_elem, acc);
+          load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 #pragma unroll 1
           for (int d = 1; d < tp; d++) {
             int src = rank + d;
@@ -1277,7 +1358,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase2_rs_reduce_a
     for (int lb = b_beg + blk_in_wg; lb < b_end; lb += 32) {
       const size_t g_elem = (size_t)(my_start + lb) * 128ull + (size_t)lane8 * 16ull;
       float acc[16];
-      load_bf16_16(p.x, g_elem, acc);
+      load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
 #pragma unroll 1
       for (int d = 1; d < tp; d++) {
         int src = rank + d;
@@ -1341,7 +1422,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase3_ag_pull_ker
   uint8_t* loc_ag_bank = p.ipc[rank] + ag_base;
   v4i g0 = {0, 0, 0, 0}, g1 = {0, 0, 0, 0};
   if constexpr (FUSED >= 2) {
-    if (p.hidden == 4096) {
+    if (FUSED >= 3 || p.hidden == 4096) {
       g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
       g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
     }
@@ -1359,7 +1440,7 @@ __global__ void __launch_bounds__(THREADS, 4) mimo_prefill_ar_phase3_ag_pull_ker
     }
     bar();
     if constexpr (FUSED >= 2) {
-      if (p.hidden == 4096) {
+      if (FUSED >= 3 || p.hidden == 4096) {
         for (int ur = u_beg; ur < u_end; ur++) {
           const int lb = ur * 32 + blk_in_wg;
           float v[16];
@@ -1497,7 +1578,14 @@ extern "C" int mimo_prefill_ar_launch(const void* params_ptr, void* stream) {
   if (vrc != 0) return vrc;
   (void)hipGetLastError();
   const int wgs = compute_grid_wgs(p);
-  DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_rs_ag_kernel, p.mode, p.fused_op, wgs, stream, p);
+  const bool can_route = mimo_prefill_ar::TP == 4 && wgs >= 4 && (wgs & 3) == 0;
+  if (can_route && p.routing_mode == 2) {
+    DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_rs_ag_staged_kernel, p.mode, p.fused_op, wgs, stream, p);
+  } else if (can_route && p.routing_mode == 1) {
+    DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_rs_ag_routed_kernel, p.mode, p.fused_op, wgs, stream, p);
+  } else {
+    DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_rs_ag_kernel, p.mode, p.fused_op, wgs, stream, p);
+  }
   return (int)hipGetLastError();
 }
 
