@@ -707,6 +707,8 @@ void HttpServer::handle_client(int fd) {
                     << "laminar_spec_avg_accept_len " << m.at("avg_accept_len").as_double() << "\n"
                     << "laminar_prefill_chunks_total " << m.at("prefill_chunks_total").as_int() << "\n"
                     << "laminar_preemptions_total " << m.at("preemptions_total").as_int() << "\n"
+                    << "laminar_piggyback_steps_total " << m.at("piggyback_steps_total").as_int() << "\n"
+                    << "laminar_piggyback_prefill_tokens_total " << m.at("piggyback_prefill_tokens_total").as_int() << "\n"
                     << "laminar_last_decode_step_ms " << m.at("last_decode_step_ms").as_double() << "\n"
                     << "laminar_kv_free_slots " << kv.at("free_slots").as_int() << "\n"
                     << "laminar_kv_active_slots " << kv.at("active_slots").as_int() << "\n"

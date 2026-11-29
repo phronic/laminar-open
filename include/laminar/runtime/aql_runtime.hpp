@@ -610,7 +610,11 @@ public:
     const int* xcc_peer_map(int gpu) const { return xcc_maps_[gpu]; }
     hipStream_t stream(int gpu) const { return streams_[gpu]; }
     hipStream_t comm_stream(int gpu) const { return comm_streams_[gpu]; }
+    hipStream_t exp_stream(int gpu) const { return exp_streams_[gpu]; }
+    hipStream_t bulk_stream(int gpu) const { return bulk_streams_[gpu]; }
+    hipStream_t bulk_comm_stream(int gpu) const { return bulk_comm_streams_[gpu]; }
     rocblas_handle blas(int gpu) const { return blas_[gpu]; }
+    rocblas_handle bulk_blas(int gpu) const { return bulk_blas_[gpu]; }
     hipblasLtHandle_t blaslt(int gpu) const { return blaslt_[gpu]; }
     void* lt_workspace(int gpu) const { return lt_ws_[gpu]; }
     size_t lt_workspace_bytes() const { return lt_ws_bytes_; }
@@ -692,7 +696,7 @@ public:
         int gpu, int M, int N, int K,
         const uint8_t* A_fp8, const float* scale_a,
         const uint8_t* B_fp8, const float* scale_b,
-        uint16_t* C_bf16, hipStream_t s) const;
+        uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
 
 private:
     void* h_aql_ = nullptr;
@@ -759,9 +763,14 @@ private:
     int xcc_maps_[4][8]{};
     hipStream_t streams_[4]{};
     hipStream_t comm_streams_[4]{};
+    hipStream_t exp_streams_[4]{};
+    hipStream_t bulk_streams_[4]{};
+    hipStream_t bulk_comm_streams_[4]{};
     rocblas_handle blas_[4]{};
+    rocblas_handle bulk_blas_[4]{};
     hipblasLtHandle_t blaslt_[4]{};
     void* lt_ws_[4]{};
+    void* bulk_lt_ws_[4]{};
     size_t lt_ws_bytes_ = 64 * 1024 * 1024;
     hipModule_t fmha_v3_mod_[4]{};
     hipFunction_t fmha_v3_fn_[4]{};

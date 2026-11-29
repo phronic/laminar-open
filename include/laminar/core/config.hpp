@@ -29,7 +29,12 @@ struct LaminarConfig {
     std::string kv_cache_dtype = "bf16";  // Target KV cache storage dtype: bf16 (default, fastest short-ctx) | fp8 (E4M3FNUZ, 2x cap / 1M+ KV)
     bool enable_prefix_cache = true;
     int prefill_chunk_size = 16384;
-    int prefill_slice_layers = 8;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
+    int prefill_slice_layers = 2;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
+    int mode2_prefill_chunk_size = 8192;  // Mode 2 bulk prefill chunk size in tokens when decode is active
+    bool mode2_concurrent_streams = false;// True concurrent LOW-prio bulk + HIGH-prio express stream execution
+    bool enable_piggyback = true;         // Piggyback short/medium prefill chunks onto active decode batches
+    int piggyback_max_tokens = 512;       // Max total prefill tokens piggybacked onto a single decode step
+    int piggyback_max_decode_seqs = 32;   // Max active decode seqs eligible for piggybacking
     int spec_burst_steps = 4;
     bool enable_dflash = true;
     bool adaptive_spec = true;

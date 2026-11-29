@@ -23,6 +23,13 @@ namespace laminar {
 /// requires ONLY implementing this interface in `src/models/<arch>/` and registering a factory
 /// with `ModelRegistry::instance().register_package(...)`. Core scheduler, KV cache, media I/O,
 /// and HTTP/SSE server never contain model-specific branches!
+struct PiggybackPrefillItem {
+    GenerationRequest* req = nullptr;
+    int chunk_start = 0;
+    int chunk_end = 0;
+    bool is_last_chunk = false;
+};
+
 class ModelPackage {
 public:
     virtual ~ModelPackage() = default;
@@ -36,9 +43,9 @@ public:
 
     /// Capability flags advertised in `/v1/models` and `/health`.
     virtual bool supports_dflash() const { return false; }
+    virtual bool supports_piggyback() const { return false; }
     virtual bool supports_vision() const { return false; }
     virtual bool supports_audio() const { return false; }
-
     /// Advertise KV / SWA / Recurrent-State layout for generic PagedKVCacheManager + TandemStateCacheManager.
     virtual ModelCacheSpec cache_spec() const { return ModelCacheSpec{}; }
 
@@ -94,6 +101,12 @@ public:
         req.prefill_layer_cursor = 0;
         return {true, prefill_chunk(req, chunk_start, chunk_end, is_last_chunk, true)};
     }
+
+    /// True if an asynchronous low-priority bulk prefill slice is currently running on GPU.
+    virtual bool is_bulk_slice_running() const { return false; }
+
+    /// Wait for any in-flight asynchronous bulk prefill slice to finish (no-op if none).
+    virtual void sync_bulk_slice() {}
 
     /// Optional batched prefill across multiple short-prompt waiting requests in a single GPU sweep
     /// (lets concurrent bs=8..64 bursts prefill all prompts together in ~25-40ms instead of 64 serial sweeps!).
@@ -152,6 +165,21 @@ public:
         return false;
     }
 
+    /// Fused Chunked-Prefill + Speculative Decode Piggybacking:
+    /// Packs active decode requests (`M_dec = B * 8`) and waiting prefill chunks (`M_pf <= 512`)
+    /// into ONE ragged batch sharing a single 48-layer FP8 QKV/O-proj + V17 MXFP4 MoE pass.
+    virtual std::unordered_map<std::string, StepOutput> spec_decode_and_prefill_batch(
+        const std::vector<GenerationRequest*>& decode_reqs,
+        const std::vector<PiggybackPrefillItem>& prefill_items) {
+        std::unordered_map<std::string, StepOutput> out =
+            decode_reqs.empty() ? std::unordered_map<std::string, StepOutput>{} : spec_decode_batch(decode_reqs);
+        for (const auto& item : prefill_items) {
+            if (!item.req) continue;
+            auto so = prefill_chunk(*item.req, item.chunk_start, item.chunk_end, item.is_last_chunk, false);
+            out.emplace(item.req->request_id, std::move(so));
+        }
+        return out;
+    }
     /// Run one autoregressive decode step across a batch of active requests.
     virtual std::unordered_map<std::string, StepOutput> decode_step(
         const std::vector<GenerationRequest*>& reqs) = 0;

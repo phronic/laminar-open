@@ -50,10 +50,14 @@ void print_usage() {
         "  --disable-prefix-cache        Disable GPU+CPU radix prefix caching\n"
         "  --max-seq-len <N>             Max sequence length (default: 32768)\n"
         "  --max-num-seqs <N>            Max concurrent sequences (default: 32)\n"
-        "  --prefill-slice-layers <N>    Mode 2 layers per prefill slice while decode active (default: 8)\n"
-        "  --prefill-chunk-size <N>      Prefill chunk size in tokens (default: 512)\n"
-        "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 1)\n"
-        "  --api-key <KEY>               Optional Bearer API key\n"
+        "  --prefill-slice-layers <N>    Mode 2 layers per prefill slice while decode active (default: 2)\n"
+        "  --mode2-chunk-size <N>        Mode 2 bulk prefill chunk size in tokens (default: 8192)\n"
+        "  --mode2-concurrent-streams    Enable concurrent LOW-prio bulk + HIGH-prio express streams\n"
+        "  --disable-piggyback           Disable chunked-prefill piggybacking onto active decode\n"
+        "  --piggyback-max-tokens <N>    Max prefill tokens piggybacked onto decode step (default: 512)\n"
+        "  --piggyback-max-decode-seqs <N> Max active decode seqs for piggybacking (default: 32)\n"
+        "  --prefill-chunk-size <N>      Prefill chunk size in tokens (default: 16384)\n"
+        "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 4)\n"
         "  --disable-dflash              Disable DFlash speculative AQL burst\n"
         "  --adaptive-spec               Enable adaptive speculation length K(B) (default: enabled)\n"
         "  --no-adaptive-spec            Disable adaptive speculation length (fixed block_size=8)\n"
@@ -127,6 +131,11 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq-len") cfg.max_seq_len = std::stoi(need_val("--max-seq-len"));
         else if (a == "--max-num-seqs") cfg.max_num_seqs = std::stoi(need_val("--max-num-seqs"));
         else if (a == "--prefill-slice-layers") cfg.prefill_slice_layers = std::stoi(need_val("--prefill-slice-layers"));
+        else if (a == "--mode2-chunk-size") cfg.mode2_prefill_chunk_size = std::stoi(need_val("--mode2-chunk-size"));
+        else if (a == "--mode2-concurrent-streams") cfg.mode2_concurrent_streams = true;
+        else if (a == "--disable-piggyback") cfg.enable_piggyback = false;
+        else if (a == "--piggyback-max-tokens") cfg.piggyback_max_tokens = std::stoi(need_val("--piggyback-max-tokens"));
+        else if (a == "--piggyback-max-decode-seqs") cfg.piggyback_max_decode_seqs = std::stoi(need_val("--piggyback-max-decode-seqs"));
         else if (a == "--prefill-chunk-size") cfg.prefill_chunk_size = std::stoi(need_val("--prefill-chunk-size"));
         else if (a == "--spec-burst-steps") cfg.spec_burst_steps = std::stoi(need_val("--spec-burst-steps"));
         else if (a == "--api-key") cfg.api_key = need_val("--api-key");
