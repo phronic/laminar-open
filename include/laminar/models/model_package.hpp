@@ -51,6 +51,11 @@ public:
     /// Load kernels, initialize GPUs/AQL switch, stream weights & multimodal encoders onto GPUs.
     virtual void load() = 0;
 
+    /// Optional pre-compilation hook (`laminar pack --lam-cache-dir <DIR>`).
+    virtual void pack_cache(const std::string& /*cache_dir*/) {
+        load();
+    }
+
     /// Instantiate per-request streaming parsers owned by this model package.
     virtual std::unique_ptr<ReasoningParser> create_reasoning_parser(bool enable_thinking) const = 0;
     virtual std::unique_ptr<ToolCallParser> create_tool_call_parser() const = 0;

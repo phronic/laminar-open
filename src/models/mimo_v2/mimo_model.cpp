@@ -655,6 +655,7 @@ MiMoV2ModelPackage::~MiMoV2ModelPackage() {
         if (g.ev_mb) (void)hipEventDestroy(g.ev_mb);
         if (g.ev_ar_ma) (void)hipEventDestroy(g.ev_ar_ma);
         if (g.ev_ar_mb) (void)hipEventDestroy(g.ev_ar_mb);
+        if (g.weight_arena) (void)hipFree(g.weight_arena);
         for (void* p : g.allocs) (void)hipFree(p);
     }
 }
@@ -760,55 +761,217 @@ void MiMoV2ModelPackage::load() {
                  supports_audio() ? "true" : "false");
 }
 
-void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
-    namespace fs = std::filesystem;
-    fs::path root(cfg_.model_path);
-    Json idx_json = Json::parse_file((root / "model.safetensors.index.json").string());
-    const Json& wmap = idx_json.at("weight_map");
+namespace {
+constexpr uint32_t MIMO_LAM_SCHEMA_TAG = 0x4D494D02u;  // MiMo-V2.6 dedup single-slab schema v2
+}  // namespace
 
-    SafetensorsFile shard0((root / "model_pp0_ep0_shard0.safetensors").string());
+void MiMoV2ModelPackage::pack_cache(const std::string& cache_dir) {
+    cfg_.lam_cache_dir = cache_dir;
+    cfg_.lam_write_on_miss = true;
+    cfg_.enable_multimodal = false;
+    cfg_.kv_pool_tokens = 256;  // Minimal KV alloc during offline cache packing
+    load();
+}
+void MiMoV2ModelPackage::build_weight_arena_layout(rt::LamArenaLayout& layout, bool with_dflash) const {
+    const int shard_rows = vocab_size_ / 4;
+    const int nvb = (shard_rows + 127) / 128;
 
-    // Load Vision + Audio multimodal encoders on GPU 0 first
-    if (cfg_.enable_multimodal) {
-        mm_enc_ = std::make_unique<MiMoMultimodalEncoders>();
-        mm_enc_->load(
-            hf_cfg_, shard0, cfg_.resolved_audio_tokenizer_path(),
-            cfg_.enable_vision, cfg_.enable_audio, aql_->blas(0), aql_->stream(0));
-        std::fprintf(stderr, "[laminar] Multimodal GPU encoders loaded: vision=%s audio=%s\n",
-                     mm_enc_->has_vision() ? "true" : "false",
-                     mm_enc_->has_audio() ? "true" : "false");
-    }
+    // Global embeddings, norms, LM-head
+    layout.add("embed_w", static_cast<size_t>(vocab_size_) * H_DIM * sizeof(uint16_t));
+    layout.add("final_norm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+    layout.add("lm_bf16", static_cast<size_t>(shard_rows) * H_DIM * sizeof(uint16_t));
+    layout.add("lm_bf16_pack", static_cast<size_t>(nvb) * 128 * H_DIM * sizeof(uint16_t));
+    layout.add("lm_i8_pack", static_cast<size_t>(nvb) * 128 * H_DIM * sizeof(uint8_t));
+    layout.add("lm_i8_scale", static_cast<size_t>(nvb) * 128 * sizeof(float));
+    layout.add("lm_fp8", static_cast<size_t>(shard_rows) * H_DIM * sizeof(uint8_t));
+    layout.add("lm_fp8_s", static_cast<size_t>(shard_rows) * sizeof(float));
 
-    std::string df_dir = cfg_.resolved_dflash_path();
-    has_dflash_ = !df_dir.empty();
-    std::unique_ptr<SafetensorsFile> df_sf;
-    std::vector<uint8_t> mask_emb_bytes;
-    if (has_dflash_) {
-        df_sf = std::make_unique<SafetensorsFile>((fs::path(df_dir) / "dflash_draft_model.safetensors").string());
-        fs::path me_path = fs::path(df_dir) / "mask_embedding.pt";
-        if (fs::exists(me_path)) {
-            mask_emb_bytes = read_pt_zip_storage_bytes(me_path.string());
-            std::fprintf(stderr, "[laminar] Loaded DFlash mask_embedding.pt (%zu bytes) for embed_tokens[%lld]\n",
-                         mask_emb_bytes.size(), static_cast<long long>(MASK_TOKEN_ID));
+    // 48 Transformer layers
+    const size_t w13_v14_bytes = static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * (2048 + 128);
+    const size_t w2_v14_bytes = static_cast<size_t>(NUM_EXPERTS) * H_DIM * (256 + 16);
+    for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+        const bool is_dense = (lid == 0);
+        const bool is_swa = (hybrid_pattern_[lid] == 1);
+        const int n_qkv_loc = is_swa ? 3712 : 3392;
+        const int s_rows = (n_qkv_loc + 127) / 128;
+        const int s_cols = H_DIM / 128;
+        const std::string p = "L" + std::to_string(lid) + ".";
+
+        layout.add(p + "in_norm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+        layout.add(p + "post_norm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+        layout.add(p + "wq_p", static_cast<size_t>(n_qkv_loc) * H_DIM * sizeof(uint8_t));
+        layout.add(p + "sq", static_cast<size_t>(s_rows) * s_cols * sizeof(float));
+        layout.add(p + "wq_fp8", static_cast<size_t>(n_qkv_loc) * H_DIM * sizeof(uint8_t));
+        layout.add(p + "wq_fp8_s", static_cast<size_t>(n_qkv_loc) * sizeof(float));
+        layout.add(p + "wo_p", static_cast<size_t>(H_DIM) * 2048 * sizeof(int8_t));
+        layout.add(p + "wo_s", static_cast<size_t>(H_DIM) * 16 * sizeof(uint16_t));
+        layout.add(p + "wo_fp8", static_cast<size_t>(H_DIM) * 2048 * sizeof(uint8_t));
+        layout.add(p + "wo_fp8_s", static_cast<size_t>(H_DIM) * sizeof(float));
+        if (is_swa) {
+            layout.add(p + "sink", static_cast<size_t>(NQ_TP4) * sizeof(uint16_t));
+        }
+        if (is_dense) {
+            layout.add(p + "w13_p", 8192ULL * H_DIM * sizeof(uint8_t));
+            layout.add(p + "s13", 64ULL * 32 * sizeof(float));
+            layout.add(p + "gu_fp8", 8192ULL * H_DIM * sizeof(uint8_t));
+            layout.add(p + "gu_fp8_s", 8192ULL * sizeof(float));
+            layout.add(p + "w2_p", 4096ULL * 4096 * sizeof(uint8_t));
+            layout.add(p + "s2", 32ULL * 32 * sizeof(float));
+            layout.add(p + "dn_fp8", 4096ULL * 4096 * sizeof(uint8_t));
+            layout.add(p + "dn_fp8_s", 4096ULL * sizeof(float));
+        } else {
+            layout.add(p + "router_w", static_cast<size_t>(NUM_EXPERTS) * H_DIM * sizeof(uint16_t));
+            layout.add(p + "router_w_p", static_cast<size_t>(NUM_EXPERTS) * H_DIM * sizeof(uint16_t));
+            layout.add(p + "router_b", static_cast<size_t>(NUM_EXPERTS) * sizeof(float));
+            layout.add(p + "w13_v14", w13_v14_bytes);
+            layout.add(p + "w2_v14", w2_v14_bytes);
         }
     }
 
-    max_pos_ = std::max(cfg_.max_seq_len + 256, 32768);
-    int kv_cap = cfg_.kv_pool_tokens;
-    int shard_rows = vocab_size_ / 4;
-    size_t mq_ipc_b = aql_->moear_ipc_bytes();
-    size_t xo_ipc_b = aql_->xgpu_o_ipc_bytes();
-    size_t dh_ipc_b = aql_->draft_head_ipc_bytes();
-    size_t dh_part_b = aql_->draft_head_part_bytes();
-    size_t tv_ipc_b = aql_->tv_i8_ipc_bytes();
-    size_t pfar_ipc_b = aql_->prefill_ar_ipc_bytes();
+    // 5-layer DFlash speculative draft model
+    if (with_dflash) {
+        layout.add("df.fc_bf16", static_cast<size_t>(H_DIM) * 5120 * sizeof(uint16_t));
+        layout.add("df.fc_p", static_cast<size_t>(H_DIM) * 5120 * sizeof(uint16_t));
+        layout.add("df.hnorm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+        layout.add("df.norm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+        layout.add("df.flat_kv_p", 2560ULL * H_DIM * sizeof(uint16_t));
+        layout.add("df.flat_kv_fp8", 2560ULL * H_DIM * sizeof(uint8_t));
+        layout.add("df.flat_kv_fp8_s", 2560ULL * sizeof(float));
+        for (int i = 0; i < 5; ++i) {
+            const std::string dp = "DF" + std::to_string(i) + ".";
+            layout.add(dp + "in_norm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+            layout.add(dp + "post_norm", static_cast<size_t>(H_DIM) * sizeof(uint16_t));
+            layout.add(dp + "q_norm", 128ULL * sizeof(uint16_t));
+            layout.add(dp + "k_norm", 128ULL * sizeof(uint16_t));
+            layout.add(dp + "sink", 16ULL * sizeof(uint16_t));
+            layout.add(dp + "qkv_p", 2560ULL * H_DIM * sizeof(uint16_t));
+            layout.add(dp + "qkv_fp8", 2560ULL * H_DIM * sizeof(uint8_t));
+            layout.add(dp + "qkv_fp8_s", 2560ULL * sizeof(float));
+            layout.add(dp + "o_p", static_cast<size_t>(H_DIM) * 2048 * sizeof(int8_t));
+            layout.add(dp + "o_s", static_cast<size_t>(H_DIM) * 16 * sizeof(uint16_t));
+            layout.add(dp + "o_fp8", static_cast<size_t>(H_DIM) * 2048 * sizeof(uint8_t));
+            layout.add(dp + "o_fp8_s", static_cast<size_t>(H_DIM) * sizeof(float));
+            layout.add(dp + "w13_p", 8192ULL * H_DIM * sizeof(int8_t));
+            layout.add(dp + "s13", 256ULL * 32 * 16 * sizeof(uint32_t));
+            layout.add(dp + "gu_fp8", 8192ULL * H_DIM * sizeof(uint8_t));
+            layout.add(dp + "gu_fp8_s", 8192ULL * sizeof(float));
+            layout.add(dp + "w2_p", 4096ULL * 4096 * sizeof(int8_t));
+            layout.add(dp + "s2", 256ULL * 8 * 16 * 4 * sizeof(uint16_t));
+            layout.add(dp + "dn_fp8", 4096ULL * 4096 * sizeof(uint8_t));
+            layout.add(dp + "dn_fp8_s", 4096ULL * sizeof(float));
+        }
+    }
+}
 
-    // 1. Allocate IPC rings, workspaces, KV caches, embed/LM-head, non-expert layers, and DFlash across 4 GPUs
-    // Staging raw MXFP4 buffers for parallel shard streaming
-    uint8_t* raw_w13[4][NUM_LAYERS - 1]{};
-    uint8_t* raw_s13[4][NUM_LAYERS - 1]{};
-    uint8_t* raw_w2[4][NUM_LAYERS - 1]{};
-    uint8_t* raw_s2[4][NUM_LAYERS - 1]{};
+void MiMoV2ModelPackage::bind_weight_arena_pointers(
+    int r, void* arena_base, const rt::LamArenaLayout& layout, bool with_dflash) {
+    auto& g = gpus_[r];
+    const int shard_rows = vocab_size_ / 4;
+    g.shard_rows = shard_rows;
+    g.nvb = (shard_rows + 127) / 128;
+    g.n16_total = g.nvb * 4;
+
+    size_t idx = 0;
+    auto next_u16 = [&]() { return layout.ptr_at<uint16_t>(arena_base, idx++); };
+    auto next_u8  = [&]() { return layout.ptr_at<uint8_t>(arena_base, idx++); };
+    auto next_i8  = [&]() { return layout.ptr_at<int8_t>(arena_base, idx++); };
+    auto next_f32 = [&]() { return layout.ptr_at<float>(arena_base, idx++); };
+    auto next_u32 = [&]() { return layout.ptr_at<uint32_t>(arena_base, idx++); };
+
+    g.embed_w      = next_u16();
+    g.final_norm   = next_u16();
+    g.lm_bf16      = next_u16();
+    g.lm_bf16_pack = next_u16();
+    g.lm_i8_pack   = next_u8();
+    g.lm_i8_scale  = next_f32();
+    g.lm_fp8       = next_u8();
+    g.lm_fp8_s     = next_f32();
+
+    g.layers.resize(NUM_LAYERS);
+    for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+        auto& lw = g.layers[lid];
+        lw.is_dense = (lid == 0);
+        lw.is_swa = (hybrid_pattern_[lid] == 1);
+        lw.n_qkv_loc = lw.is_swa ? 3712 : 3392;
+
+        lw.in_norm   = next_u16();
+        lw.post_norm = next_u16();
+        lw.wq_p      = next_u8();
+        lw.sq        = next_f32();
+        lw.wq_fp8    = next_u8();
+        lw.wq_fp8_s  = next_f32();
+        lw.wo_p      = next_i8();
+        lw.wo_s      = next_u16();
+        lw.wo_fp8    = next_u8();
+        lw.wo_fp8_s  = next_f32();
+        if (lw.is_swa) {
+            lw.sink = next_u16();
+        }
+        if (lw.is_dense) {
+            lw.w13_p    = next_u8();
+            lw.s13      = next_f32();
+            lw.gu_fp8   = next_u8();
+            lw.gu_fp8_s = next_f32();
+            lw.w2_p     = next_u8();
+            lw.s2       = next_f32();
+            lw.dn_fp8   = next_u8();
+            lw.dn_fp8_s = next_f32();
+        } else {
+            lw.router_w   = next_u16();
+            lw.router_w_p = next_u16();
+            lw.router_b   = next_f32();
+            lw.w13_v14    = next_u8();
+            lw.w2_v14     = next_u8();
+        }
+    }
+
+    if (with_dflash) {
+        g.df_fc_bf16      = next_u16();
+        g.df_fc_p         = next_u16();
+        g.df_hnorm        = next_u16();
+        g.df_norm         = next_u16();
+        g.df_flat_kv_p    = next_u16();
+        g.df_flat_kv_fp8  = next_u8();
+        g.df_flat_kv_fp8_s = next_f32();
+        g.df_layers.resize(5);
+        for (int i = 0; i < 5; ++i) {
+            auto& dl = g.df_layers[i];
+            dl.in_norm   = next_u16();
+            dl.post_norm = next_u16();
+            dl.q_norm    = next_u16();
+            dl.k_norm    = next_u16();
+            dl.sink      = next_u16();
+            dl.qkv_p     = next_u16();
+            dl.qkv_fp8   = next_u8();
+            dl.qkv_fp8_s = next_f32();
+            dl.o_p       = next_i8();
+            dl.o_s       = next_u16();
+            dl.o_fp8     = next_u8();
+            dl.o_fp8_s   = next_f32();
+            dl.w13_p     = next_i8();
+            dl.s13       = next_u32();
+            dl.gu_fp8    = next_u8();
+            dl.gu_fp8_s  = next_f32();
+            dl.w2_p      = next_i8();
+            dl.s2        = next_u16();
+            dl.dn_fp8    = next_u8();
+            dl.dn_fp8_s  = next_f32();
+        }
+    }
+    if (idx != layout.entries().size()) {
+        throw std::runtime_error("LamArenaLayout bind index mismatch");
+    }
+}
+
+void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
+    max_pos_ = std::max(cfg_.max_seq_len + 256, 32768);
+    const int kv_cap = cfg_.kv_pool_tokens;
+    const int shard_rows = vocab_size_ / 4;
+    const size_t mq_ipc_b = aql_->moear_ipc_bytes();
+    const size_t xo_ipc_b = aql_->xgpu_o_ipc_bytes();
+    const size_t dh_ipc_b = aql_->draft_head_ipc_bytes();
+    const size_t dh_part_b = aql_->draft_head_part_bytes();
+    const size_t pfar_ipc_b = aql_->prefill_ar_ipc_bytes();
 
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
@@ -819,14 +982,13 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.mq_ipc_buf = g_alloc<uint8_t>(mq_ipc_b, g.allocs, true);
         g.xo_ipc_buf = g_alloc<uint8_t>(xo_ipc_b, g.allocs, true);
         g.dh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true);
-        g.tv_ipc_buf = g_alloc<uint8_t>(tv_ipc_b, g.allocs, true);
         g.pfar_ipc_buf = g_alloc<uint8_t>(pfar_ipc_b, g.allocs, true);
         g.pfar_ctl = g_alloc<uint32_t>(64, g.allocs, true);
         mq_ipc_ptrs_[r] = g.mq_ipc_buf;
         xo_ipc_ptrs_[r] = g.xo_ipc_buf;
         dh_ipc_ptrs_[r] = g.dh_ipc_buf;
-        tv_ipc_ptrs_[r] = g.tv_ipc_buf;
         pfar_ipc_ptrs_[r] = g.pfar_ipc_buf;
+
         // MoearQkv workspace (exact sizes including rotary tail!)
         g.mq_q_act = g_alloc<uint8_t>(2ULL * 512 * H_DIM, g.allocs);
         g.mq_s_act = g_alloc<float>(2ULL * 512 * 32, g.allocs);
@@ -836,6 +998,7 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         uint32_t one = 1;
         (void)hipMemcpyAsync(g.mq_ctl, &one, 4, hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.pfar_ctl, &one, 4, hipMemcpyHostToDevice, st);
+
         // VerifyAttn workspace
         g.va_part_o = g_alloc<float>(static_cast<size_t>(MAX_BS_X_SPLITS) * 16 * NQ_TP4 * 128, g.allocs);
         g.va_part_ml = g_alloc<float>(static_cast<size_t>(MAX_BS_X_SPLITS) * 16 * NQ_TP4 * 2, g.allocs);
@@ -872,9 +1035,7 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         int max_t_ws = 256 + (ws_rows * 8) / 16 + 1;
         g.moe_ids = g_alloc<int32_t>(ws_rows * 8, g.allocs);
         g.moe_tw = g_alloc<float>(ws_rows * 8, g.allocs);
-        g.moe_router_logits = g_alloc<float>(1024 * 256, g.allocs);
         g.moe_router_part = g_alloc<float>(4 * ws_rows * 256, g.allocs);
-        // moe_down_buf only used for M<=1024 (M>1024 uses atomic_mode=3 FP16 atomic into moe_v17_acc_f32!)
         g.moe_down_buf = g_alloc<uint16_t>(static_cast<size_t>(1024) * 8 * H_DIM, g.allocs);
         g.moe_out_buf = g_alloc<uint16_t>(static_cast<size_t>(ws_rows) * H_DIM, g.allocs);
         g.moe_xq_v14 = g_alloc<uint32_t>(16 * (H_DIM / 4), g.allocs);
@@ -898,37 +1059,10 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.moe_v17_num_tiles = g_alloc<int32_t>(1, g.allocs);
         g.moe_v17_acc_f32 = g_alloc<float>(static_cast<size_t>(ws_rows) * H_DIM, g.allocs, true);
         g.pflags = g_alloc<uint32_t>(48 * 4096, g.allocs, true);
-        // Embeddings + trained DFlash mask_embedding patch + final norm + LM head
-        g.embed_w = g_alloc<uint16_t>(static_cast<size_t>(vocab_size_) * H_DIM, g.allocs);
-        (void)hipMemcpyAsync(g.embed_w, shard0.data("model.embed_tokens.weight"),
-                             static_cast<size_t>(vocab_size_) * H_DIM * 2, hipMemcpyHostToDevice, st);
-        if (mask_emb_bytes.size() == H_DIM * 2) {
-            (void)hipMemcpyAsync(g.embed_w + static_cast<size_t>(MASK_TOKEN_ID) * H_DIM,
-                                 mask_emb_bytes.data(), H_DIM * 2, hipMemcpyHostToDevice, st);
-        }
-        g.final_norm = g_alloc<uint16_t>(H_DIM, g.allocs);
-        (void)hipMemcpyAsync(g.final_norm, shard0.data("model.norm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
 
-        g.shard_rows = shard_rows;
-        g.nvb = (shard_rows + 127) / 128;
-        g.n16_total = g.nvb * 4;
-        g.lm_bf16 = g_alloc<uint16_t>(static_cast<size_t>(shard_rows) * H_DIM, g.allocs);
-        const uint8_t* lm_base = shard0.data("lm_head.weight");
-        (void)hipMemcpyAsync(g.lm_bf16, lm_base + static_cast<size_t>(r) * shard_rows * H_DIM * 2,
-                             static_cast<size_t>(shard_rows) * H_DIM * 2, hipMemcpyHostToDevice, st);
-        g.lm_bf16_pack = g_alloc<uint16_t>(static_cast<size_t>(g.nvb) * 128 * H_DIM, g.allocs);
-        gpu::pack_lm_head_bf16_gpu(g.lm_bf16, g.lm_bf16_pack, shard_rows, g.nvb, st);
-        g.lm_i8_pack = g_alloc<uint8_t>(static_cast<size_t>(g.nvb) * 128 * H_DIM, g.allocs);
-        g.lm_i8_scale = g_alloc<float>(static_cast<size_t>(g.nvb) * 128, g.allocs);
-        g.tv_meta = g_alloc<float>(static_cast<size_t>(g.nvb) * 128 * 4, g.allocs);
-        gpu::pack_lm_head_i8_meta_gpu(g.lm_bf16, g.lm_i8_pack, g.lm_i8_scale, g.tv_meta, shard_rows, g.nvb, st);
-        g.lm_fp8 = g_alloc<uint8_t>(static_cast<size_t>(shard_rows) * H_DIM, g.allocs);
-        g.lm_fp8_s = g_alloc<float>(shard_rows, g.allocs);
-        gpu::quant_per_token_fp8_fnuz(g.lm_bf16, g.lm_fp8, g.lm_fp8_s, shard_rows, H_DIM, st);
         g.lm_bf16_logits = g_alloc<uint16_t>(static_cast<size_t>(512) * shard_rows, g.allocs);
         g.argmax_vals = g_alloc<float>(512, g.allocs);
         g.argmax_ids = g_alloc<int32_t>(512, g.allocs);
-
         g.dh_part = g_alloc<int64_t>(dh_part_b / 8, g.allocs, true);
         g.dh_ctl = g_alloc<uint32_t>(64, g.allocs, true);
         (void)hipMemcpyAsync(g.dh_ctl, &one, 4, hipMemcpyHostToDevice, st);
@@ -944,13 +1078,6 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.stoch_stats = g_alloc<float>(512 * 4, g.allocs);
         g.tv_hidden = g_alloc<uint16_t>(8 * H_DIM, g.allocs);
         g.tv_pred_ids = g_alloc<int64_t>(8, g.allocs, true);
-        g.tv_xq_pack = g_alloc<uint8_t>(8 * 4224, g.allocs);
-        g.tv_meta_row = g_alloc<uint32_t>(8 * 8, g.allocs, true);
-        g.tv_part_blk = g_alloc<int32_t>(8 * (g.nvb * 2) * 4, g.allocs, true);
-        g.tv_rowflag = g_alloc<uint32_t>(8 * 16, g.allocs, true);
-        g.tv_tp_out = g_alloc<int32_t>(16 * 2, g.allocs, true);
-        g.tv_ctl = g_alloc<uint32_t>(64, g.allocs, true);
-        (void)hipMemcpyAsync(g.tv_ctl, &one, 4, hipMemcpyHostToDevice, st);
 
         // RoPE tables
         g.cs_full = g_alloc<uint16_t>(static_cast<size_t>(max_pos_) * 64, g.allocs);
@@ -958,248 +1085,6 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         gpu::build_rope_cache_bf16(g.cs_full, max_pos_, 64, 10000000.0, st);
         gpu::build_rope_cache_bf16(g.cs_swa, max_pos_, 64, 10000.0, st);
 
-        // Helper to upload & shard a TP4 row-split FP8 QKV projection
-        auto load_qkv_shard = [&](const std::string& prefix, LayerWeights& lw) {
-            const auto& wm = shard0.meta(prefix + "qkv_proj.weight");
-            const auto& sm = shard0.meta(prefix + "qkv_proj.weight_scale_inv");
-            int n_loc = static_cast<int>(wm.shape[0] / 4);
-            int s_rows = static_cast<int>(sm.shape[0] / 4);
-            int s_cols = static_cast<int>(sm.shape[1]);
-            uint8_t* tmp_w = nullptr;
-            uint8_t* tmp_fnuz = nullptr;
-            float* tmp_s = nullptr;
-            (void)hipMalloc(&tmp_w, static_cast<size_t>(n_loc) * H_DIM);
-            (void)hipMalloc(&tmp_fnuz, static_cast<size_t>(n_loc) * H_DIM);
-            (void)hipMalloc(&tmp_s, static_cast<size_t>(s_rows) * s_cols * sizeof(float));
-            (void)hipMemcpyAsync(tmp_w, shard0.data(prefix + "qkv_proj.weight") + static_cast<size_t>(r) * n_loc * H_DIM,
-                                 static_cast<size_t>(n_loc) * H_DIM, hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(tmp_s, shard0.data(prefix + "qkv_proj.weight_scale_inv") + static_cast<size_t>(r) * s_rows * s_cols * 4,
-                                 static_cast<size_t>(s_rows) * s_cols * 4, hipMemcpyHostToDevice, st);
-            lw.wq_p = g_alloc<uint8_t>(static_cast<size_t>(n_loc) * H_DIM, g.allocs);
-            lw.sq = g_alloc<float>(static_cast<size_t>(s_rows) * s_cols, g.allocs);
-            lw.wq_fp8 = g_alloc<uint8_t>(static_cast<size_t>(n_loc) * H_DIM, g.allocs);
-            lw.wq_fp8_s = g_alloc<float>(n_loc, g.allocs);
-            lw.n_qkv_loc = n_loc;
-            gpu::convert_e4m3fn_to_fnuz(tmp_w, tmp_fnuz, static_cast<size_t>(n_loc) * H_DIM, st);
-            gpu::scale_f32(tmp_s, lw.sq, 2.0f, static_cast<size_t>(s_rows) * s_cols, st);
-            gpu::pack_fp8_qkv_gpu(tmp_fnuz, lw.wq_p, n_loc, H_DIM, st);
-            gpu::requant_fp8_blk128_to_per_row(tmp_fnuz, lw.sq, lw.wq_fp8, lw.wq_fp8_s, n_loc, H_DIM, st);
-            (void)hipStreamSynchronize(st);
-            (void)hipFree(tmp_w);
-            (void)hipFree(tmp_fnuz);
-            (void)hipFree(tmp_s);
-        };
-
-        auto load_o_proj_shard = [&](const SafetensorsFile& sf, const std::string& key,
-                                     int8_t*& wo_p, uint16_t*& wo_s,
-                                     uint8_t** wo_fp8_out = nullptr, float** wo_fp8_s_out = nullptr) {
-            // o_proj: [4096, 8192] BF16 -> column shard [4096, 2048]
-            const uint16_t* src = reinterpret_cast<const uint16_t*>(sf.data(key));
-            std::vector<uint16_t> h_sh(static_cast<size_t>(H_DIM) * 2048);
-            for (int row = 0; row < H_DIM; ++row) {
-                std::memcpy(h_sh.data() + static_cast<size_t>(row) * 2048,
-                            src + static_cast<size_t>(row) * 8192 + r * 2048, 2048 * 2);
-            }
-            uint16_t* d_sh = nullptr;
-            (void)hipMalloc(&d_sh, h_sh.size() * 2);
-            (void)hipMemcpyAsync(d_sh, h_sh.data(), h_sh.size() * 2, hipMemcpyHostToDevice, st);
-            wo_p = g_alloc<int8_t>(static_cast<size_t>(H_DIM) * 2048, g.allocs);
-            wo_s = g_alloc<uint16_t>(static_cast<size_t>(H_DIM) * 16, g.allocs);
-            gpu::pack_o_proj_w8a16_gpu(d_sh, wo_p, wo_s, H_DIM, 2048, st);
-            if (wo_fp8_out && wo_fp8_s_out) {
-                *wo_fp8_out = g_alloc<uint8_t>(static_cast<size_t>(H_DIM) * 2048, g.allocs);
-                *wo_fp8_s_out = g_alloc<float>(H_DIM, g.allocs);
-                gpu::quant_per_token_fp8_fnuz(d_sh, *wo_fp8_out, *wo_fp8_s_out, H_DIM, 2048, st);
-            }
-            (void)hipStreamSynchronize(st);
-            (void)hipFree(d_sh);
-        };
-        // Load all 48 layers' non-expert weights
-        g.layers.resize(NUM_LAYERS);
-        for (int lid = 0; lid < NUM_LAYERS; ++lid) {
-            auto& lw = g.layers[lid];
-            lw.is_dense = (lid == 0);
-            lw.is_swa = (hybrid_pattern_[lid] == 1);
-            std::string lp = "model.layers." + std::to_string(lid) + ".";
-
-            lw.in_norm = g_alloc<uint16_t>(H_DIM, g.allocs);
-            lw.post_norm = g_alloc<uint16_t>(H_DIM, g.allocs);
-            (void)hipMemcpyAsync(lw.in_norm, shard0.data(lp + "input_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(lw.post_norm, shard0.data(lp + "post_attention_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
-            load_qkv_shard(lp + "self_attn.", lw);
-            load_o_proj_shard(shard0, lp + "self_attn.o_proj.weight", lw.wo_p, lw.wo_s, &lw.wo_fp8, &lw.wo_fp8_s);
-            if (lw.is_swa) {
-                lw.sink = g_alloc<uint16_t>(NQ_TP4, g.allocs);
-                (void)hipMemcpyAsync(lw.sink, shard0.data(lp + "self_attn.attention_sink_bias") + r * NQ_TP4 * 2,
-                                     NQ_TP4 * 2, hipMemcpyHostToDevice, st);
-            }
-
-            if (lw.is_dense) {
-                // Layer 0 Dense MLP (gate/up row-sharded [8192, 4096], down col-sharded [4096, 4096])
-                uint8_t* tmp_gu = nullptr; uint8_t* tmp_gu_f = nullptr; float* tmp_gus = nullptr;
-                (void)hipMalloc(&tmp_gu, 8192ULL * H_DIM);
-                (void)hipMalloc(&tmp_gu_f, 8192ULL * H_DIM);
-                (void)hipMalloc(&tmp_gus, 64ULL * 32 * 4);
-                (void)hipMemcpyAsync(tmp_gu, shard0.data(lp + "mlp.gate_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM, 4096ULL * H_DIM, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(tmp_gu + 4096ULL * H_DIM, shard0.data(lp + "mlp.up_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM, 4096ULL * H_DIM, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(tmp_gus, shard0.data(lp + "mlp.gate_proj.weight_scale_inv") + static_cast<size_t>(r) * 32 * 32 * 4, 32ULL * 32 * 4, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(tmp_gus + 32ULL * 32, shard0.data(lp + "mlp.up_proj.weight_scale_inv") + static_cast<size_t>(r) * 32 * 32 * 4, 32ULL * 32 * 4, hipMemcpyHostToDevice, st);
-                lw.w13_p = g_alloc<uint8_t>(8192ULL * H_DIM, g.allocs);
-                lw.s13 = g_alloc<float>(64ULL * 32, g.allocs);
-                lw.gu_bf16 = g_alloc<uint16_t>(8192ULL * H_DIM, g.allocs);
-                lw.gu_fp8 = g_alloc<uint8_t>(8192ULL * H_DIM, g.allocs);
-                lw.gu_fp8_s = g_alloc<float>(8192, g.allocs);
-                gpu::convert_e4m3fn_to_fnuz(tmp_gu, tmp_gu_f, 8192ULL * H_DIM, st);
-                gpu::scale_f32(tmp_gus, lw.s13, 2.0f, 64ULL * 32, st);
-                gpu::pack_fp8_dense_gpu(tmp_gu_f, lw.w13_p, 8192, H_DIM, st);
-                gpu::dequant_fp8_blk128_to_bf16(tmp_gu_f, lw.s13, lw.gu_bf16, 8192, H_DIM, st);
-                gpu::requant_fp8_blk128_to_per_row(tmp_gu_f, lw.s13, lw.gu_fp8, lw.gu_fp8_s, 8192, H_DIM, st);
-                // Down proj [4096, 16384] -> col shard [4096, 4096], scale [32, 128] -> [32, 32]
-                std::vector<uint8_t> h_dn(4096ULL * 4096);
-                const uint8_t* dn_src = shard0.data(lp + "mlp.down_proj.weight");
-                for (int row = 0; row < 4096; ++row) {
-                    std::memcpy(h_dn.data() + static_cast<size_t>(row) * 4096,
-                                dn_src + static_cast<size_t>(row) * 16384 + r * 4096, 4096);
-                }
-                std::vector<float> h_dns(32 * 32);
-                const float* dns_src = reinterpret_cast<const float*>(shard0.data(lp + "mlp.down_proj.weight_scale_inv"));
-                for (int row = 0; row < 32; ++row) {
-                    std::memcpy(h_dns.data() + row * 32, dns_src + row * 128 + r * 32, 32 * 4);
-                }
-                uint8_t* tmp_dn = nullptr; uint8_t* tmp_dn_f = nullptr; float* tmp_dns = nullptr;
-                (void)hipMalloc(&tmp_dn, h_dn.size());
-                (void)hipMalloc(&tmp_dn_f, h_dn.size());
-                (void)hipMalloc(&tmp_dns, h_dns.size() * 4);
-                (void)hipMemcpyAsync(tmp_dn, h_dn.data(), h_dn.size(), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(tmp_dns, h_dns.data(), h_dns.size() * 4, hipMemcpyHostToDevice, st);
-                lw.w2_p = g_alloc<uint8_t>(4096ULL * 4096, g.allocs);
-                lw.s2 = g_alloc<float>(32 * 32, g.allocs);
-                lw.dn_bf16 = g_alloc<uint16_t>(4096ULL * 4096, g.allocs);
-                lw.dn_fp8 = g_alloc<uint8_t>(4096ULL * 4096, g.allocs);
-                lw.dn_fp8_s = g_alloc<float>(4096, g.allocs);
-                gpu::convert_e4m3fn_to_fnuz(tmp_dn, tmp_dn_f, h_dn.size(), st);
-                gpu::scale_f32(tmp_dns, lw.s2, 2.0f, 32 * 32, st);
-                gpu::pack_fp8_dense_gpu(tmp_dn_f, lw.w2_p, 4096, 4096, st);
-                gpu::dequant_fp8_blk128_to_bf16(tmp_dn_f, lw.s2, lw.dn_bf16, 4096, 4096, st);
-                gpu::requant_fp8_blk128_to_per_row(tmp_dn_f, lw.s2, lw.dn_fp8, lw.dn_fp8_s, 4096, 4096, st);
-                (void)hipStreamSynchronize(st);
-                (void)hipFree(tmp_gu); (void)hipFree(tmp_gu_f); (void)hipFree(tmp_gus);
-                (void)hipFree(tmp_dn); (void)hipFree(tmp_dn_f); (void)hipFree(tmp_dns);
-            } else {
-                lw.router_w = g_alloc<uint16_t>(NUM_EXPERTS * H_DIM, g.allocs);
-                lw.router_w_p = g_alloc<uint16_t>(NUM_EXPERTS * H_DIM, g.allocs);
-                lw.router_b = g_alloc<float>(NUM_EXPERTS, g.allocs);
-                (void)hipMemcpyAsync(lw.router_w, shard0.data(lp + "mlp.gate.weight"), NUM_EXPERTS * H_DIM * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(lw.router_b, shard0.data(lp + "mlp.gate.e_score_correction_bias"), NUM_EXPERTS * 4, hipMemcpyHostToDevice, st);
-                (void)hipMalloc(&raw_w13[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * 2048);
-                (void)hipMalloc(&raw_s13[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * 128);
-                (void)hipMalloc(&raw_w2[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * H_DIM * (MOE_INTER_TP4 / 2));
-                (void)hipMalloc(&raw_s2[r][lid - 1], static_cast<size_t>(NUM_EXPERTS) * H_DIM * (MOE_INTER_TP4 / 32));
-            }
-        }
-
-        // Load DFlash 5-layer weights
-        if (has_dflash_ && df_sf) {
-            // fc: [4096, 20480] -> col shard [4096, 5120]
-            const uint16_t* fc_src = reinterpret_cast<const uint16_t*>(df_sf->data("fc.weight"));
-            std::vector<uint16_t> h_fc(static_cast<size_t>(H_DIM) * 5120);
-            for (int row = 0; row < H_DIM; ++row) {
-                std::memcpy(h_fc.data() + static_cast<size_t>(row) * 5120,
-                            fc_src + static_cast<size_t>(row) * 20480 + r * 5120, 5120 * 2);
-            }
-            g.df_fc_bf16 = g_alloc<uint16_t>(h_fc.size(), g.allocs);
-            (void)hipMemcpyAsync(g.df_fc_bf16, h_fc.data(), h_fc.size() * 2, hipMemcpyHostToDevice, st);
-            g.df_fc_p = g_alloc<uint16_t>(h_fc.size(), g.allocs);
-            gpu::pack_bf16_mfma_gpu(g.df_fc_bf16, g.df_fc_p, H_DIM, 5120, st);
-            g.df_fc_fp8 = g_alloc<uint8_t>(h_fc.size(), g.allocs);
-            g.df_fc_fp8_s = g_alloc<float>(H_DIM, g.allocs);
-            gpu::quant_per_token_fp8_fnuz(g.df_fc_bf16, g.df_fc_fp8, g.df_fc_fp8_s, H_DIM, 5120, st);
-            (void)hipStreamSynchronize(st);
-            g.df_hnorm = g_alloc<uint16_t>(H_DIM, g.allocs);
-            g.df_norm = g_alloc<uint16_t>(H_DIM, g.allocs);
-            (void)hipMemcpyAsync(g.df_hnorm, df_sf->data("hidden_norm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(g.df_norm, df_sf->data("norm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
-
-            g.df_layers.resize(5);
-            std::vector<uint16_t> h_flat_kv(static_cast<size_t>(2560) * H_DIM);
-            size_t fk_off = 0;
-            for (int i = 0; i < 5; ++i) {
-                auto& dl = g.df_layers[i];
-                std::string dp = "layers." + std::to_string(i) + ".";
-                dl.in_norm = g_alloc<uint16_t>(H_DIM, g.allocs);
-                dl.post_norm = g_alloc<uint16_t>(H_DIM, g.allocs);
-                dl.q_norm = g_alloc<uint16_t>(128, g.allocs);
-                dl.k_norm = g_alloc<uint16_t>(128, g.allocs);
-                dl.sink = g_alloc<uint16_t>(16, g.allocs);
-                (void)hipMemcpyAsync(dl.in_norm, df_sf->data(dp + "input_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(dl.post_norm, df_sf->data(dp + "post_attention_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(dl.q_norm, df_sf->data(dp + "self_attn.q_norm.weight"), 128 * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(dl.k_norm, df_sf->data(dp + "self_attn.k_norm.weight"), 128 * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(dl.sink, df_sf->data(dp + "self_attn.attention_sink_bias") + r * 16 * 2, 16 * 2, hipMemcpyHostToDevice, st);
-
-                // Q[2048, 4096], K[256, 4096], V[256, 4096]
-                const uint16_t* qw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.q_proj.weight")) + static_cast<size_t>(r) * 2048 * H_DIM;
-                const uint16_t* kw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.k_proj.weight")) + static_cast<size_t>(r) * 256 * H_DIM;
-                const uint16_t* vw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.v_proj.weight")) + static_cast<size_t>(r) * 256 * H_DIM;
-                std::memcpy(h_flat_kv.data() + fk_off, kw, 256ULL * H_DIM * 2); fk_off += 256ULL * H_DIM;
-                std::memcpy(h_flat_kv.data() + fk_off, vw, 256ULL * H_DIM * 2); fk_off += 256ULL * H_DIM;
-
-                uint16_t* d_qkv = nullptr;
-                (void)hipMalloc(&d_qkv, 2560ULL * H_DIM * 2);
-                (void)hipMemcpyAsync(d_qkv, qw, 2048ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(d_qkv + 2048ULL * H_DIM, kw, 256ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(d_qkv + 2304ULL * H_DIM, vw, 256ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
-                gpu::scale_bf16_inplace(d_qkv + 2304ULL * H_DIM, DFLASH_V_SCALE, 256ULL * H_DIM, st);
-                dl.qkv_p = g_alloc<uint16_t>(2560ULL * H_DIM, g.allocs);
-                gpu::pack_bf16_mfma_gpu(d_qkv, dl.qkv_p, 2560, H_DIM, st);
-                dl.qkv_fp8 = g_alloc<uint8_t>(2560ULL * H_DIM, g.allocs);
-                dl.qkv_fp8_s = g_alloc<float>(2560, g.allocs);
-                gpu::quant_per_token_fp8_fnuz(d_qkv, dl.qkv_fp8, dl.qkv_fp8_s, 2560, H_DIM, st);
-                (void)hipStreamSynchronize(st);
-                (void)hipFree(d_qkv);
-
-                load_o_proj_shard(*df_sf, dp + "self_attn.o_proj.weight", dl.o_p, dl.o_s, &dl.o_fp8, &dl.o_fp8_s);
-
-                // Draft MLP gate_up [8192, 4096] & down [4096, 4096]
-                uint16_t* d_gu = nullptr;
-                (void)hipMalloc(&d_gu, 8192ULL * H_DIM * 2);
-                (void)hipMemcpyAsync(d_gu, df_sf->data(dp + "mlp.gate_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM * 2, 4096ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(d_gu + 4096ULL * H_DIM, df_sf->data(dp + "mlp.up_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM * 2, 4096ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
-                dl.w13_p = g_alloc<int8_t>(8192ULL * H_DIM, g.allocs);
-                dl.s13 = g_alloc<uint32_t>(256ULL * 32 * 16, g.allocs);
-                gpu::pack_draft_gu_w128_gpu(d_gu, dl.w13_p, dl.s13, 4096, st);
-                dl.gu_fp8 = g_alloc<uint8_t>(8192ULL * H_DIM, g.allocs);
-                dl.gu_fp8_s = g_alloc<float>(8192, g.allocs);
-                gpu::quant_per_token_fp8_fnuz(d_gu, dl.gu_fp8, dl.gu_fp8_s, 8192, H_DIM, st);
-
-                std::vector<uint16_t> h_dn(4096ULL * 4096);
-                const uint16_t* dn_s = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "mlp.down_proj.weight"));
-                for (int row = 0; row < 4096; ++row) {
-                    std::memcpy(h_dn.data() + static_cast<size_t>(row) * 4096,
-                                dn_s + static_cast<size_t>(row) * 16384 + r * 4096, 4096 * 2);
-                }
-                uint16_t* d_dn = nullptr;
-                (void)hipMalloc(&d_dn, h_dn.size() * 2);
-                (void)hipMemcpyAsync(d_dn, h_dn.data(), h_dn.size() * 2, hipMemcpyHostToDevice, st);
-                dl.w2_p = g_alloc<int8_t>(4096ULL * 4096, g.allocs);
-                dl.s2 = g_alloc<uint16_t>(256ULL * 8 * 16 * 4, g.allocs);
-                gpu::pack_draft_down_w128_gpu(d_dn, dl.w2_p, dl.s2, 4096, st);
-                dl.dn_fp8 = g_alloc<uint8_t>(4096ULL * 4096, g.allocs);
-                dl.dn_fp8_s = g_alloc<float>(4096, g.allocs);
-                gpu::quant_per_token_fp8_fnuz(d_dn, dl.dn_fp8, dl.dn_fp8_s, 4096, 4096, st);
-                (void)hipStreamSynchronize(st);
-                (void)hipFree(d_gu);
-                (void)hipFree(d_dn);
-            }
-            g.df_flat_kv_bf16 = g_alloc<uint16_t>(h_flat_kv.size(), g.allocs);
-            (void)hipMemcpyAsync(g.df_flat_kv_bf16, h_flat_kv.data(), h_flat_kv.size() * 2, hipMemcpyHostToDevice, st);
-            g.df_flat_kv_p = g_alloc<uint16_t>(h_flat_kv.size(), g.allocs);
-            gpu::pack_bf16_mfma_gpu(g.df_flat_kv_bf16, g.df_flat_kv_p, 2560, H_DIM, st);
-            g.df_flat_kv_fp8 = g_alloc<uint8_t>(h_flat_kv.size(), g.allocs);
-            g.df_flat_kv_fp8_s = g_alloc<float>(2560, g.allocs);
-            gpu::quant_per_token_fp8_fnuz(g.df_flat_kv_bf16, g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, 2560, H_DIM, st);
-            (void)hipStreamSynchronize(st);
-        }
         // KV Cache Slabs (9 Full + 39 SWA + 5 DFlash)
         for (int i = 0; i < 9; ++i) {
             g.k_full[i] = g_alloc<uint16_t>(static_cast<size_t>(kv_cap) * NKV_FULL_TP4 * HEAD_DIM, g.allocs, true);
@@ -1248,7 +1133,7 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         int32_t sel_init[7] = {1, 2, 3, 4, 5, 6, 7};
         (void)hipMemcpyAsync(g.df_sel_idx, sel_init, sizeof(sel_init), hipMemcpyHostToDevice, st);
 
-        // Dynamic prefill/decode staging buffers (supports up to 16K prefill AND bs=64 decode!)
+        // Dynamic prefill/decode staging buffers
         g.dyn_tok_ids = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_pos = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.dyn_loc = g_alloc<int64_t>(MAX_PREFILL_CHUNK, g.allocs);
@@ -1260,7 +1145,7 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.dyn_loc_i32 = g_alloc<int32_t>(MAX_PREFILL_CHUNK, g.allocs);
         g.lm_logits_shard = g_alloc<float>(static_cast<size_t>(512) * shard_rows, g.allocs);
 
-        // Activations (up to 16K prefill + bs=64x8=512 batched DFlash!)
+        // Activations
         g.resid_a = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * H_DIM, g.allocs);
         g.resid_b = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * H_DIM, g.allocs);
         g.norm_buf = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * H_DIM, g.allocs);
@@ -1281,10 +1166,8 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.out_hist = g_alloc<int64_t>(128 * 8, g.allocs, true);
         g.acc_hist = g_alloc<int32_t>(128, g.allocs, true);
         g.step_cnt = g_alloc<int32_t>(1, g.allocs, true);
-        if (r == 0) {
-            g.ar_scratch = g_alloc<uint16_t>(static_cast<size_t>(3) * 1024 * H_DIM, g.allocs);
-        }
-        // 16K 2-Microbatch Overlapped Prefill Scratch + Sync Events (zero per-layer alloc!)
+
+        // 16K 2-Microbatch Overlapped Prefill Scratch + Sync Events
         g.pf_x_fp8 = g_alloc<uint8_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * H_DIM, g.allocs);
         g.pf_x_fp8_s = g_alloc<float>(MAX_PREFILL_CHUNK, g.allocs);
         g.pf_qkv = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * 3712, g.allocs);
@@ -1306,7 +1189,8 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         (void)hipEventCreateWithFlags(&g.ev_mb, hipEventDisableTiming);
         (void)hipEventCreateWithFlags(&g.ev_ar_ma, hipEventDisableTiming);
         (void)hipEventCreateWithFlags(&g.ev_ar_mb, hipEventDisableTiming);
-        // Mode 2 Preemptive Layer-Sliced Prefill Save Buffers (<=512 tokens) + Batched DFlash staging (bs=64x8=512!)
+
+        // Mode 2 Preemptive Layer-Sliced Prefill Save Buffers + Batched DFlash staging
         g.bulk_resid_save = g_alloc<uint16_t>(static_cast<size_t>(MAX_MODE2_SLICE_CHUNK) * H_DIM, g.allocs);
         g.bulk_pending_save = g_alloc<uint16_t>(static_cast<size_t>(MAX_MODE2_SLICE_CHUNK) * H_DIM, g.allocs);
         g.bulk_aux_save = g_alloc<uint16_t>(static_cast<size_t>(MAX_MODE2_SLICE_CHUNK) * 5 * H_DIM, g.allocs);
@@ -1319,8 +1203,296 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.batch_df_loc_i32 = g_alloc<int32_t>(512, g.allocs);
         (void)hipStreamSynchronize(st);
     }
+}
 
-    // 2. Parallel 16-thread mmap streaming of ALL 64 MXFP4 expert shards (47 layers x 256 experts -> 4 GPUs!)
+void MiMoV2ModelPackage::print_vram_audit(const char* load_mode, double load_sec, double disk_gbs) const {
+    const int shard_rows = vocab_size_ / 4;
+    const int nvb = (shard_rows + 127) / 128;
+    const double MiB = 1024.0 * 1024.0;
+
+    const size_t b_embed = static_cast<size_t>(vocab_size_) * H_DIM * 2 + H_DIM * 2;
+    const size_t b_lm = static_cast<size_t>(shard_rows) * H_DIM * 2 +
+                        static_cast<size_t>(nvb) * 128 * H_DIM * 2 +
+                        static_cast<size_t>(nvb) * 128 * H_DIM +
+                        static_cast<size_t>(nvb) * 128 * 4 +
+                        static_cast<size_t>(shard_rows) * H_DIM +
+                        static_cast<size_t>(shard_rows) * 4;
+    size_t b_attn = 0;
+    for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+        const bool is_swa = (hybrid_pattern_[lid] == 1);
+        const size_t nqkv = is_swa ? 3712 : 3392;
+        b_attn += H_DIM * 4 + nqkv * H_DIM * 2 + ((nqkv + 127) / 128) * 32 * 4 + nqkv * 4 +
+                  static_cast<size_t>(H_DIM) * 2048 * 2 + H_DIM * 16 * 2 + H_DIM * 4 +
+                  (is_swa ? NQ_TP4 * 2 : 0);
+    }
+    const size_t b_dense = 8192ULL * H_DIM * 2 + 64ULL * 32 * 4 + 8192ULL * 4 +
+                           4096ULL * 4096 * 2 + 32ULL * 32 * 4 + 4096ULL * 4;
+    const size_t b_router = 47ULL * (static_cast<size_t>(NUM_EXPERTS) * H_DIM * 4 + NUM_EXPERTS * 4);
+    const size_t b_moe = 47ULL * (static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * (2048 + 128) +
+                                  static_cast<size_t>(NUM_EXPERTS) * H_DIM * (256 + 16));
+    const size_t b_dflash = has_dflash_
+        ? (static_cast<size_t>(H_DIM) * 5120 * 4 + H_DIM * 4 + 2560ULL * H_DIM * 3 + 2560ULL * 4 +
+           5ULL * (H_DIM * 4 + 256 * 2 + 16 * 2 + 2560ULL * H_DIM * 3 + 2560ULL * 4 +
+                   static_cast<size_t>(H_DIM) * 2048 * 2 + H_DIM * 16 * 2 + H_DIM * 4 +
+                   8192ULL * H_DIM * 2 + 256ULL * 32 * 16 * 4 + 8192ULL * 4 +
+                   4096ULL * 4096 * 2 + 256ULL * 8 * 16 * 4 * 2 + 4096ULL * 4))
+        : 0;
+    const size_t kv_cap = static_cast<size_t>(cfg_.kv_pool_tokens);
+    const size_t b_kv = kv_cap * (9ULL * NKV_FULL_TP4 * (HEAD_DIM + V_HEAD_DIM) * 2 +
+                                  39ULL * NKV_SWA_TP4 * (HEAD_DIM + V_HEAD_DIM) * 2 +
+                                  5ULL * 2 * 256 * 2);
+
+    size_t vram_free[4]{}, vram_total[4]{};
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipMemGetInfo(&vram_free[r], &vram_total[r]);
+    }
+    (void)hipSetDevice(0);
+
+    std::fprintf(stderr,
+        "[laminar] VRAM Audit (per-GPU, mode=%s, load=%.2fs, disk=%.2f GB/s):\n"
+        "  Weights single-slab arena : %8.1f MiB (1 hipMalloc/GPU)\n"
+        "    - Embed + FinalNorm     : %8.1f MiB\n"
+        "    - LM-Head (bf16/i8/fp8) : %8.1f MiB\n"
+        "    - 48L Attn QKV+O+Norms  : %8.1f MiB\n"
+        "    - L0 Dense MLP (dedup)  : %8.1f MiB (-96.0 MiB vs v1.0 gu_bf16/dn_bf16)\n"
+        "    - 47L MoE Routers       : %8.1f MiB\n"
+        "    - 47L MXFP4 Experts     : %8.1f MiB (0 MiB peak staging overhead via layer-stream)\n"
+        "    - 5L DFlash Draft (dedup): %7.1f MiB (-40.0 MiB vs v1.0 df_fc_fp8/df_flat_kv_bf16)\n"
+        "  KV Cache (%d toks)     : %8.1f MiB\n"
+        "  Live Driver Used VRAM     : GPU0=%.1f MiB | GPU1=%.1f MiB | GPU2=%.1f MiB | GPU3=%.1f MiB\n",
+        load_mode, load_sec, disk_gbs,
+        gpus_[0].weight_arena_bytes / MiB,
+        b_embed / MiB, b_lm / MiB, b_attn / MiB, b_dense / MiB,
+        b_router / MiB, b_moe / MiB, b_dflash / MiB,
+        cfg_.kv_pool_tokens, b_kv / MiB,
+        (vram_total[0] - vram_free[0]) / MiB,
+        (vram_total[1] - vram_free[1]) / MiB,
+        (vram_total[2] - vram_free[2]) / MiB,
+        (vram_total[3] - vram_free[3]) / MiB);
+}
+
+void MiMoV2ModelPackage::load_weights_from_safetensors(const rt::LamArenaLayout& /*layout*/) {
+    namespace fs = std::filesystem;
+    fs::path root(cfg_.model_path);
+    Json idx_json = Json::parse_file((root / "model.safetensors.index.json").string());
+    const Json& wmap = idx_json.at("weight_map");
+
+    SafetensorsFile shard0((root / "model_pp0_ep0_shard0.safetensors").string());
+
+    std::string df_dir = cfg_.resolved_dflash_path();
+    std::unique_ptr<SafetensorsFile> df_sf;
+    std::vector<uint8_t> mask_emb_bytes;
+    if (has_dflash_) {
+        df_sf = std::make_unique<SafetensorsFile>((fs::path(df_dir) / "dflash_draft_model.safetensors").string());
+        fs::path me_path = fs::path(df_dir) / "mask_embedding.pt";
+        if (fs::exists(me_path)) {
+            mask_emb_bytes = read_pt_zip_storage_bytes(me_path.string());
+            std::fprintf(stderr, "[laminar] Loaded DFlash mask_embedding.pt (%zu bytes) for embed_tokens[%lld]\n",
+                         mask_emb_bytes.size(), static_cast<long long>(MASK_TOKEN_ID));
+        }
+    }
+
+    const int shard_rows = vocab_size_ / 4;
+    auto t_nonexp0 = std::chrono::steady_clock::now();
+
+    // Load embeddings, LM-head, 48L non-expert attention/dense/router weights, and 5L DFlash in parallel across 4 GPUs!
+    std::array<std::thread, 4> rank_threads;
+    std::exception_ptr rank_err[4]{};
+    for (int r = 0; r < 4; ++r) {
+        rank_threads[r] = std::thread([&, r]() {
+            try {
+                (void)hipSetDevice(r);
+                hipStream_t st = aql_->stream(r);
+                auto& g = gpus_[r];
+
+                // Embed + mask_embedding patch + final norm
+                (void)hipMemcpyAsync(g.embed_w, shard0.data("model.embed_tokens.weight"),
+                                     static_cast<size_t>(vocab_size_) * H_DIM * 2, hipMemcpyHostToDevice, st);
+                if (mask_emb_bytes.size() == H_DIM * 2) {
+                    (void)hipMemcpyAsync(g.embed_w + static_cast<size_t>(MASK_TOKEN_ID) * H_DIM,
+                                         mask_emb_bytes.data(), H_DIM * 2, hipMemcpyHostToDevice, st);
+                }
+                (void)hipMemcpyAsync(g.final_norm, shard0.data("model.norm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+
+                // LM-head (bf16, bf16_pack, i8_pack+scale without unused tv_meta, fp8+scale)
+                const uint8_t* lm_base = shard0.data("lm_head.weight");
+                (void)hipMemcpyAsync(g.lm_bf16, lm_base + static_cast<size_t>(r) * shard_rows * H_DIM * 2,
+                                     static_cast<size_t>(shard_rows) * H_DIM * 2, hipMemcpyHostToDevice, st);
+                gpu::pack_lm_head_bf16_gpu(g.lm_bf16, g.lm_bf16_pack, shard_rows, g.nvb, st);
+                gpu::pack_lm_head_i8_meta_gpu(g.lm_bf16, g.lm_i8_pack, g.lm_i8_scale, nullptr, shard_rows, g.nvb, st);
+                gpu::quant_per_token_fp8_fnuz(g.lm_bf16, g.lm_fp8, g.lm_fp8_s, shard_rows, H_DIM, st);
+
+                // Reusable temporary scratch buffers per GPU (eliminates 200+ hipMalloc/hipFree calls!)
+                uint8_t* tmp_w = nullptr;
+                uint8_t* tmp_fnuz = nullptr;
+                float* tmp_s = nullptr;
+                uint16_t* tmp_bf16 = nullptr;
+                (void)hipMalloc(&tmp_w, 8192ULL * H_DIM);
+                (void)hipMalloc(&tmp_fnuz, 8192ULL * H_DIM);
+                (void)hipMalloc(&tmp_s, 64ULL * 32 * sizeof(float));
+                (void)hipMalloc(&tmp_bf16, 8192ULL * H_DIM * sizeof(uint16_t));
+                std::vector<uint16_t> h_col_bf16(static_cast<size_t>(H_DIM) * 5120);
+
+                auto load_qkv_shard = [&](const std::string& prefix, LayerWeights& lw) {
+                    const auto& wm = shard0.meta(prefix + "qkv_proj.weight");
+                    const auto& sm = shard0.meta(prefix + "qkv_proj.weight_scale_inv");
+                    int n_loc = static_cast<int>(wm.shape[0] / 4);
+                    int s_rows = static_cast<int>(sm.shape[0] / 4);
+                    int s_cols = static_cast<int>(sm.shape[1]);
+                    (void)hipMemcpyAsync(tmp_w, shard0.data(prefix + "qkv_proj.weight") + static_cast<size_t>(r) * n_loc * H_DIM,
+                                         static_cast<size_t>(n_loc) * H_DIM, hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(tmp_s, shard0.data(prefix + "qkv_proj.weight_scale_inv") + static_cast<size_t>(r) * s_rows * s_cols * 4,
+                                         static_cast<size_t>(s_rows) * s_cols * 4, hipMemcpyHostToDevice, st);
+                    gpu::convert_e4m3fn_to_fnuz(tmp_w, tmp_fnuz, static_cast<size_t>(n_loc) * H_DIM, st);
+                    gpu::scale_f32(tmp_s, lw.sq, 2.0f, static_cast<size_t>(s_rows) * s_cols, st);
+                    gpu::pack_fp8_qkv_gpu(tmp_fnuz, lw.wq_p, n_loc, H_DIM, st);
+                    gpu::requant_fp8_blk128_to_per_row(tmp_fnuz, lw.sq, lw.wq_fp8, lw.wq_fp8_s, n_loc, H_DIM, st);
+                    (void)hipStreamSynchronize(st);
+                };
+
+                auto load_o_proj_shard = [&](const SafetensorsFile& sf, const std::string& key,
+                                             int8_t* wo_p, uint16_t* wo_s,
+                                             uint8_t* wo_fp8, float* wo_fp8_s) {
+                    const uint16_t* src = reinterpret_cast<const uint16_t*>(sf.data(key));
+                    for (int row = 0; row < H_DIM; ++row) {
+                        std::memcpy(h_col_bf16.data() + static_cast<size_t>(row) * 2048,
+                                    src + static_cast<size_t>(row) * 8192 + r * 2048, 2048 * 2);
+                    }
+                    (void)hipMemcpyAsync(tmp_bf16, h_col_bf16.data(), static_cast<size_t>(H_DIM) * 2048 * 2, hipMemcpyHostToDevice, st);
+                    gpu::pack_o_proj_w8a16_gpu(tmp_bf16, wo_p, wo_s, H_DIM, 2048, st);
+                    gpu::quant_per_token_fp8_fnuz(tmp_bf16, wo_fp8, wo_fp8_s, H_DIM, 2048, st);
+                    (void)hipStreamSynchronize(st);
+                };
+
+                for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+                    auto& lw = g.layers[lid];
+                    std::string lp = "model.layers." + std::to_string(lid) + ".";
+                    (void)hipMemcpyAsync(lw.in_norm, shard0.data(lp + "input_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(lw.post_norm, shard0.data(lp + "post_attention_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+                    load_qkv_shard(lp + "self_attn.", lw);
+                    load_o_proj_shard(shard0, lp + "self_attn.o_proj.weight", lw.wo_p, lw.wo_s, lw.wo_fp8, lw.wo_fp8_s);
+                    if (lw.is_swa) {
+                        (void)hipMemcpyAsync(lw.sink, shard0.data(lp + "self_attn.attention_sink_bias") + r * NQ_TP4 * 2,
+                                             NQ_TP4 * 2, hipMemcpyHostToDevice, st);
+                    }
+                    if (lw.is_dense) {
+                        (void)hipMemcpyAsync(tmp_w, shard0.data(lp + "mlp.gate_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM, 4096ULL * H_DIM, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_w + 4096ULL * H_DIM, shard0.data(lp + "mlp.up_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM, 4096ULL * H_DIM, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_s, shard0.data(lp + "mlp.gate_proj.weight_scale_inv") + static_cast<size_t>(r) * 32 * 32 * 4, 32ULL * 32 * 4, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_s + 32ULL * 32, shard0.data(lp + "mlp.up_proj.weight_scale_inv") + static_cast<size_t>(r) * 32 * 32 * 4, 32ULL * 32 * 4, hipMemcpyHostToDevice, st);
+                        gpu::convert_e4m3fn_to_fnuz(tmp_w, tmp_fnuz, 8192ULL * H_DIM, st);
+                        gpu::scale_f32(tmp_s, lw.s13, 2.0f, 64ULL * 32, st);
+                        gpu::pack_fp8_dense_gpu(tmp_fnuz, lw.w13_p, 8192, H_DIM, st);
+                        gpu::requant_fp8_blk128_to_per_row(tmp_fnuz, lw.s13, lw.gu_fp8, lw.gu_fp8_s, 8192, H_DIM, st);
+                        (void)hipStreamSynchronize(st);
+
+                        std::vector<uint8_t> h_dn(4096ULL * 4096);
+                        const uint8_t* dn_src = shard0.data(lp + "mlp.down_proj.weight");
+                        for (int row = 0; row < 4096; ++row) {
+                            std::memcpy(h_dn.data() + static_cast<size_t>(row) * 4096,
+                                        dn_src + static_cast<size_t>(row) * 16384 + r * 4096, 4096);
+                        }
+                        std::vector<float> h_dns(32 * 32);
+                        const float* dns_src = reinterpret_cast<const float*>(shard0.data(lp + "mlp.down_proj.weight_scale_inv"));
+                        for (int row = 0; row < 32; ++row) {
+                            std::memcpy(h_dns.data() + row * 32, dns_src + row * 128 + r * 32, 32 * 4);
+                        }
+                        (void)hipMemcpyAsync(tmp_w, h_dn.data(), h_dn.size(), hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_s, h_dns.data(), h_dns.size() * 4, hipMemcpyHostToDevice, st);
+                        gpu::convert_e4m3fn_to_fnuz(tmp_w, tmp_fnuz, h_dn.size(), st);
+                        gpu::scale_f32(tmp_s, lw.s2, 2.0f, 32 * 32, st);
+                        gpu::pack_fp8_dense_gpu(tmp_fnuz, lw.w2_p, 4096, 4096, st);
+                        gpu::requant_fp8_blk128_to_per_row(tmp_fnuz, lw.s2, lw.dn_fp8, lw.dn_fp8_s, 4096, 4096, st);
+                        (void)hipStreamSynchronize(st);
+                    } else {
+                        (void)hipMemcpyAsync(lw.router_w, shard0.data(lp + "mlp.gate.weight"), NUM_EXPERTS * H_DIM * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(lw.router_b, shard0.data(lp + "mlp.gate.e_score_correction_bias"), NUM_EXPERTS * 4, hipMemcpyHostToDevice, st);
+                        if (aql_->preshuffle_moe_router(lw.router_w, lw.router_w_p, st) != 0) {
+                            throw std::runtime_error("preshuffle_moe_router failed on lid=" + std::to_string(lid));
+                        }
+                    }
+                }
+
+                if (has_dflash_ && df_sf) {
+                    const uint16_t* fc_src = reinterpret_cast<const uint16_t*>(df_sf->data("fc.weight"));
+                    for (int row = 0; row < H_DIM; ++row) {
+                        std::memcpy(h_col_bf16.data() + static_cast<size_t>(row) * 5120,
+                                    fc_src + static_cast<size_t>(row) * 20480 + r * 5120, 5120 * 2);
+                    }
+                    (void)hipMemcpyAsync(g.df_fc_bf16, h_col_bf16.data(), static_cast<size_t>(H_DIM) * 5120 * 2, hipMemcpyHostToDevice, st);
+                    gpu::pack_bf16_mfma_gpu(g.df_fc_bf16, g.df_fc_p, H_DIM, 5120, st);
+                    (void)hipMemcpyAsync(g.df_hnorm, df_sf->data("hidden_norm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(g.df_norm, df_sf->data("norm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+                    (void)hipStreamSynchronize(st);
+
+                    std::vector<uint16_t> h_flat_kv(static_cast<size_t>(2560) * H_DIM);
+                    size_t fk_off = 0;
+                    for (int i = 0; i < 5; ++i) {
+                        auto& dl = g.df_layers[i];
+                        std::string dp = "layers." + std::to_string(i) + ".";
+                        (void)hipMemcpyAsync(dl.in_norm, df_sf->data(dp + "input_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(dl.post_norm, df_sf->data(dp + "post_attention_layernorm.weight"), H_DIM * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(dl.q_norm, df_sf->data(dp + "self_attn.q_norm.weight"), 128 * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(dl.k_norm, df_sf->data(dp + "self_attn.k_norm.weight"), 128 * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(dl.sink, df_sf->data(dp + "self_attn.attention_sink_bias") + r * 16 * 2, 16 * 2, hipMemcpyHostToDevice, st);
+
+                        const uint16_t* qw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.q_proj.weight")) + static_cast<size_t>(r) * 2048 * H_DIM;
+                        const uint16_t* kw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.k_proj.weight")) + static_cast<size_t>(r) * 256 * H_DIM;
+                        const uint16_t* vw = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "self_attn.v_proj.weight")) + static_cast<size_t>(r) * 256 * H_DIM;
+                        std::memcpy(h_flat_kv.data() + fk_off, kw, 256ULL * H_DIM * 2); fk_off += 256ULL * H_DIM;
+                        std::memcpy(h_flat_kv.data() + fk_off, vw, 256ULL * H_DIM * 2); fk_off += 256ULL * H_DIM;
+
+                        (void)hipMemcpyAsync(tmp_bf16, qw, 2048ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_bf16 + 2048ULL * H_DIM, kw, 256ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_bf16 + 2304ULL * H_DIM, vw, 256ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
+                        gpu::scale_bf16_inplace(tmp_bf16 + 2304ULL * H_DIM, DFLASH_V_SCALE, 256ULL * H_DIM, st);
+                        gpu::pack_bf16_mfma_gpu(tmp_bf16, dl.qkv_p, 2560, H_DIM, st);
+                        gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl.qkv_fp8, dl.qkv_fp8_s, 2560, H_DIM, st);
+                        (void)hipStreamSynchronize(st);
+
+                        load_o_proj_shard(*df_sf, dp + "self_attn.o_proj.weight", dl.o_p, dl.o_s, dl.o_fp8, dl.o_fp8_s);
+
+                        (void)hipMemcpyAsync(tmp_bf16, df_sf->data(dp + "mlp.gate_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM * 2, 4096ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
+                        (void)hipMemcpyAsync(tmp_bf16 + 4096ULL * H_DIM, df_sf->data(dp + "mlp.up_proj.weight") + static_cast<size_t>(r) * 4096 * H_DIM * 2, 4096ULL * H_DIM * 2, hipMemcpyHostToDevice, st);
+                        gpu::pack_draft_gu_w128_gpu(tmp_bf16, dl.w13_p, dl.s13, 4096, st);
+                        gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl.gu_fp8, dl.gu_fp8_s, 8192, H_DIM, st);
+                        (void)hipStreamSynchronize(st);
+
+                        const uint16_t* dn_s = reinterpret_cast<const uint16_t*>(df_sf->data(dp + "mlp.down_proj.weight"));
+                        for (int row = 0; row < 4096; ++row) {
+                            std::memcpy(h_col_bf16.data() + static_cast<size_t>(row) * 4096,
+                                        dn_s + static_cast<size_t>(row) * 16384 + r * 4096, 4096 * 2);
+                        }
+                        (void)hipMemcpyAsync(tmp_bf16, h_col_bf16.data(), 4096ULL * 4096 * 2, hipMemcpyHostToDevice, st);
+                        gpu::pack_draft_down_w128_gpu(tmp_bf16, dl.w2_p, dl.s2, 4096, st);
+                        gpu::quant_per_token_fp8_fnuz(tmp_bf16, dl.dn_fp8, dl.dn_fp8_s, 4096, 4096, st);
+                        (void)hipStreamSynchronize(st);
+                    }
+                    // Pack flat KV from temporary BF16 buffer (no permanent df_flat_kv_bf16 copy kept!)
+                    (void)hipMemcpyAsync(tmp_bf16, h_flat_kv.data(), h_flat_kv.size() * 2, hipMemcpyHostToDevice, st);
+                    gpu::pack_bf16_mfma_gpu(tmp_bf16, g.df_flat_kv_p, 2560, H_DIM, st);
+                    gpu::quant_per_token_fp8_fnuz(tmp_bf16, g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, 2560, H_DIM, st);
+                    (void)hipStreamSynchronize(st);
+                }
+
+                (void)hipStreamSynchronize(st);
+                (void)hipFree(tmp_w);
+                (void)hipFree(tmp_fnuz);
+                (void)hipFree(tmp_s);
+                (void)hipFree(tmp_bf16);
+            } catch (...) {
+                rank_err[r] = std::current_exception();
+            }
+        });
+    }
+    for (int r = 0; r < 4; ++r) rank_threads[r].join();
+    for (int r = 0; r < 4; ++r) {
+        if (rank_err[r]) std::rethrow_exception(rank_err[r]);
+    }
+    double nonexp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_nonexp0).count();
+
+    // 2. Layer-streaming MXFP4 expert loader (ZERO 47-layer raw staging peak VRAM! Only 1 layer = ~860 MiB/GPU staged at a time!)
     auto t_exp0 = std::chrono::steady_clock::now();
     std::unordered_map<std::string, std::vector<int>> shard_experts;
     for (int e = 0; e < NUM_EXPERTS; ++e) {
@@ -1328,107 +1500,300 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         shard_experts[wmap.at(key).as_string()].push_back(e);
     }
     std::vector<std::pair<std::string, std::vector<int>>> tasks(shard_experts.begin(), shard_experts.end());
-    std::atomic<size_t> next_task{0};
+    std::vector<std::unique_ptr<SafetensorsFile>> open_shards(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        open_shards[i] = std::make_unique<SafetensorsFile>((root / tasks[i].first).string());
+    }
+
+    // Allocate just ONE layer's raw staging buffers per GPU (~860 MiB vs 40.4 GiB peak in v1.0!)
+    uint8_t* raw_w13[4]{};
+    uint8_t* raw_s13[4]{};
+    uint8_t* raw_w2[4]{};
+    uint8_t* raw_s2[4]{};
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipMalloc(&raw_w13[r], static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * 2048);
+        (void)hipMalloc(&raw_s13[r], static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * 128);
+        (void)hipMalloc(&raw_w2[r], static_cast<size_t>(NUM_EXPERTS) * H_DIM * (MOE_INTER_TP4 / 2));
+        (void)hipMalloc(&raw_s2[r], static_cast<size_t>(NUM_EXPERTS) * H_DIM * (MOE_INTER_TP4 / 32));
+    }
+
     constexpr int kWorkers = 16;
-
-    std::fprintf(stderr, "[laminar] Streaming 47 MXFP4 MoE layers (256 experts x %zu mmap shards) onto 4x MI325X...\n", tasks.size());
-    std::vector<std::thread> workers;
-    workers.reserve(kWorkers);
-    for (int wi = 0; wi < kWorkers; ++wi) {
-        workers.emplace_back([&]() {
-            std::vector<uint8_t> tmp_w2(H_DIM * 256);
-            std::vector<uint8_t> tmp_s2(H_DIM * 16);
-            while (true) {
-                size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= tasks.size()) break;
-                const auto& [fn, experts] = tasks[idx];
-                SafetensorsFile sf((root / fn).string());
-                for (int lid = 1; lid < NUM_LAYERS; ++lid) {
-                    int li = lid - 1;
-                    for (int e : experts) {
-                        std::string ep = "model.layers." + std::to_string(lid) + ".mlp.experts." + std::to_string(e) + ".";
-                        const uint8_t* gw = sf.data(ep + "gate_proj.weight");
-                        const uint8_t* gs = sf.data(ep + "gate_proj.weight_scale");
-                        const uint8_t* uw = sf.data(ep + "up_proj.weight");
-                        const uint8_t* us = sf.data(ep + "up_proj.weight_scale");
-                        const uint8_t* dw = sf.data(ep + "down_proj.weight");
-                        const uint8_t* ds = sf.data(ep + "down_proj.weight_scale");
-                        for (int r = 0; r < 4; ++r) {
-                            (void)hipSetDevice(r);
-                            size_t e_off_w13 = static_cast<size_t>(e) * (2 * MOE_INTER_TP4) * 2048;
-                            size_t e_off_s13 = static_cast<size_t>(e) * (2 * MOE_INTER_TP4) * 128;
-                            (void)hipMemcpy(raw_w13[r][li] + e_off_w13,
-                                            gw + static_cast<size_t>(r) * MOE_INTER_TP4 * 2048,
-                                            static_cast<size_t>(MOE_INTER_TP4) * 2048, hipMemcpyHostToDevice);
-                            (void)hipMemcpy(raw_w13[r][li] + e_off_w13 + static_cast<size_t>(MOE_INTER_TP4) * 2048,
-                                            uw + static_cast<size_t>(r) * MOE_INTER_TP4 * 2048,
-                                            static_cast<size_t>(MOE_INTER_TP4) * 2048, hipMemcpyHostToDevice);
-                            (void)hipMemcpy(raw_s13[r][li] + e_off_s13,
-                                            gs + static_cast<size_t>(r) * MOE_INTER_TP4 * 128,
-                                            static_cast<size_t>(MOE_INTER_TP4) * 128, hipMemcpyHostToDevice);
-                            (void)hipMemcpy(raw_s13[r][li] + e_off_s13 + static_cast<size_t>(MOE_INTER_TP4) * 128,
-                                            us + static_cast<size_t>(r) * MOE_INTER_TP4 * 128,
-                                            static_cast<size_t>(MOE_INTER_TP4) * 128, hipMemcpyHostToDevice);
-
-                            for (int row = 0; row < H_DIM; ++row) {
-                                std::memcpy(tmp_w2.data() + static_cast<size_t>(row) * 256,
-                                            dw + static_cast<size_t>(row) * 1024 + r * 256, 256);
-                                std::memcpy(tmp_s2.data() + static_cast<size_t>(row) * 16,
-                                            ds + static_cast<size_t>(row) * 64 + r * 16, 16);
+    std::fprintf(stderr, "[laminar] Streaming 47 MXFP4 MoE layers (layer-by-layer, 0 staging peak, %zu mmap shards) onto 4x MI325X...\n", tasks.size());
+    double shuf_s = 0.0;
+    try {
+        for (int lid = 1; lid < NUM_LAYERS; ++lid) {
+            std::atomic<size_t> next_task{0};
+            std::vector<std::thread> workers;
+            std::vector<std::exception_ptr> worker_errs(kWorkers);
+            workers.reserve(kWorkers);
+            for (int wi = 0; wi < kWorkers; ++wi) {
+                workers.emplace_back([&, wi]() {
+                    try {
+                        std::vector<uint8_t> tmp_w2(H_DIM * 256);
+                        std::vector<uint8_t> tmp_s2(H_DIM * 16);
+                        while (true) {
+                            size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= tasks.size()) break;
+                            const auto& experts = tasks[idx].second;
+                            const SafetensorsFile& sf = *open_shards[idx];
+                            for (int e : experts) {
+                                std::string ep = "model.layers." + std::to_string(lid) + ".mlp.experts." + std::to_string(e) + ".";
+                                const uint8_t* gw = sf.data(ep + "gate_proj.weight");
+                                const uint8_t* gs = sf.data(ep + "gate_proj.weight_scale");
+                                const uint8_t* uw = sf.data(ep + "up_proj.weight");
+                                const uint8_t* us = sf.data(ep + "up_proj.weight_scale");
+                                const uint8_t* dw = sf.data(ep + "down_proj.weight");
+                                const uint8_t* ds = sf.data(ep + "down_proj.weight_scale");
+                                for (int r = 0; r < 4; ++r) {
+                                    (void)hipSetDevice(r);
+                                    size_t e_off_w13 = static_cast<size_t>(e) * (2 * MOE_INTER_TP4) * 2048;
+                                    size_t e_off_s13 = static_cast<size_t>(e) * (2 * MOE_INTER_TP4) * 128;
+                                    (void)hipMemcpy(raw_w13[r] + e_off_w13,
+                                                    gw + static_cast<size_t>(r) * MOE_INTER_TP4 * 2048,
+                                                    static_cast<size_t>(MOE_INTER_TP4) * 2048, hipMemcpyHostToDevice);
+                                    (void)hipMemcpy(raw_w13[r] + e_off_w13 + static_cast<size_t>(MOE_INTER_TP4) * 2048,
+                                                    uw + static_cast<size_t>(r) * MOE_INTER_TP4 * 2048,
+                                                    static_cast<size_t>(MOE_INTER_TP4) * 2048, hipMemcpyHostToDevice);
+                                    (void)hipMemcpy(raw_s13[r] + e_off_s13,
+                                                    gs + static_cast<size_t>(r) * MOE_INTER_TP4 * 128,
+                                                    static_cast<size_t>(MOE_INTER_TP4) * 128, hipMemcpyHostToDevice);
+                                    (void)hipMemcpy(raw_s13[r] + e_off_s13 + static_cast<size_t>(MOE_INTER_TP4) * 128,
+                                                    us + static_cast<size_t>(r) * MOE_INTER_TP4 * 128,
+                                                    static_cast<size_t>(MOE_INTER_TP4) * 128, hipMemcpyHostToDevice);
+                                    for (int row = 0; row < H_DIM; ++row) {
+                                        std::memcpy(tmp_w2.data() + static_cast<size_t>(row) * 256,
+                                                    dw + static_cast<size_t>(row) * 1024 + r * 256, 256);
+                                        std::memcpy(tmp_s2.data() + static_cast<size_t>(row) * 16,
+                                                    ds + static_cast<size_t>(row) * 64 + r * 16, 16);
+                                    }
+                                    (void)hipMemcpy(raw_w2[r] + static_cast<size_t>(e) * H_DIM * 256,
+                                                    tmp_w2.data(), tmp_w2.size(), hipMemcpyHostToDevice);
+                                    (void)hipMemcpy(raw_s2[r] + static_cast<size_t>(e) * H_DIM * 16,
+                                                    tmp_s2.data(), tmp_s2.size(), hipMemcpyHostToDevice);
+                                }
                             }
-                            (void)hipMemcpy(raw_w2[r][li] + static_cast<size_t>(e) * H_DIM * 256,
-                                            tmp_w2.data(), tmp_w2.size(), hipMemcpyHostToDevice);
-                            (void)hipMemcpy(raw_s2[r][li] + static_cast<size_t>(e) * H_DIM * 16,
-                                            tmp_s2.data(), tmp_s2.size(), hipMemcpyHostToDevice);
                         }
+                    } catch (...) {
+                        worker_errs[wi] = std::current_exception();
                     }
+                });
+            }
+            for (auto& th : workers) th.join();
+            for (auto& ep : worker_errs) {
+                if (ep) std::rethrow_exception(ep);
+            }
+
+            auto ts0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                (void)hipGetLastError();
+                hipStream_t st = aql_->stream(r);
+                auto& lw = gpus_[r].layers[lid];
+                int rc = aql_->preshuffle_moe_v16_pair(
+                    raw_w13[r], raw_s13[r], lw.w13_v14,
+                    raw_w2[r], raw_s2[r], lw.w2_v14, NUM_EXPERTS, st);
+                if (rc != 0) {
+                    throw std::runtime_error(
+                        "preshuffle_moe_v16_pair failed on gpu=" + std::to_string(r) +
+                        " lid=" + std::to_string(lid) + " rc=" + std::to_string(rc) +
+                        " (" + std::string(hipGetErrorString(static_cast<hipError_t>(rc))) + ")");
                 }
+            }
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                (void)hipStreamSynchronize(aql_->stream(r));
+            }
+            shuf_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+        }
+    } catch (...) {
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (raw_w13[r]) (void)hipFree(raw_w13[r]);
+            if (raw_s13[r]) (void)hipFree(raw_s13[r]);
+            if (raw_w2[r]) (void)hipFree(raw_w2[r]);
+            if (raw_s2[r]) (void)hipFree(raw_s2[r]);
+        }
+        throw;
+    }
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipFree(raw_w13[r]);
+        (void)hipFree(raw_s13[r]);
+        (void)hipFree(raw_w2[r]);
+        (void)hipFree(raw_s2[r]);
+    }
+    (void)hipSetDevice(0);
+    double exp_total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exp0).count();
+    std::fprintf(stderr, "[laminar] Safetensors load: 4-GPU non-expert=%.2fs + 47L MoE stream=%.2fs (preshuffle=%.2fs)\n",
+                 nonexp_s, exp_total_s - shuf_s, shuf_s);
+}
+
+void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
+    namespace fs = std::filesystem;
+    auto t_load0 = std::chrono::steady_clock::now();
+
+    std::string df_dir = cfg_.resolved_dflash_path();
+    has_dflash_ = !df_dir.empty();
+
+    // 1. Build deterministic single-slab GPU weight arena layout (1 hipMalloc per rank!)
+    rt::LamArenaLayout layout;
+    build_weight_arena_layout(layout, has_dflash_);
+    const size_t arena_bytes = layout.total_bytes();
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        auto& g = gpus_[r];
+        g.rank = r;
+        hipError_t err = hipMalloc(&g.weight_arena, arena_bytes);
+        if (err != hipSuccess) {
+            throw std::runtime_error("Single-slab weight arena hipMalloc failed (" +
+                                     std::to_string(arena_bytes) + "B): " + hipGetErrorString(err));
+        }
+        g.weight_arena_bytes = arena_bytes;
+        bind_weight_arena_pointers(r, g.weight_arena, layout, has_dflash_);
+    }
+
+    // 2. Launch Multimodal GPU encoder loading asynchronously on a dedicated GPU 0 stream
+    //    so Vision + Audio upload overlaps completely with 4-GPU weight DMA!
+    std::thread mm_thread;
+    std::exception_ptr mm_err;
+    struct MmJoinGuard {
+        std::thread& th;
+        ~MmJoinGuard() { if (th.joinable()) th.join(); }
+    } mm_guard{mm_thread};
+    if (cfg_.enable_multimodal) {
+        mm_thread = std::thread([&]() {
+            try {
+                (void)hipSetDevice(0);
+                hipStream_t mm_st = aql_->comm_stream(0);
+                SafetensorsFile shard0((fs::path(cfg_.model_path) / "model_pp0_ep0_shard0.safetensors").string());
+                mm_enc_ = std::make_unique<MiMoMultimodalEncoders>();
+                mm_enc_->load(
+                    hf_cfg_, shard0, cfg_.resolved_audio_tokenizer_path(),
+                    cfg_.enable_vision, cfg_.enable_audio, aql_->blas(0), mm_st);
+                (void)hipStreamSynchronize(mm_st);
+            } catch (...) {
+                mm_err = std::current_exception();
             }
         });
     }
-    for (auto& th : workers) th.join();
-    double exp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exp0).count();
+    // 3. Allocate runtime workspaces & KV cache slabs (overlaps with mm_thread!)
+    allocate_runtime_buffers_and_kv();
 
-    // 3. GPU V16-pair preshuffle on all 4 GPUs + free raw staging buffers immediately
-    auto t_shuf0 = std::chrono::steady_clock::now();
-    size_t w13_v14_bytes = static_cast<size_t>(NUM_EXPERTS) * 2 * MOE_INTER_TP4 * (2048 + 128);
-    size_t w2_v14_bytes = static_cast<size_t>(NUM_EXPERTS) * H_DIM * (256 + 16);
-    for (int r = 0; r < 4; ++r) {
-        (void)hipSetDevice(r);
-        (void)hipGetLastError();
-        hipStream_t st = aql_->stream(r);
-        auto& g = gpus_[r];
-        for (int lid = 1; lid < NUM_LAYERS; ++lid) {
-            int li = lid - 1;
-            auto& lw = g.layers[lid];
-            lw.w13_v14 = g_alloc<uint8_t>(w13_v14_bytes, g.allocs);
-            lw.w2_v14 = g_alloc<uint8_t>(w2_v14_bytes, g.allocs);
-            int rc = aql_->preshuffle_moe_v16_pair(
-                raw_w13[r][li], raw_s13[r][li], lw.w13_v14,
-                raw_w2[r][li], raw_s2[r][li], lw.w2_v14, NUM_EXPERTS, st);
-            if (rc != 0) {
-                throw std::runtime_error(
-                    "preshuffle_moe_v16_pair failed on gpu=" + std::to_string(r) +
-                    " lid=" + std::to_string(lid) + " rc=" + std::to_string(rc) +
-                    " (" + std::string(hipGetErrorString(static_cast<hipError_t>(rc))) + ")");
+    // 4. Attempt Pre-Compiled `.lam` Direct-DMA Binary Cache Hit!
+    const uint32_t lam_flags = has_dflash_ ? rt::LAM_FLAG_HAS_DFLASH : 0u;
+    uint64_t model_hash = 0;
+    bool cache_hit = false;
+    std::array<fs::path, 4> lam_paths{};
+    std::array<rt::LamFileHeader, 4> lam_hdrs{};
+
+    if (!cfg_.lam_cache_dir.empty()) {
+        model_hash = rt::compute_model_fingerprint(
+            cfg_.model_path, df_dir, 4, cfg_.arch, MIMO_LAM_SCHEMA_TAG);
+        for (int r = 0; r < 4; ++r) {
+            lam_paths[r] = rt::lam_rank_file_path(cfg_.lam_cache_dir, model_hash, 4, r);
+        }
+        bool all_valid = true;
+        std::string miss_reason;
+        for (int r = 0; r < 4; ++r) {
+            std::vector<rt::LamTensorEntry> disk_entries;
+            if (!rt::read_and_validate_lam_header(
+                    lam_paths[r], model_hash, 4, r, lam_flags, lam_hdrs[r], disk_entries, &miss_reason)) {
+                all_valid = false;
+                break;
             }
-            rc = aql_->preshuffle_moe_router(lw.router_w, lw.router_w_p, st);
-            if (rc != 0) {
-                throw std::runtime_error(
-                    "preshuffle_moe_router failed on gpu=" + std::to_string(r) +
-                    " lid=" + std::to_string(lid) + " rc=" + std::to_string(rc) +
-                    " (" + std::string(hipGetErrorString(static_cast<hipError_t>(rc))) + ")");
+            if (lam_hdrs[r].arena_bytes != arena_bytes || !layout.matches(disk_entries, &miss_reason)) {
+                all_valid = false;
+                break;
             }
-            (void)hipStreamSynchronize(st);
-            (void)hipFree(raw_w13[r][li]);
-            (void)hipFree(raw_s13[r][li]);
-            (void)hipFree(raw_w2[r][li]);
-            (void)hipFree(raw_s2[r][li]);
+        }
+        if (all_valid) {
+            auto t_dma0 = std::chrono::steady_clock::now();
+            std::array<std::thread, 4> dma_threads;
+            std::array<bool, 4> dma_ok{false, false, false, false};
+            std::array<rt::LamReadStats, 4> dma_stats{};
+            std::array<std::string, 4> dma_errs{};
+            for (int r = 0; r < 4; ++r) {
+                dma_threads[r] = std::thread([&, r]() {
+                    dma_ok[r] = rt::stream_lam_file_to_gpu(
+                        lam_paths[r], r, lam_hdrs[r], gpus_[r].weight_arena,
+                        cfg_.lam_o_direct, &dma_stats[r], &dma_errs[r]);
+                });
+            }
+            for (int r = 0; r < 4; ++r) dma_threads[r].join();
+            double dma_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dma0).count();
+            if (dma_ok[0] && dma_ok[1] && dma_ok[2] && dma_ok[3]) {
+                size_t total_bytes = 0;
+                bool any_direct = false;
+                for (int r = 0; r < 4; ++r) {
+                    total_bytes += dma_stats[r].bytes_read;
+                    any_direct = any_direct || dma_stats[r].used_o_direct;
+                }
+                cache_hit = true;
+                loaded_from_lam_cache_ = true;
+                weight_load_sec_ = dma_s;
+                lam_disk_gbs_ = (dma_s > 0.0) ? (static_cast<double>(total_bytes) / 1e9 / dma_s) : 0.0;
+                std::fprintf(stderr,
+                    "[laminar] LAM CACHE HIT! Streamed %.2f GB (4x %.2f GB single-slab arenas, O_DIRECT=%s) in %.2fs (%.2f GB/s)\n",
+                    total_bytes / 1e9, arena_bytes / 1e9, any_direct ? "true" : "false", dma_s, lam_disk_gbs_);
+            } else {
+                std::fprintf(stderr, "[laminar] LAM cache integrity check failed (%s / %s / %s / %s), falling back to safetensors\n",
+                             dma_errs[0].c_str(), dma_errs[1].c_str(), dma_errs[2].c_str(), dma_errs[3].c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[laminar] LAM cache miss (%s) -> loading safetensors (hash=%016llx)\n",
+                         miss_reason.c_str(), static_cast<unsigned long long>(model_hash));
         }
     }
-    (void)hipSetDevice(0);
-    double shuf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_shuf0).count();
-    std::fprintf(stderr, "[laminar] Streamed 47 MXFP4 layers in %.2fs + V16-pair preshuffle in %.2fs\n", exp_s, shuf_s);
+
+    // 5. On cache miss (or no cache dir), load from safetensors directly into the single-slab arenas
+    if (!cache_hit) {
+        auto t_sf0 = std::chrono::steady_clock::now();
+        load_weights_from_safetensors(layout);
+        weight_load_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sf0).count();
+        lam_disk_gbs_ = (weight_load_sec_ > 0.0) ? ((4.0 * arena_bytes) / 1e9 / weight_load_sec_) : 0.0;
+
+        // Auto-save `.lam.r{0..3}` files in parallel across 4 GPUs on miss
+        if (!cfg_.lam_cache_dir.empty() && cfg_.lam_write_on_miss) {
+            auto t_pack0 = std::chrono::steady_clock::now();
+            std::array<std::thread, 4> wr_threads;
+            std::exception_ptr wr_err[4]{};
+            std::array<rt::LamReadStats, 4> wr_stats{};
+            for (int r = 0; r < 4; ++r) {
+                wr_threads[r] = std::thread([&, r]() {
+                    try {
+                        rt::write_lam_file_from_gpu(
+                            lam_paths[r], r, model_hash, 4, lam_flags,
+                            layout.entries(), gpus_[r].weight_arena, arena_bytes,
+                            cfg_.lam_o_direct, &wr_stats[r]);
+                    } catch (...) {
+                        wr_err[r] = std::current_exception();
+                    }
+                });
+            }
+            for (int r = 0; r < 4; ++r) wr_threads[r].join();
+            for (int r = 0; r < 4; ++r) {
+                if (wr_err[r]) std::rethrow_exception(wr_err[r]);
+            }
+            double pack_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pack0).count();
+            size_t total_wr = 0;
+            for (int r = 0; r < 4; ++r) total_wr += wr_stats[r].bytes_read;
+            std::fprintf(stderr, "[laminar] Saved .lam binary cache (%s, %.2f GB) in %.2fs (%.2f GB/s)\n",
+                         cfg_.lam_cache_dir.c_str(), total_wr / 1e9, pack_s,
+                         pack_s > 0.0 ? (total_wr / 1e9 / pack_s) : 0.0);
+        }
+    }
+
+    // 6. Join overlapped Multimodal GPU encoder load
+    if (mm_thread.joinable()) {
+        mm_thread.join();
+        if (mm_err) std::rethrow_exception(mm_err);
+        std::fprintf(stderr, "[laminar] Multimodal GPU encoders loaded (overlapped): vision=%s audio=%s\n",
+                     mm_enc_->has_vision() ? "true" : "false",
+                     mm_enc_->has_audio() ? "true" : "false");
+    }
+    double total_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    print_vram_audit(cache_hit ? "lam_direct_dma" : "safetensors", total_load_s, lam_disk_gbs_);
 }
 
 void MiMoV2ModelPackage::build_express_aql_program() {
@@ -1927,13 +2292,13 @@ void MiMoV2ModelPackage::run_layers_fused(
                     gpu::quant_per_token_fp8_fnuz(g.norm_buf, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
                     if (aql_->gemm_fp8_scaled_nt(r, M, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
                                                  l0.gu_fp8, l0.gu_fp8_s, g.dense_gu_tmp, st) != 0) {
-                        gpu::gemm_bf16_nt(aql_->blas(r), M, 8192, H_DIM, g.norm_buf, l0.gu_bf16, g.dense_gu_tmp);
+                        throw std::runtime_error("gemm_fp8_scaled_nt (dense gu) failed");
                     }
                     gpu::silu_mul_bf16(g.dense_gu_tmp, g.dense_act_tmp, M, 4096, st);
                     gpu::quant_per_token_fp8_fnuz(g.dense_act_tmp, g.pf_x_fp8, g.pf_x_fp8_s, M, 4096, st);
                     if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s,
                                                  l0.dn_fp8, l0.dn_fp8_s, g.dense_out, st) != 0) {
-                        gpu::gemm_bf16_nt(aql_->blas(r), M, H_DIM, 4096, g.dense_act_tmp, l0.dn_bf16, g.dense_out);
+                        throw std::runtime_error("gemm_fp8_scaled_nt (dense dn) failed");
                     }
                 }
             }
@@ -2081,13 +2446,13 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
         gpu::quant_per_token_fp8_fnuz(x_in, g.pf_x_fp8, g.pf_x_fp8_s, rows, H_DIM, st);
         if (aql_->gemm_fp8_scaled_nt(r, rows, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
                                      l0.gu_fp8, l0.gu_fp8_s, g.dense_gu_tmp, st) != 0) {
-            gpu::gemm_bf16_nt(aql_->blas(r), rows, 8192, H_DIM, x_in, l0.gu_bf16, g.dense_gu_tmp);
+            throw std::runtime_error("gemm_fp8_scaled_nt (2mb dense gu) failed");
         }
         gpu::silu_mul_bf16(g.dense_gu_tmp, g.dense_act_tmp, rows, 4096, st);
         gpu::quant_per_token_fp8_fnuz(g.dense_act_tmp, g.pf_x_fp8, g.pf_x_fp8_s, rows, 4096, st);
         if (aql_->gemm_fp8_scaled_nt(r, rows, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s,
                                      l0.dn_fp8, l0.dn_fp8_s, out_buf, st) != 0) {
-            gpu::gemm_bf16_nt(aql_->blas(r), rows, H_DIM, 4096, g.dense_act_tmp, l0.dn_bf16, out_buf);
+            throw std::runtime_error("gemm_fp8_scaled_nt (2mb dense dn) failed");
         }
     };
 
@@ -2397,9 +2762,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after) {
                 if (aql_->gemm_fp8_scaled_nt(r, cm, 2560, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
                                              g.df_flat_kv_fp8, g.df_flat_kv_fp8_s,
                                              g.df_flat_kv + static_cast<size_t>(c0) * 2560, st) != 0) {
-                    gpu::gemm_bf16_nt(aql_->blas(r), cm, 2560, H_DIM,
-                                      g.df_ctx_h + static_cast<size_t>(c0) * H_DIM,
-                                      g.df_flat_kv_bf16, g.df_flat_kv + static_cast<size_t>(c0) * 2560);
+                    throw std::runtime_error("gemm_fp8_scaled_nt (dflash flat_kv) failed");
                 }
             }
         }
@@ -2433,7 +2796,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after) {
             gpu::quant_per_token_fp8_fnuz(g.df_ctx_h, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
             if (aql_->gemm_fp8_scaled_nt(r, M, 2560, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
                                          g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st) != 0) {
-                gpu::gemm_bf16_nt(aql_->blas(r), M, 2560, H_DIM, g.df_ctx_h, g.df_flat_kv_bf16, g.df_flat_kv);
+                throw std::runtime_error("gemm_fp8_scaled_nt (dflash flat_kv medium) failed");
             }
         }
     }
@@ -2943,13 +3306,13 @@ void MiMoV2ModelPackage::capture_or_launch_verify_graph(int B, int head_mode) {
                             gpu::quant_per_token_fp8_fnuz(g.norm_buf, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
                             if (aql_->gemm_fp8_scaled_nt(r, M, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
                                                          lw.gu_fp8, lw.gu_fp8_s, g.dense_gu_tmp, st) != 0) {
-                                gpu::gemm_bf16_nt(aql_->blas(r), M, 8192, H_DIM, g.norm_buf, lw.gu_bf16, g.dense_gu_tmp);
+                                throw std::runtime_error("gemm_fp8_scaled_nt (graph dense gu) failed");
                             }
                             gpu::silu_mul_bf16(g.dense_gu_tmp, g.dense_act_tmp, M, 4096, st);
                             gpu::quant_per_token_fp8_fnuz(g.dense_act_tmp, g.pf_x_fp8, g.pf_x_fp8_s, M, 4096, st);
                             if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s,
                                                          lw.dn_fp8, lw.dn_fp8_s, g.dense_out, st) != 0) {
-                                gpu::gemm_bf16_nt(aql_->blas(r), M, H_DIM, 4096, g.dense_act_tmp, lw.dn_bf16, g.dense_out);
+                                throw std::runtime_error("gemm_fp8_scaled_nt (graph dense dn) failed");
                             }
                         }
                         pend_dense = true; pend_moe = false; pend_moe_down = false;
@@ -3905,6 +4268,10 @@ Json MiMoV2ModelPackage::runtime_info() const {
     j["num_layers"] = NUM_LAYERS;
     j["tp_size"] = 4;
     j["express_aql_program_ready"] = express_ready_;
+    j["loaded_from_lam_cache"] = loaded_from_lam_cache_;
+    j["weight_arena_bytes_per_gpu"] = static_cast<int64_t>(gpus_[0].weight_arena_bytes);
+    j["weight_load_sec"] = weight_load_sec_;
+    j["lam_disk_gbs"] = lam_disk_gbs_;
     if (aql_) {
         j["aql_profile_ms"] = aql_->profile_ms();
         Json maps = Json::array();

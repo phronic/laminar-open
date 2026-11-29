@@ -11,6 +11,7 @@
 #include "laminar/models/mimo_v2/mimo_model.hpp"
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
+#include "laminar/runtime/lam_cache.hpp"
 #include "laminar/server/http_server.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
@@ -628,6 +629,121 @@ void test_http_server_e2e() {
     std::printf("  [PASS] test_http_server_e2e (health, chat JSON, reasoning, tools, SSE, /tokenize, 400 validation, metrics)\n");
 }
 
+void test_lam_binary_cache_format() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / ("laminar_lam_test_" + std::to_string(::getpid()));
+    fs::create_directories(tmp_dir);
+
+    // 1. Build a 256B-aligned LamArenaLayout and synthetic arena payload (>2 MiB so multi-stride payload hashing is exercised!)
+    rt::LamArenaLayout layout;
+    const size_t idx_a = layout.add("embed_w", 1024 * 64 + 13);   // unaligned size -> next tensor must be 256B aligned
+    const size_t idx_b = layout.add("L0.wq_p", 1024 * 1024 * 2);  // 2 MiB
+    const size_t idx_c = layout.add("L47.w2_v14", 65536);
+    const size_t arena_bytes = layout.total_bytes();
+    assert((layout.entries()[idx_a].offset % rt::LAM_TENSOR_ALIGN) == 0);
+    assert((layout.entries()[idx_b].offset % rt::LAM_TENSOR_ALIGN) == 0);
+    assert((layout.entries()[idx_c].offset % rt::LAM_TENSOR_ALIGN) == 0);
+    assert((arena_bytes % rt::LAM_TENSOR_ALIGN) == 0);
+    assert(layout.entries()[idx_b].offset >= layout.entries()[idx_a].offset + layout.entries()[idx_a].nbytes);
+
+    std::vector<uint8_t> src_arena(arena_bytes, 0);
+    for (size_t i = 0; i < arena_bytes; ++i) {
+        src_arena[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+    }
+
+    // Verify incremental chunked LamPayloadHasher matches one-shot compute_lam_payload_sample_hash bit-for-bit!
+    const uint64_t oneshot_hash = rt::compute_lam_payload_sample_hash(src_arena.data(), src_arena.size());
+    rt::LamPayloadHasher chunk_hasher(src_arena.size());
+    const size_t step = 128 * 1024;  // 128 KiB chunks
+    for (size_t off = 0; off < src_arena.size(); off += step) {
+        size_t len = std::min(step, src_arena.size() - off);
+        chunk_hasher.update(off, src_arena.data() + off, len);
+    }
+    assert(chunk_hasher.finalize() == oneshot_hash);
+
+    // 2. Write .lam rank file & validate round-trip header + tensor table + O_DIRECT/buffered payload integrity
+    const uint64_t model_hash = 0xCAFEBABE12345678ULL;
+    const uint32_t flags = rt::LAM_FLAG_HAS_DFLASH;
+    fs::path lam_path = rt::lam_rank_file_path(tmp_dir.string(), model_hash, 4, 2);
+    rt::write_lam_file_host(lam_path, model_hash, 4, 2, flags, layout.entries(), src_arena.data(), src_arena.size());
+
+    rt::LamFileHeader hdr{};
+    std::vector<rt::LamTensorEntry> disk_entries;
+    std::string err;
+    assert(rt::read_and_validate_lam_header(lam_path, model_hash, 4, 2, flags, hdr, disk_entries, &err));
+    assert((hdr.payload_offset % rt::LAM_PAGE_ALIGN) == 0);
+    assert((hdr.payload_bytes % rt::LAM_PAGE_ALIGN) == 0);
+    assert(hdr.arena_bytes == arena_bytes);
+    assert(layout.matches(disk_entries, &err));
+
+    std::vector<uint8_t> dst_arena(arena_bytes, 0);
+    rt::LamReadStats stats{};
+    assert(rt::read_lam_payload_host(lam_path, hdr, dst_arena.data(), true, &stats, &err));
+    assert(std::memcmp(src_arena.data(), dst_arena.data(), arena_bytes) == 0);
+
+    // 3. Mismatch invalidation tests: wrong model_hash, wrong rank, wrong flags
+    assert(!rt::read_and_validate_lam_header(lam_path, model_hash ^ 1ULL, 4, 2, flags, hdr, disk_entries, &err));
+    assert(err.find("model_hash") != std::string::npos);
+    assert(!rt::read_and_validate_lam_header(lam_path, model_hash, 4, 1, flags, hdr, disk_entries, &err));
+    assert(err.find("rank") != std::string::npos);
+    assert(!rt::read_and_validate_lam_header(lam_path, model_hash, 4, 2, 0u, hdr, disk_entries, &err));
+    assert(err.find("flags") != std::string::npos);
+
+    // 4. Corruption detection: corrupt magic, corrupt version, corrupt header CRC, corrupt payload byte
+    {
+        fs::path bad_magic = tmp_dir / "bad_magic.lam";
+        fs::copy_file(lam_path, bad_magic, fs::copy_options::overwrite_existing);
+        FILE* f = std::fopen(bad_magic.c_str(), "r+b");
+        assert(f != nullptr);
+        char z = 'X';
+        std::fwrite(&z, 1, 1, f);
+        std::fclose(f);
+        assert(!rt::read_and_validate_lam_header(bad_magic, model_hash, 4, 2, flags, hdr, disk_entries, &err));
+        assert(err.find("magic") != std::string::npos);
+    }
+    {
+        fs::path bad_ver = tmp_dir / "bad_ver.lam";
+        fs::copy_file(lam_path, bad_ver, fs::copy_options::overwrite_existing);
+        FILE* f = std::fopen(bad_ver.c_str(), "r+b");
+        assert(f != nullptr);
+        uint32_t v99 = 99;
+        std::fseek(f, 8, SEEK_SET);
+        std::fwrite(&v99, sizeof(v99), 1, f);
+        std::fclose(f);
+        assert(!rt::read_and_validate_lam_header(bad_ver, model_hash, 4, 2, flags, hdr, disk_entries, &err));
+        assert(err.find("format_version") != std::string::npos);
+    }
+    {
+        fs::path bad_crc = tmp_dir / "bad_crc.lam";
+        fs::copy_file(lam_path, bad_crc, fs::copy_options::overwrite_existing);
+        FILE* f = std::fopen(bad_crc.c_str(), "r+b");
+        assert(f != nullptr);
+        char b = 'Z';
+        std::fseek(f, sizeof(rt::LamFileHeader) + 24, SEEK_SET);  // flip tensor name byte in table
+        std::fwrite(&b, 1, 1, f);
+        std::fclose(f);
+        assert(!rt::read_and_validate_lam_header(bad_crc, model_hash, 4, 2, flags, hdr, disk_entries, &err));
+        assert(err.find("header_crc64") != std::string::npos);
+    }
+    {
+        fs::path bad_pay = tmp_dir / "bad_payload.lam";
+        fs::copy_file(lam_path, bad_pay, fs::copy_options::overwrite_existing);
+        assert(rt::read_and_validate_lam_header(bad_pay, model_hash, 4, 2, flags, hdr, disk_entries, &err));
+        FILE* f = std::fopen(bad_pay.c_str(), "r+b");
+        assert(f != nullptr);
+        std::fseek(f, static_cast<long>(hdr.payload_offset + 1024 * 1024 + 8), SEEK_SET);
+        uint8_t flipped = static_cast<uint8_t>(src_arena[1024 * 1024 + 8] ^ 0xFF);
+        std::fwrite(&flipped, 1, 1, f);
+        std::fclose(f);
+        assert(!rt::read_lam_payload_host(bad_pay, hdr, dst_arena.data(), false, nullptr, &err));
+        assert(err.find("payload_hash") != std::string::npos);
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    std::printf("  [PASS] test_lam_binary_cache_format (4KiB align, round-trip, hash/magic/ver/CRC/payload invalidation)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -637,6 +753,7 @@ int main() {
     test_kv_and_sampler();
     test_hybrid_cpu_kv_and_tandem_state_and_swa();
     test_tokenizer_and_media();
+    test_lam_binary_cache_format();
     test_http_server_e2e();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
