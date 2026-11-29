@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "laminar/runtime/aql_runtime.hpp"
+
+#include <dlfcn.h>
+#include <filesystem>
+#include <stdexcept>
+
+namespace laminar::rt {
+
+namespace {
+
+void* must_dlopen(const std::string& path) {
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        throw std::runtime_error("dlopen(" + path + ") failed: " + std::string(dlerror()));
+    }
+    return h;
+}
+
+template <typename Fn>
+void must_dlsym(void* h, const char* sym, Fn& out) {
+    void* p = dlsym(h, sym);
+    if (!p) {
+        throw std::runtime_error(std::string("dlsym(") + sym + ") failed: " + std::string(dlerror()));
+    }
+    out = reinterpret_cast<Fn>(p);
+}
+
+}  // namespace
+
+AqlRuntime::~AqlRuntime() {
+    for (int g = 0; g < 4; ++g) {
+        (void)hipSetDevice(g);
+        if (fmha_v3_mod_[g]) (void)hipModuleUnload(fmha_v3_mod_[g]);
+        if (lt_ws_[g]) (void)hipFree(lt_ws_[g]);
+        if (blaslt_[g]) hipblasLtDestroy(blaslt_[g]);
+        if (blas_[g]) rocblas_destroy_handle(blas_[g]);
+        if (comm_streams_[g]) (void)hipStreamDestroy(comm_streams_[g]);
+        if (streams_[g]) (void)hipStreamDestroy(streams_[g]);
+    }
+}
+
+void AqlRuntime::init(const std::string& kernel_dir) {
+    if (initialized_) return;
+    namespace fs = std::filesystem;
+    fs::path dir(kernel_dir);
+
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 4) {
+        throw std::runtime_error("Laminar TP4 requires >= 4 AMD Instinct GPUs, found " + std::to_string(ndev));
+    }
+
+    // Initialize HIP contexts, streams, P2P access, and rocBLAS handles on all 4 GPUs
+    for (int g = 0; g < 4; ++g) {
+        (void)hipSetDevice(g);
+        (void)hipFree(nullptr);
+        (void)hipStreamCreate(&streams_[g]);
+        (void)hipStreamCreate(&comm_streams_[g]);
+        rocblas_create_handle(&blas_[g]);
+        rocblas_set_stream(blas_[g], streams_[g]);
+        hipblasLtCreate(&blaslt_[g]);
+        (void)hipMalloc(&lt_ws_[g], lt_ws_bytes_);
+        for (int p = 0; p < 4; ++p) {
+            if (p != g) (void)hipDeviceEnablePeerAccess(p, 0);
+        }
+    }
+
+    auto so = [&](const char* name) { return (dir / (std::string("liblaminar_") + name + ".so")).string(); };
+    auto elf = [&](const char* name) { return (dir / (std::string("laminar_") + name + ".elf")).string(); };
+
+    h_aql_ = must_dlopen(so("aql_switch"));
+    h_mq_ = must_dlopen(so("moear_qkv"));
+    h_va_ = must_dlopen(so("verify_attn"));
+    h_xo_ = must_dlopen(so("xgpu_o"));
+    h_dm_ = must_dlopen(so("dense_mlp"));
+    h_dh_ = must_dlopen(so("draft_head"));
+    h_dfm_ = must_dlopen(so("draft_mlp"));
+    h_moe_ = must_dlopen(so("tp4_moe"));
+    h_pfar_ = must_dlopen(so("prefill_ar"));
+    h_rkv_ = must_dlopen(so("rope_kv"));
+    h_pl_ = must_dlopen(so("persistent"));
+    must_dlsym(h_aql_, "full4g_init", fn_full4g_init_);
+    must_dlsym(h_aql_, "full4g_profile_ms", fn_full4g_profile_ms_);
+    must_dlsym(h_aql_, "full4g_get_ep4_ipc", fn_full4g_get_ep4_ipc_);
+    must_dlsym(h_aql_, "full4g_get_xcc_peer_map", fn_full4g_get_xcc_peer_map_);
+    must_dlsym(h_aql_, "full4g_reset_programs", fn_full4g_reset_);
+    must_dlsym(h_aql_, "full4g_add_op", fn_full4g_add_op_);
+    must_dlsym(h_aql_, "full4g_finalize_programs", fn_full4g_finalize_);
+    must_dlsym(h_aql_, "full4g_run_express_burst", fn_full4g_run_express_burst_);
+    must_dlsym(h_aql_, "full4g_update_op_karg", fn_full4g_update_op_karg_);
+    must_dlsym(h_aql_, "full4g_submit_bulk_async", fn_full4g_submit_bulk_async_);
+    must_dlsym(h_aql_, "full4g_bulk_done", fn_full4g_bulk_done_);
+    must_dlsym(h_aql_, "full4g_wait_bulk", fn_full4g_wait_bulk_);
+    must_dlsym(h_aql_, "full4g_run_tp4_ar_bf16", fn_full4g_run_tp4_ar_bf16_);
+
+    must_dlsym(h_mq_, "mimo_moear_qkv_ipc_bytes", fn_mq_ipc_);
+    must_dlsym(h_mq_, "mimo_moear_qkv_launch", fn_mq_launch_);
+    must_dlsym(h_va_, "mimo_verify_attn_launch", fn_va_launch_);
+    must_dlsym(h_va_, "mimo_swa128_prefill_launch", fn_swa_prefill_launch_);
+    must_dlsym(h_xo_, "mimo_xgpu_o_ipc_bytes", fn_xo_ipc_);
+    must_dlsym(h_xo_, "mimo_xgpu_o_launch", fn_xo_launch_);
+    must_dlsym(h_xo_, "mimo_xgpu_o_fc5120_launch", fn_fc5120_launch_);
+    must_dlsym(h_xo_, "mimo_draft_linear_k4096_bf16_launch", fn_linear_k4096_launch_);
+    must_dlsym(h_xo_, "mimo_draft_qkv_qk_norm_rope_kv_launch", fn_draft_qkv_launch_);
+    must_dlsym(h_dfm_, "mimo_draft_mlp_fp8_launch", fn_draft_mlp_launch_);
+    must_dlsym(h_dh_, "mimo_draft_head_launch", fn_draft_head_launch_);
+    must_dlsym(h_dm_, "mimo_dense_mlp_launch", fn_dm_launch_);
+    must_dlsym(h_dh_, "mimo_draft_head_ipc_bytes", fn_dh_ipc_);
+    must_dlsym(h_dh_, "mimo_draft_head_part_bytes", fn_dh_part_);
+    must_dlsym(h_dh_, "mimo_tv_i8_ipc_bytes", fn_tv_ipc_);
+    must_dlsym(h_moe_, "mimo_moe_v17_launch", fn_moe_v17_launch_);
+    must_dlsym(h_moe_, "mimo_moe_preshuffle_v16_pair", fn_moe_preshuffle_v16_);
+    must_dlsym(h_moe_, "mimo_moe_preshuffle_router", fn_moe_preshuffle_router_);
+    must_dlsym(h_pfar_, "mimo_prefill_ar_ipc_bytes", fn_pfar_ipc_);
+    must_dlsym(h_pfar_, "mimo_prefill_ar_launch", fn_pfar_launch_);
+    must_dlsym(h_rkv_, "mimo_rope_kv_launch", fn_rkv_launch_);
+    must_dlsym(h_pl_, "mimo_persistent_layer_launch", fn_pl_launch_);
+
+    // Load MI300 FMHA v3 ASM hd192x128 causal group .co onto all 4 GPUs (pure C++, 0 Python!)
+    fs::path fmha_co = dir.parent_path().parent_path() / "kernels" / "mimo" / "fmha_v3_hd192x128_causal_group.co";
+    if (!fs::exists(fmha_co)) fmha_co = dir / "fmha_v3_hd192x128_causal_group.co";
+    if (fs::exists(fmha_co)) {
+        bool all_ok = true;
+        for (int g = 0; g < 4; ++g) {
+            (void)hipSetDevice(g);
+            if (hipModuleLoad(&fmha_v3_mod_[g], fmha_co.c_str()) != hipSuccess ||
+                hipModuleGetFunction(&fmha_v3_fn_[g], fmha_v3_mod_[g],
+                                     "_ZN5aiter41fmha_fwd_hd192x128_bf16_causal_rtna_groupE") != hipSuccess) {
+                all_ok = false;
+                break;
+            }
+        }
+        (void)hipSetDevice(0);
+        fmha_v3_ready_ = all_ok;
+    }
+
+    std::string e_mq = elf("moear_qkv"), e_va = elf("verify_attn"), e_xo = elf("xgpu_o"),
+                e_dm = elf("dense_mlp"), e_pl = elf("persistent"), e_dfm = elf("draft_mlp"),
+                e_dh = elf("draft_head"), e_tp4 = elf("tp4_moe"), e_ep4 = elf("ep4_moe"),
+                e_xg = elf("xgmi"), e_gl = elf("aql_switch");
+    int rc = fn_full4g_init_(
+        e_mq.c_str(), e_va.c_str(), e_xo.c_str(), e_dm.c_str(), e_pl.c_str(),
+        e_dfm.c_str(), e_dh.c_str(), e_tp4.c_str(), e_ep4.c_str(), e_xg.c_str(), e_gl.c_str());
+    if (rc != 0) {
+        throw std::runtime_error("full4g_init failed with rc=" + std::to_string(rc));
+    }
+
+    profile_ms_ = fn_full4g_profile_ms_();
+    for (int g = 0; g < 4; ++g) {
+        fn_full4g_get_ep4_ipc_(g, &ep4_ipcs_[g]);
+        fn_full4g_get_xcc_peer_map_(g, xcc_maps_[g]);
+    }
+    initialized_ = true;
+}
+
+void AqlRuntime::reset_programs() { fn_full4g_reset_(); }
+
+void AqlRuntime::add_op(
+    int gpu, int kid, const void* arg_ptr, int arg_bytes,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg,
+    bool is_bulk, int cov5_off, bool barrier, int acq, int rel) {
+    int rc = fn_full4g_add_op_(
+        gpu, is_bulk ? 1 : 0, kid, arg_ptr, arg_bytes, cov5_off,
+        gx, gy, gz, wg, barrier ? 1 : 0, acq, rel);
+    if (rc != 0) {
+        throw std::runtime_error(
+            "full4g_add_op failed: gpu=" + std::to_string(gpu) +
+            " kid=" + std::to_string(kid) + " rc=" + std::to_string(rc));
+    }
+}
+
+void AqlRuntime::finalize_programs() {
+    int rc = fn_full4g_finalize_();
+    if (rc != 0) throw std::runtime_error("full4g_finalize_programs failed: rc=" + std::to_string(rc));
+}
+
+double AqlRuntime::run_express_burst(int n_steps) {
+    double ms = 0.0;
+    int rc = fn_full4g_run_express_burst_(n_steps, &ms);
+    if (rc != 0) throw std::runtime_error("full4g_run_express_burst failed: rc=" + std::to_string(rc));
+    return ms;
+}
+
+void AqlRuntime::update_op_karg(
+    int gpu, int op_idx, const void* arg_ptr, int arg_bytes,
+    bool is_bulk, int cov5_off) {
+    int rc = fn_full4g_update_op_karg_(gpu, is_bulk ? 1 : 0, op_idx, arg_ptr, arg_bytes, cov5_off);
+    if (rc != 0) {
+        throw std::runtime_error(
+            "full4g_update_op_karg failed: gpu=" + std::to_string(gpu) +
+            " op_idx=" + std::to_string(op_idx) + " rc=" + std::to_string(rc));
+    }
+}
+
+void AqlRuntime::submit_bulk_async() {
+    int rc = fn_full4g_submit_bulk_async_();
+    if (rc != 0) throw std::runtime_error("full4g_submit_bulk_async failed: rc=" + std::to_string(rc));
+}
+
+bool AqlRuntime::bulk_done() const {
+    return fn_full4g_bulk_done_() != 0;
+}
+
+void AqlRuntime::wait_bulk() {
+    int rc = fn_full4g_wait_bulk_();
+    if (rc != 0) throw std::runtime_error("full4g_wait_bulk failed: rc=" + std::to_string(rc));
+}
+
+int AqlRuntime::launch_tp4_ar_bf16(
+    int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
+    hipStream_t const streams[4]) const {
+    if (!initialized_ || !in_ptrs || !out_ptrs || M < 0) return -1;
+    if (M == 0) return 0;
+
+    hipStream_t const* sts = streams ? streams : streams_;
+    for (int g = 0; g < 4; ++g) {
+        if (!in_ptrs[g] || !out_ptrs[g]) return -1;
+        (void)hipSetDevice(g);
+        if (sts[g]) {
+            hipError_t e = hipStreamSynchronize(sts[g]);
+            if (e != hipSuccess) return -4;
+        }
+    }
+
+    uint64_t in_u64[4];
+    uint64_t out_u64[4];
+    for (int g = 0; g < 4; ++g) {
+        in_u64[g] = reinterpret_cast<uint64_t>(in_ptrs[g]);
+        out_u64[g] = reinterpret_cast<uint64_t>(out_ptrs[g]);
+    }
+    return fn_full4g_run_tp4_ar_bf16_(M, in_u64, out_u64);
+}
+
+int AqlRuntime::run_tp4_ar_bf16(
+    int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4]) const {
+    return launch_tp4_ar_bf16(M, in_ptrs, out_ptrs, streams_);
+}
+
+size_t AqlRuntime::moear_ipc_bytes() const { return fn_mq_ipc_(); }
+size_t AqlRuntime::xgpu_o_ipc_bytes() const { return fn_xo_ipc_(); }
+size_t AqlRuntime::draft_head_ipc_bytes() const { return fn_dh_ipc_(); }
+size_t AqlRuntime::draft_head_part_bytes() const { return fn_dh_part_(); }
+size_t AqlRuntime::tv_i8_ipc_bytes() const { return fn_tv_ipc_(); }
+size_t AqlRuntime::prefill_ar_ipc_bytes() const { return fn_pfar_ipc_(); }
+
+int AqlRuntime::launch_moear_qkv(const MoearQkvParams& p, hipStream_t s) const { return fn_mq_launch_(&p, s); }
+int AqlRuntime::launch_verify_attn(const VerifyAttnParams& p, hipStream_t s) const { return fn_va_launch_(&p, s); }
+int AqlRuntime::launch_swa128_prefill(const SwaPrefillParams& p, hipStream_t s) const { return fn_swa_prefill_launch_(&p, s); }
+int AqlRuntime::launch_xgpu_o(const XgpuOParams& p, hipStream_t s) const { return fn_xo_launch_(&p, s); }
+int AqlRuntime::launch_persistent_layer(const PersistentLayerParams& p, hipStream_t s) const { return fn_pl_launch_(&p, s); }
+int AqlRuntime::launch_fc5120(const XgpuOParams& p, hipStream_t s) const { return fn_fc5120_launch_(&p, s); }
+int AqlRuntime::launch_draft_linear_k4096(const void* x, const void* w_pack, void* out, int M, int N, hipStream_t s) const {
+    return fn_linear_k4096_launch_(x, w_pack, out, M, N, s);
+}
+int AqlRuntime::launch_draft_qkv_rope_kv(const DraftQkvArgs& a, hipStream_t s) const {
+    return fn_draft_qkv_launch_(
+        a.x, a.w_pack, a.q_weight, a.k_weight, a.cos_sin_cache,
+        a.positions, a.kv_loc, a.q_out, a.k_cache, a.v_cache,
+        a.head_buf, a.cnt, a.M, a.NHQ, a.NHK, a.rotary_dim, a.eps,
+        a.q_stride_tok, a.q_stride_head, a.k_stride_tok, a.k_stride_head,
+        a.v_stride_tok, a.v_stride_head, a.bf16_table, a.pos_i64, a.loc_i64, s);
+}
+int AqlRuntime::launch_draft_mlp_fp8(const DraftMlpFp8Params& p, hipStream_t s) const {
+    return fn_draft_mlp_launch_(&p, s);
+}
+int AqlRuntime::launch_draft_head(const DraftHeadParams& p, hipStream_t s) const {
+    return fn_draft_head_launch_(&p, s);
+}
+int AqlRuntime::launch_dense_mlp(const DenseMlpParams& p, hipStream_t s) const { return fn_dm_launch_(&p, s); }
+int AqlRuntime::launch_moe_v17(const V17MoeParams& p, hipStream_t s) const { return fn_moe_v17_launch_(&p, s); }
+int AqlRuntime::preshuffle_moe_v16_pair(
+    const void* w13, const void* s13, void* w13_v14,
+    const void* w2, const void* s2, void* w2_v14, int E_cnt, hipStream_t s) const {
+    return fn_moe_preshuffle_v16_(w13, s13, w13_v14, w2, s2, w2_v14, E_cnt, s);
+}
+int AqlRuntime::preshuffle_moe_router(const void* rw, void* rwp, hipStream_t s) const {
+    return fn_moe_preshuffle_router_(rw, rwp, s);
+}
+
+int AqlRuntime::launch_prefill_ar(const PrefillArParams& p, hipStream_t s) const {
+    return fn_pfar_launch_(&p, s);
+}
+
+int AqlRuntime::launch_rope_kv(
+    const void* qkv, const void* positions, const void* cos_sin_cache, const void* locations,
+    void* q_out, void* k_cache, void* v_cache,
+    int M, int num_q_heads, int num_kv_heads, int rotary_dim,
+    int64_t k_stride0, int64_t v_stride0, float v_scale, int cos_sin_bf16, hipStream_t s) const {
+    return fn_rkv_launch_(
+        qkv, positions, cos_sin_cache, locations, q_out, k_cache, v_cache,
+        M, num_q_heads, num_kv_heads, rotary_dim, k_stride0, v_stride0, v_scale, cos_sin_bf16, s);
+}
+
+namespace {
+struct FmhaP2 { uint32_t _p0, _p1; };
+struct FmhaP3 { uint32_t _p0, _p1, _p2; };
+struct __attribute__((packed)) FmhaV3GroupArgs {
+    void* ptr_o; FmhaP2 _p0;
+    const void* ptr_q; FmhaP2 _p1;
+    const void* ptr_k; FmhaP2 _p2;
+    const void* ptr_v; FmhaP2 _p3;
+    void* ptr_lse; FmhaP2 _p4;
+    float scalar; FmhaP3 _p5;
+    uint32_t s_seq_len; FmhaP3 _p6;
+    uint32_t s_Seqs; FmhaP3 _p7;
+    uint32_t s_Ts; FmhaP3 _p8;
+    uint32_t s_Hs; FmhaP3 _p9;
+    uint32_t s_Bs; FmhaP3 _p10;
+    uint32_t s_gqa; FmhaP3 _p11;
+    uint32_t s_k_Seqs; FmhaP3 _p12;
+    uint32_t s_k_Hs; FmhaP3 _p13;
+    uint32_t s_k_Bs; FmhaP3 _p14;
+    uint32_t s_opt; FmhaP3 _p15;
+    uint32_t s_lse; FmhaP3 _p16;
+    uint32_t s_kv_seq_len; FmhaP3 _p17;
+    uint32_t s_qk_head_dim; FmhaP3 _p18;
+    uint32_t s_v_head_dim; FmhaP3 _p19;
+    uint32_t s_q_head_num; FmhaP3 _p20;
+    uint32_t s_v_Seqs; FmhaP3 _p21;
+    uint32_t s_v_Hs; FmhaP3 _p22;
+    uint32_t s_v_Bs; FmhaP3 _p23;
+    uint32_t s_o_Seqs; FmhaP3 _p24;
+    uint32_t s_o_Hs; FmhaP3 _p25;
+    uint32_t s_o_Bs; FmhaP3 _p26;
+    const void* ptr_qseq; FmhaP2 _p27;
+    const void* ptr_kseq; FmhaP2 _p28;
+    uint32_t s_lse_Hs; FmhaP3 _p29;
+    const void* ptr_qseq_padding; FmhaP2 _p30;
+    const void* ptr_kseq_padding; FmhaP2 _p31;
+    const void* ptr_q_descale; FmhaP2 _p32;
+    const void* ptr_k_descale; FmhaP2 _p33;
+    const void* ptr_v_descale; FmhaP2 _p34;
+    uint32_t s_descale_q_Bs; FmhaP3 _p35;
+    uint32_t s_descale_q_Hs; FmhaP3 _p36;
+    uint32_t s_descale_k_Bs; FmhaP3 _p37;
+    uint32_t s_descale_k_Hs; FmhaP3 _p38;
+    uint32_t s_descale_v_Bs; FmhaP3 _p39;
+    uint32_t s_descale_v_Hs; FmhaP3 _p40;
+};
+}  // namespace
+
+int AqlRuntime::launch_fmha_v3_causal_group(
+    int gpu,
+    const void* q, const void* k, const void* v, void* out,
+    const int32_t* cu_seqlens_q, const int32_t* cu_seqlens_k,
+    int bs, int max_seqlen_q, int max_seqlen_k, int nq, int nkv,
+    float sm_scale, hipStream_t s) const {
+    if (!fmha_v3_ready_ || gpu < 0 || gpu >= 4 || !fmha_v3_fn_[gpu]) return -1;
+    constexpr uint32_t DQ = 192, DV = 128, TS_QO = 128;
+    FmhaV3GroupArgs a{};
+    a.ptr_o = out; a.ptr_q = q; a.ptr_k = k; a.ptr_v = v;
+    a.scalar = sm_scale;
+    a.s_seq_len = static_cast<uint32_t>(max_seqlen_q);
+    a.s_Seqs = static_cast<uint32_t>(nq) * DQ * 2;
+    a.s_Ts = TS_QO * a.s_Seqs;
+    a.s_Hs = DQ * 2;
+    a.s_gqa = static_cast<uint32_t>(nq / nkv);
+    a.s_k_Seqs = static_cast<uint32_t>(nkv) * DQ * 2;
+    a.s_k_Hs = DQ * 2;
+    a.s_opt = 0; a.s_lse = 0;
+    a.s_kv_seq_len = static_cast<uint32_t>(max_seqlen_k);
+    a.s_qk_head_dim = DQ; a.s_v_head_dim = DV; a.s_q_head_num = static_cast<uint32_t>(nq);
+    a.s_v_Seqs = static_cast<uint32_t>(nkv) * DV * 2;
+    a.s_v_Hs = DV * 2;
+    a.s_o_Seqs = static_cast<uint32_t>(nq) * DV * 2;
+    a.s_o_Hs = DV * 2;
+    a.ptr_qseq = cu_seqlens_q; a.ptr_kseq = cu_seqlens_k;
+    a.ptr_qseq_padding = cu_seqlens_q; a.ptr_kseq_padding = cu_seqlens_k;
+
+    size_t sz = sizeof(a);
+    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &a, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END};
+    uint32_t gdz = static_cast<uint32_t>((max_seqlen_q + static_cast<int>(TS_QO) - 1) / static_cast<int>(TS_QO));
+    return static_cast<int>(hipModuleLaunchKernel(
+        fmha_v3_fn_[gpu], static_cast<uint32_t>(nq), static_cast<uint32_t>(bs), gdz,
+        256, 1, 1, 0, s, nullptr, cfg));
+}
+
+int AqlRuntime::gemm_fp8_scaled_nt(
+    int gpu, int M, int N, int K,
+    const uint8_t* A_fp8, const float* scale_a,
+    const uint8_t* B_fp8, const float* scale_b,
+    uint16_t* C_bf16, hipStream_t s) const {
+    if (gpu < 0 || gpu >= 4 || !blaslt_[gpu] || M <= 0 || N <= 0 || K <= 0) return -1;
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+    hipblasLtMatmulPreference_t pref = nullptr;
+    hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+    hipblasLtMatmulMatrixScale_t sc_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+    float alpha = 1.0f, beta = 0.0f;
+    int rc = 0;
+    if (hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return -2;
+    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
+    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
+    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_b, sizeof(scale_b));
+    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_a, sizeof(scale_a));
+    hipblasLtMatrixLayoutCreate(&layA, HIP_R_8F_E4M3_FNUZ, K, N, K);
+    hipblasLtMatrixLayoutCreate(&layB, HIP_R_8F_E4M3_FNUZ, K, M, K);
+    hipblasLtMatrixLayoutCreate(&layC, HIP_R_16BF, N, M, N);
+    const uint64_t key = (static_cast<uint64_t>(M) << 36) ^ (static_cast<uint64_t>(N) << 18) ^ static_cast<uint64_t>(K);
+    auto it = lt_algo_cache_[gpu].find(key);
+    hipblasLtMatmulAlgo_t algo{};
+    bool have_algo = false;
+    if (it != lt_algo_cache_[gpu].end()) {
+        algo = it->second;
+        have_algo = true;
+    } else {
+        hipblasLtMatmulPreferenceCreate(&pref);
+        hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes_, sizeof(lt_ws_bytes_));
+        hipblasLtMatmulHeuristicResult_t heur[1];
+        int n_ret = 0;
+        auto st_h = hipblasLtMatmulAlgoGetHeuristic(blaslt_[gpu], desc, layA, layB, layC, layC, pref, 1, heur, &n_ret);
+        hipblasLtMatmulPreferenceDestroy(pref);
+        if (st_h == HIPBLAS_STATUS_SUCCESS && n_ret > 0) {
+            algo = heur[0].algo;
+            lt_algo_cache_[gpu].emplace(key, algo);
+            have_algo = true;
+        }
+    }
+    if (!have_algo) {
+        rc = -3;
+    } else {
+        auto st_m = hipblasLtMatmul(
+            blaslt_[gpu], desc, &alpha, B_fp8, layA, A_fp8, layB, &beta,
+            C_bf16, layC, C_bf16, layC, &algo, lt_ws_[gpu], lt_ws_bytes_, s);
+        if (st_m != HIPBLAS_STATUS_SUCCESS) rc = -4;
+    }
+    hipblasLtMatrixLayoutDestroy(layA);
+    hipblasLtMatrixLayoutDestroy(layB);
+    hipblasLtMatrixLayoutDestroy(layC);
+    hipblasLtMatmulDescDestroy(desc);
+    return rc;
+}
+
+}  // namespace laminar::rt

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <hip/hip_runtime.h>
+#include <rocblas/rocblas.h>
+
+namespace laminar::gpu {
+
+/// Pure HIP/rocBLAS GPU math primitives used across modular model packages
+/// (embeddings, RMSNorm, LayerNorm, RoPE, paged Full & SWA-sink attention,
+///  sigmoid+bias MoE router, SwiGLU/GELU, Conv1d/Conv3d, FP8/W8A16/INT8 weight packing,
+///  and 4-GPU P2P BF16 all-reduce).
+
+// Linear GEMM: C[M, N] = A[M, K] * B[N, K]^T  (all row-major BF16, FP32 accumulate via rocBLAS)
+void gemm_bf16_nt(
+    rocblas_handle handle,
+    int M, int N, int K,
+    const uint16_t* A, const uint16_t* B, uint16_t* C,
+    float alpha = 1.0f, float beta = 0.0f);
+
+// Linear GEMM with FP32 output: C[M, N] = A[M, K] * B[N, K]^T (row-major BF16 inputs -> FP32 output)
+void gemm_bf16_to_f32_nt(
+    rocblas_handle handle,
+    int M, int N, int K,
+    const uint16_t* A, const uint16_t* B, float* C);
+
+// Embedding lookup: out[M, H] = embed_w[ids[m]]
+void embed_lookup_bf16(
+    const int64_t* ids, const uint16_t* embed_w, uint16_t* out,
+    int M, int H, hipStream_t stream);
+
+// RMSNorm: out[M, D] = rmsnorm(x[M, D], w[D], eps)
+void rmsnorm_bf16(
+    const uint16_t* x, const uint16_t* w, uint16_t* out,
+    int M, int D, float eps, hipStream_t stream);
+
+// LayerNorm with optional bias: out[M, D] = layernorm(x[M, D], w[D], b[D], eps)
+void layernorm_bf16(
+    const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* out,
+    int M, int D, float eps, hipStream_t stream);
+
+// Elementwise helpers
+void add_bf16_inplace(uint16_t* dst, const uint16_t* src, size_t n, hipStream_t stream);
+void add_bias_bf16_inplace(uint16_t* dst, const uint16_t* bias, int M, int D, hipStream_t stream);
+void silu_mul_bf16(const uint16_t* gate_up, uint16_t* out, int M, int inter, hipStream_t stream);
+void gelu_bf16_inplace(uint16_t* x, size_t n, hipStream_t stream);
+void scale_bf16_inplace(uint16_t* x, float scale, size_t n, hipStream_t stream);
+
+// Exact MiMo paged causal Full & SWA-128 attention with optional learned attention_sink_bias
+// q: [total_q, nq, head_dim] BF16, k_cache: [kv_cap, nkv, head_dim] BF16, v_cache: [kv_cap, nkv, v_dim] BF16
+// out: [total_q, nq, v_dim] BF16
+void paged_attention_bf16(
+    const uint16_t* q,
+    const uint16_t* k_cache,
+    const uint16_t* v_cache,
+    const int32_t* kv_slots,       // flattened KV slots for all sequences in batch
+    const int32_t* kv_offsets,     // [bs + 1] start/end inside kv_slots
+    const int32_t* q_offsets,      // [bs + 1] start/end inside q / out
+    const uint16_t* sinks,         // optional [nq] BF16 attention_sink_bias (nullptr for Full attn)
+    uint16_t* out,
+    int bs, int nq, int nkv, int head_dim, int v_dim,
+    int sliding_window,            // <= 0 for full causal attention
+    float sm_scale,
+    hipStream_t stream,
+    int total_q = -1);             // Pass M directly to avoid host readback / stream sync!
+
+// Exact MiMo MoE router top-8 selection (sigmoid + e_score_correction_bias + normalized topk probs)
+// logits_f32: [M, E], bias_f32: [E] -> out_ids: [M, topk] int32, out_tw: [M, topk] fp32
+void mimo_router_topk(
+    const float* logits_f32, const float* bias_f32,
+    int32_t* out_ids, float* out_tw,
+    int M, int E, int topk, hipStream_t stream);
+
+// Build `[max_pos, rotary_dim]` BF16 `[cos, sin]` table on GPU
+void build_rope_cache_bf16(
+    uint16_t* out, int max_pos, int rotary_dim, double theta, hipStream_t stream);
+
+// DFlash context KV scatter (K-RMSNorm + rotary_dim=64 RoPE + V * 0.612 across 5 layers)
+void dflash_ctx_kv_scatter(
+    const uint16_t* flat_kv,             // [M, 5 * 2 * 2 * 128]
+    const uint16_t* const k_norm_w[5],   // 5 x [128] BF16
+    const uint16_t* cos_sin_swa,         // [max_pos, 64] BF16
+    const int64_t* positions,            // [M]
+    const int64_t* kv_locs,              // [M]
+    uint16_t* const k_caches[5],         // 5 x [kv_cap, 2, 128]
+    uint16_t* const v_caches[5],         // 5 x [kv_cap, 2, 128]
+    int64_t k_stride_tok, int64_t v_stride_tok,
+    int M, float eps, float v_scale, hipStream_t stream);
+
+// Copy `[M, H]` into slot `slot_idx` of `[M, 5*H]` aux concat buffer
+void capture_aux_slot(
+    const uint16_t* resid, uint16_t* aux_cat, int slot_idx, int M, int H, hipStream_t stream);
+
+// GPU weight packing kernels (fast, zero-CPU-bottleneck weight conversion at model load!)
+// 1. E4M3FN -> E4M3FNUZ + 2x scale
+void convert_e4m3fn_to_fnuz(const uint8_t* src, uint8_t* dst, size_t n, hipStream_t stream);
+void scale_f32(const float* src, float* dst, float mult, size_t n, hipStream_t stream);
+// 2. Dequant block-128 FP8 E4M3FNUZ [N, K] + scale [ceil(N/128), ceil(K/128)] -> BF16 [N, K]
+void dequant_fp8_blk128_to_bf16(
+    const uint8_t* w_fnuz, const float* s_2x, uint16_t* out_bf16,
+    int N, int K, hipStream_t stream);
+// 3. Pack FP8 QKV [N, 4096] -> [N/16, 32, 2, 4, 16, 16]
+void pack_fp8_qkv_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
+// 4. Pack FP8 Dense Linear [N, K] -> [N/16, K/128, 2, 4, 16, 2, 2, 4]
+void pack_fp8_dense_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
+// 5. Pack BF16 MFMA [N, K] -> [N/16, K/64, 2, 4, 16, 8]
+void pack_bf16_mfma_gpu(const uint16_t* src, uint16_t* dst, int N, int K, hipStream_t stream);
+// 6. Quantize & pack BF16 o_proj [N, K] -> blk128 INT8 w_pack + bf16 s_pack
+void pack_o_proj_w8a16_gpu(const uint16_t* w_bf16, int8_t* w_pack, uint16_t* s_pack, int N, int K, hipStream_t stream);
+// 7. Quantize & pack DFlash gate_up [2*I, 4096] -> interleaved blk128 INT8 + packed u32 scales
+void pack_draft_gu_w128_gpu(const uint16_t* w13_bf16, int8_t* w_pack, uint32_t* s_pack, int I_loc, hipStream_t stream);
+// 8. Quantize & pack DFlash down [4096, I] -> blk128 INT8 + bf16 scales
+void pack_draft_down_w128_gpu(const uint16_t* w2_bf16, int8_t* w_pack, uint16_t* s_pack, int I_loc, hipStream_t stream);
+// 9. Quantize & pack LM-head shard [nvalid, 4096] -> shared INT8 pack + f32 scale + VocabMeta16 [n_pad, 4]
+void pack_lm_head_i8_meta_gpu(
+    const uint16_t* w_bf16, uint8_t* w_pack, float* w_scale, float* tv_meta,
+    int nvalid, int nvb, hipStream_t stream);
+// 10. Pack BF16 LM-head shard [nvalid, 4096] -> [nvb, 4, 128(NK32), 2, 64, 16B] for exact BF16 MFMA LM-head (~72 us!)
+void pack_lm_head_bf16_gpu(const uint16_t* w_bf16, uint16_t* w_pack, int nvalid, int nvb, hipStream_t stream);
+// 11. Per-row FP8 E4M3FNUZ dynamic quantization: x_bf16[M, K] -> x_fp8[M, K] + scale_f32[M]
+void quant_per_token_fp8_fnuz(
+    const uint16_t* x_bf16, uint8_t* x_fp8, float* scale_f32,
+    int M, int K, hipStream_t stream);
+// 12. Requant block-128 FP8 E4M3FNUZ [N, K] + s_blk[ceil(N/128), K/128] -> per-row FP8 E4M3FNUZ [N, K] + s_row[N]
+void requant_fp8_blk128_to_per_row(
+    const uint8_t* w_blk, const float* s_blk, uint8_t* w_row, float* s_row,
+    int N, int K, hipStream_t stream);
+// 13. Batched DFlash QK-RMSNorm + RoPE(rotary_dim=64) + KV cache scatter for arbitrary M (bs=1..64 -> M=8..512!)
+void dflash_qkv_norm_rope_kv(
+    const uint16_t* qkv,          // [M, (nq + 2*nkv) * 128] BF16
+    const uint16_t* q_norm_w,     // [128]
+    const uint16_t* k_norm_w,     // [128]
+    const uint16_t* cos_sin_swa,  // [max_pos, 64]
+    const int64_t* positions,     // [M]
+    const int64_t* kv_locs,       // [M]
+    uint16_t* q_out,              // [M, nq * 128]
+    uint16_t* k_cache,            // [kv_cap, nkv, 128]
+    uint16_t* v_cache,            // [kv_cap, nkv, 128]
+    int M, int nq, int nkv, float eps, float v_scale, hipStream_t stream);
+// 14. Fast GPU-side greedy verify chain walk for batched DFlash (B requests x 8 slots)
+void batch_greedy_verify_advance_gpu(
+    const int64_t* pred_ids, const int32_t* draft_cands, const uint8_t* has_draft,
+    const int32_t* old_prefs, const int32_t* kv_slot_table, int slot_stride,
+    int32_t* out_acc_lens, int32_t* out_tokens, int32_t* out_bonus,
+    int32_t* out_new_prefs, int64_t* out_ctx_pos, int64_t* out_ctx_loc,
+    int B, hipStream_t stream);
+// 15. Fast GPU KV gather from fragmented paged slots into contiguous [total_kv, nkv, D] buffer
+//     (lets FMHA v3 ASM & banded SWA-128 MFMA run at full 52K+ tok/s even after Radix LRU eviction!)
+void gather_kv_contiguous_bf16(
+    const uint16_t* k_cache, const uint16_t* v_cache,
+    const int32_t* kv_slots,
+    uint16_t* k_contig, uint16_t* v_contig,
+    int total_kv, int nkv, int head_dim, int v_dim,
+    hipStream_t stream);
+// 16. GPU-side per-shard Top-K (K=64) + exact full-shard (max, sum_exp) + draft-token logit extraction
+//     Eliminates 300 MB PCIe D2H logits copy on non-greedy batched DFlash (bs=1..64: 360ms -> ~36ms, 10x faster!).
+void shard_topk64_lse_f32(
+    const float* logits_shard,    // [M, shard_rows] FP32
+    const float* inv_temps,       // [M] FP32 (1.0f / max(temp, 1e-5f))
+    const int32_t* draft_toks,    // [M] global token ID to probe (-1 if none)
+    int shard_offset,             // rank * shard_rows
+    int shard_rows,
+    int M,
+    float* out_vals,              // [M, 64] FP32 scaled top-64 logits (val * inv_t), sorted desc
+    int32_t* out_ids,             // [M, 64] global token IDs
+    float* out_stats,             // [M, 4]: [shard_max, shard_sum_exp, draft_scaled_logit, has_draft]
+    hipStream_t stream);
+// 17. Fast GPU TopK-8 MoE down-slot reduction [M, 8, H] -> [M, H] (for persistent_layer_m8/m16 final layer L47!)
+void moe_topk8_reduce_bf16(
+    const uint16_t* down, const int32_t* ids, uint16_t* out,
+    int M, int H, hipStream_t stream);
+// 18. Ultra-fast GPU per-shard argmax on [M, shard_rows] FP32 or BF16 logits (~25 us @ M=512!)
+void shard_argmax_f32(
+    const float* logits_shard, int shard_offset, int shard_rows, int M,
+    float* out_vals, int32_t* out_ids, hipStream_t stream);
+void shard_argmax_bf16(
+    const uint16_t* logits_shard, int shard_offset, int shard_rows, int M,
+    float* out_vals, int32_t* out_ids, hipStream_t stream);
+
+// Vision & Audio multimodal GPU helpers
+void vision_conv3d_patch_embed(
+    const float* flat_patches, const uint16_t* weight, uint16_t* out,
+    int N_patches, int patch_dim, int embed_dim, rocblas_handle handle, hipStream_t stream);
+void vision_rope_and_attn(
+    const uint16_t* qkv, const float* cos_tab, const float* sin_tab,
+    const uint16_t* sinks, uint16_t* out,
+    int seq_len, int n_heads, int n_kv, int head_dim, int window_size, bool full_attn,
+    hipStream_t stream);
+void vision_permute_merge_units(
+    const uint16_t* in, uint16_t* out, const int32_t* index,
+    int num_groups, int unit_size, int dim, hipStream_t stream);
+void conv1d_bf16(
+    const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* out,
+    int L_in, int C_in, int C_out, int K, int stride, int pad, bool apply_gelu, hipStream_t stream);
+void audio_attn_bf16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v,
+    const float* cos_tab, const float* sin_tab, uint16_t* out,
+    int B, int L, int n_heads, int head_dim, int window_size, bool causal, hipStream_t stream);
+void rvq_encode_step(
+    float* residual, const float* codebook, int32_t* out_codes,
+    int T, int dim, int bins, hipStream_t stream);
+
+// 4-GPU P2P BF16 All-Reduce (sums 4 rank buffers on GPU0 and broadcasts back via xGMI P2P!)
+void tp4_p2p_allreduce_bf16(
+    uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]);
+
+// Fast 1-launch GPU flag-only IPC reset (~12 us vs ~5 ms for 280MB hipMemsetAsync!)
+// Clears ONLY the small flag tails in mq_ipc_buf, xo_ipc_buf (legacy+HI), dh_ipc_buf,
+// plus ctl/tag/rdy/done_cnt/pflags buffers, and sets mq_ctl[0]=xo_ctl[0]=dh_ctl[0]=1.
+void reset_ipc_flags_fast(
+    uint8_t* mq_ipc, uint8_t* xo_ipc, uint8_t* dh_ipc, size_t dh_ipc_bytes,
+    void* dh_part, size_t dh_part_bytes,
+    uint32_t* mq_ctl, uint32_t* xo_ctl, uint32_t* dh_ctl,
+    uint32_t* mq_ch_ready, uint32_t* xo_ss_tag,
+    uint32_t* xo_router_flags, uint32_t* xo_qkv_cnt,
+    uint32_t* dfm_rdy_x, uint32_t* dfm_rdy_inter, uint32_t* dfm_rdy_a,
+    uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32,
+    hipStream_t stream);
+
+}  // namespace laminar::gpu

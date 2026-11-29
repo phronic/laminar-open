@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace laminar {
+
+/// Native C++20 Byte-Level BPE tokenizer reading HuggingFace `tokenizer.json` directly.
+/// Supports:
+/// - Special / added tokens (longest-match splitting before pre-tokenization)
+/// - Exact GPT-2 / Qwen2 / MiMo byte-to-unicode table
+/// - Exact Qwen2 / MiMo Unicode-aware pre-tokenizer splitting (contractions, letters, single digits, punctuation, whitespace/newlines)
+/// - Exact rank-ordered BPE pair merges + UTF-8 byte decoding
+class BpeTokenizer {
+public:
+    BpeTokenizer() = default;
+
+    /// Load vocabulary, merges, and added/special tokens from HuggingFace `tokenizer.json`.
+    void load_from_file(const std::string& tokenizer_json_path);
+
+    /// Encode UTF-8 text into token IDs (recognizes added/special tokens like `<|im_start|>`, `<think>`, `<tool_call>`).
+    std::vector<int32_t> encode(std::string_view text) const;
+
+    /// Decode token IDs back to UTF-8 text.
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special_tokens = true) const;
+
+    /// Look up exact token ID by string (-1 if absent).
+    int32_t token_to_id(std::string_view token) const;
+
+    /// Look up token string by ID (empty if out of range).
+    std::string id_to_token(int32_t id) const;
+
+    size_t vocab_size() const { return id_to_piece_.size(); }
+
+private:
+    struct AddedToken {
+        std::string content;
+        int32_t id = -1;
+        bool special = false;
+    };
+
+    void init_byte_tables();
+    std::vector<std::string> pretokenize(std::string_view text) const;
+    void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const;
+
+    std::unordered_map<std::string, int32_t> piece_to_id_;
+    std::vector<std::string> id_to_piece_;
+    std::vector<std::string> id_to_raw_bytes_;           // Pre-decoded byte-level UTF-8 per token ID (O(1) decode!)
+    std::vector<uint8_t> id_is_special_;                 // Dense bool lookup table (avoids hash set per token!)
+    std::unordered_map<uint64_t, int32_t> merge_ranks_;  // (id_a << 32) | id_b -> rank
+    std::unordered_map<uint64_t, int32_t> merge_result_; // (id_a << 32) | id_b -> merged_id
+    std::vector<AddedToken> added_tokens_;               // Sorted longest-first for greedy matching
+    std::unordered_set<int32_t> special_ids_;
+    std::unordered_map<int32_t, std::string> added_id_to_text_;
+
+    // ByteLevel GPT-2/Qwen2 reversible byte <-> UTF-8 string mappings
+    std::string byte_to_utf8_[256];
+    std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+};
+
+}  // namespace laminar

@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+namespace laminar {
+
+struct LaminarConfig {
+    std::string model_path;
+    std::string served_model_name;
+    std::string dflash_path;
+    std::string audio_tokenizer_path;
+    std::string kernel_dir;  // Directory holding built .so & .elf modules (defaults to <exe_dir>/kernels)
+    int tp_size = 4;
+    std::string arch = "gfx942";
+    int max_seq_len = 32768;
+    int max_num_seqs = 64;
+    int kv_pool_tokens = 65536;
+    int kv_page_size = 16;                // Page granularity for shared CPU KV prefix cache
+    int64_t cpu_kv_cache_mb = 4096;       // Overlapped pinned host RAM KV prefix cache in MiB (0 = disabled)
+    std::string hicache_write_policy = "write_through_selective";  // write_through | write_through_selective | write_back
+    int hicache_write_through_threshold = 2;                       // Hit count threshold for selective write-through
+    int state_pool_slots = 64;            // GPU state cache slots for hybrid recurrent/linear models
+    int64_t cpu_state_cache_mb = 512;     // Overlapped pinned host RAM state cache in MiB (0 = disabled)
+    bool enable_prefix_cache = true;
+    int prefill_chunk_size = 16384;
+    int prefill_slice_layers = 8;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
+    int spec_burst_steps = 4;
+    bool enable_dflash = true;
+    bool enable_multimodal = true;
+    bool enable_vision = true;
+    bool enable_audio = true;
+    std::string host = "0.0.0.0";
+    int port = 8080;
+    int http_threads = 16;
+    std::string api_key;
+
+    std::string resolved_model_name() const {
+        if (!served_model_name.empty()) return served_model_name;
+        namespace fs = std::filesystem;
+        fs::path p(model_path);
+        if (p.filename().empty()) p = p.parent_path();
+        return p.filename().string();
+    }
+
+    std::string resolved_dflash_path() const {
+        if (!enable_dflash) return "";
+        namespace fs = std::filesystem;
+        fs::path p = dflash_path.empty() ? (fs::path(model_path) / "dflash") : fs::path(dflash_path);
+        return fs::exists(p / "dflash_draft_model.safetensors") ? p.string() : "";
+    }
+
+    std::string resolved_audio_tokenizer_path() const {
+        if (!enable_multimodal || !enable_audio) return "";
+        namespace fs = std::filesystem;
+        fs::path p = audio_tokenizer_path.empty()
+                         ? (fs::path(model_path) / "audio_tokenizer")
+                         : fs::path(audio_tokenizer_path);
+        return fs::exists(p / "model.safetensors") ? p.string() : "";
+    }
+};
+
+}  // namespace laminar

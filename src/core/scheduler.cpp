@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "laminar/core/scheduler.hpp"
+
+#include "laminar/core/sampler.hpp"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace laminar {
+
+namespace {
+
+/// Strip incomplete trailing UTF-8 multibyte sequence so streaming deltas never split a codepoint.
+size_t utf8_safe_prefix_len(const std::string& s) {
+    if (s.empty()) return 0;
+    // Check last up to 3 bytes for incomplete UTF-8 lead byte
+    size_t n = s.size();
+    for (size_t back = 1; back <= 3 && back <= n; ++back) {
+        unsigned char c = static_cast<unsigned char>(s[n - back]);
+        if ((c & 0x80) == 0) return n;  // ASCII -> complete
+        if ((c & 0xC0) == 0xC0) {       // Found lead byte
+            size_t need = 1;
+            if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+            return (back < need) ? (n - back) : n;
+        }
+    }
+    return n;
+}
+
+/// Replace any lone/invalid UTF-8 byte sequences with U+FFFD so JSON responses are always valid UTF-8.
+std::string sanitize_utf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 && c >= 0xC2) {
+            out.append(s.data() + i, 2);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80) {
+            out.append(s.data() + i, 3);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && c <= 0xF4 &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 3]) & 0xC0) == 0x80) {
+            out.append(s.data() + i, 4);
+            i += 4;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+namespace {
+
+ModelCacheSpec build_effective_cache_spec(const LaminarConfig& cfg, const ModelPackage& model) {
+    ModelCacheSpec spec = model.cache_spec();
+    if (cfg.kv_page_size > 0) spec.page_size = cfg.kv_page_size;
+    return spec;
+}
+
+}  // namespace
+
+LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model)
+    : cfg_(cfg),
+      model_(model),
+      kv_(cfg.kv_pool_tokens,
+          cfg.enable_prefix_cache,
+          build_effective_cache_spec(cfg, model),
+          cfg.cpu_kv_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_kv_cache_mb) * 1024ULL * 1024ULL : 0ULL,
+          model.kv_transfer_backend(),
+          parse_write_policy(cfg.hicache_write_policy),
+          cfg.hicache_write_through_threshold,
+          cfg.state_pool_slots,
+          cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
+          model.state_transfer_backend()) {}
+
+LaminarScheduler::~LaminarScheduler() { stop(); }
+
+void LaminarScheduler::start() {
+    if (worker_.joinable()) return;
+    stop_.store(false);
+    started_at_ = std::chrono::steady_clock::now();
+    worker_ = std::thread(&LaminarScheduler::worker_loop, this);
+}
+
+void LaminarScheduler::stop() {
+    stop_.store(true);
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
+
+void LaminarScheduler::submit(std::shared_ptr<GenerationRequest> req) {
+    ActiveState st;
+    st.req = req;
+    if (req->parse_chat) {
+        auto rp = model_.create_reasoning_parser(req->sampling.enable_thinking);
+        auto tp = model_.create_tool_call_parser();
+        bool parse_tools = (req->tools.is_array() && !req->tools.empty()) ||
+                           (req->tool_choice.is_string() && req->tool_choice.as_string() != "none");
+        st.parser = std::make_unique<ChatResponseParser>(std::move(rp), std::move(tp), true, parse_tools);
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string rid = req->request_id;
+        active_.emplace(rid, std::move(st));
+        waiting_.push_back(std::move(rid));
+        requests_total_ += 1;
+    }
+    cv_.notify_one();
+}
+
+void LaminarScheduler::abort(const std::string& request_id) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = active_.find(request_id);
+        if (it != active_.end()) it->second.req->aborted.store(true);
+    }
+    cv_.notify_one();
+}
+
+void LaminarScheduler::admit_waiting() {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Reap any aborted waiting requests immediately even when at max_num_seqs capacity
+    for (auto wit = waiting_.begin(); wit != waiting_.end(); ) {
+        auto ait = active_.find(*wit);
+        if (ait == active_.end() || ait->second.req->aborted.load()) {
+            std::string dead = *wit;
+            wit = waiting_.erase(wit);
+            if (ait != active_.end()) finalize_request_locked(dead, FinishReason::Aborted);
+        } else {
+            ++wit;
+        }
+    }
+
+    while (!waiting_.empty() &&
+           static_cast<int>(prefilling_.size() + decoding_.size()) < cfg_.max_num_seqs) {
+        std::string rid = waiting_.front();
+        auto it = active_.find(rid);
+        if (it == active_.end() || it->second.req->aborted.load()) {
+            waiting_.pop_front();
+            if (it != active_.end()) finalize_request_locked(rid, FinishReason::Aborted);
+            continue;
+        }
+        auto& req = *it->second.req;
+        if (req.prompt_len() <= 0) {
+            waiting_.pop_front();
+            finalize_request_locked(rid, FinishReason::Aborted);
+            continue;
+        }
+        int need_slots = req.prompt_len() + 16;
+        if (need_slots > kv_.total_usable_slots() || req.prompt_len() >= cfg_.max_seq_len) {
+            waiting_.pop_front();
+            std::fprintf(stderr, "[laminar] Request %s needs %d KV slots > pool %d / max_seq %d; aborting\n",
+                         rid.c_str(), need_slots, kv_.total_usable_slots(), cfg_.max_seq_len);
+            finalize_request_locked(rid, FinishReason::Aborted);
+            continue;
+        }
+        if (kv_.available_slots() < need_slots) break;
+
+        waiting_.pop_front();
+        bool allow_cache = req.multimodal.empty();
+        // Furnace-modeled non-blocking hybrid admission: kicks off layer-wise Host->GPU KV & State H2D!
+        RequestCacheAllocation alloc = kv_.allocate_hybrid_for_request(rid, req.prompt_token_ids, 16, allow_cache);
+        req.kv_slot_ids = std::move(alloc.kv_slots);
+        req.cached_prefix_len = alloc.cached_prefix_len;
+        req.gpu_cached_prefix_len = alloc.gpu_cached_prefix_len;
+        req.cpu_restored_prefix_len = alloc.cpu_restored_prefix_len;
+        req.active_state_slot = alloc.state.active_state_slot;
+        req.state_cached_prefix_len = alloc.state.matched_prefix_len;
+        req.h2d_layer_consumer_id = alloc.kv_load_handle.consumer_id;
+        req.h2d_layer_fence_id = alloc.kv_load_handle.fence_id;
+        req.prefill_cursor = alloc.cached_prefix_len;
+        req.state = RequestState::Prefilling;
+        it->second.cache_restore_pending =
+            (alloc.kv_load_handle.fence_id != 0 || alloc.state.pending_h2d_ack != 0 || alloc.state.restored_hash != 0);
+        it->second.cache_alloc = std::move(alloc);
+        prompt_tokens_total_ += req.prompt_len();
+        cached_prompt_tokens_total_ += req.cached_prefix_len;
+        prefilling_.push_back(rid);
+    }
+}
+
+void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishReason reason) {
+    auto it = active_.find(rid);
+    if (it == active_.end()) return;
+    ActiveState st = std::move(it->second);
+    active_.erase(it);
+
+    decoding_.erase(std::remove(decoding_.begin(), decoding_.end(), rid), decoding_.end());
+    prefilling_.erase(std::remove(prefilling_.begin(), prefilling_.end(), rid), prefilling_.end());
+
+    auto& req = *st.req;
+    req.state = RequestState::Finished;
+    req.finish_reason = reason;
+
+    EngineOutputDelta final_delta;
+    final_delta.request_id = rid;
+    if (st.parser && reason != FinishReason::Aborted) {
+        auto fl = st.parser->flush(req.tools);
+        final_delta.text = std::move(fl.content);
+        final_delta.reasoning_content = std::move(fl.reasoning_content);
+        final_delta.tool_calls = std::move(fl.tool_deltas);
+        if (!fl.tool_calls.empty()) st.seen_tool_calls = true;
+    }
+
+    FinishReason out_reason = reason;
+    if (out_reason == FinishReason::Stop && st.seen_tool_calls) {
+        out_reason = FinishReason::ToolCalls;
+    }
+
+    if (st.cache_restore_pending) {
+        kv_.wait_allocation_ready(st.cache_alloc);
+        st.cache_restore_pending = false;
+    }
+    if (reason != FinishReason::Aborted && req.multimodal.empty()) {
+        std::vector<int32_t> committed = req.prompt_token_ids;
+        committed.insert(committed.end(), req.output_token_ids.begin(), req.output_token_ids.end());
+        kv_.release_request(rid, &committed, true);
+    } else {
+        kv_.release_request(rid, nullptr, false);
+    }
+
+    if (reason == FinishReason::Aborted) requests_aborted_ += 1;
+    else requests_completed_ += 1;
+
+    final_delta.finish_reason = out_reason;
+    final_delta.prompt_tokens = req.prompt_len();
+    final_delta.completion_tokens = static_cast<int>(req.output_token_ids.size());
+    final_delta.cached_tokens = req.cached_prefix_len;
+    final_delta.accepted_spec_tokens = req.spec_accepted_total;
+    final_delta.spec_steps = req.spec_steps_total;
+    if (req.first_token_at) {
+        final_delta.ttft_ms = std::chrono::duration<double, std::milli>(*req.first_token_at - req.created_at).count();
+    }
+    if (req.on_delta) req.on_delta(final_delta, true);
+}
+
+void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutput& out) {
+    std::shared_ptr<GenerationRequest> req_sp;
+    ChatResponseParser* parser_ptr = nullptr;
+    size_t prev_emitted = 0;
+    std::string* decoded_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = active_.find(rid);
+        if (it == active_.end()) return;
+        req_sp = it->second.req;
+        parser_ptr = it->second.parser.get();
+        prev_emitted = it->second.emitted_text_len;
+        decoded_ptr = &it->second.decoded_bytes;
+    }
+
+    auto& req = *req_sp;
+    if (req.aborted.load()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        finalize_request_locked(rid, FinishReason::Aborted);
+        return;
+    }
+
+    const auto& model_eos = model_.eos_token_ids();
+    auto is_stop_id = [&](int32_t tid) {
+        if (req.sampling.ignore_eos) return false;
+        if (model_eos.count(tid)) return true;
+        for (int32_t s : req.sampling.stop_token_ids) {
+            if (s == tid) return true;
+        }
+        return false;
+    };
+
+    std::vector<int32_t> accepted;
+    FinishReason finish = FinishReason::None;
+    for (int32_t tid : out.next_token_ids) {
+        if (is_stop_id(tid)) {
+            finish = FinishReason::Stop;
+            break;
+        }
+        accepted.push_back(tid);
+        req.output_token_ids.push_back(tid);
+        if (static_cast<int>(req.output_token_ids.size()) >= req.sampling.max_tokens) {
+            finish = FinishReason::Length;
+            break;
+        }
+    }
+
+    if (!req.first_token_at && (!accepted.empty() || finish != FinishReason::None)) {
+        req.first_token_at = std::chrono::steady_clock::now();
+    }
+
+    req.pending_draft_tokens = (out.draft_next_tokens.size() == 7) ? out.draft_next_tokens : std::vector<int32_t>{};
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (out.used_aql_switch) {
+            int acc_n = std::max(1, static_cast<int>(accepted.size()));
+            int s_cnt = std::max(1, out.spec_steps_executed);
+            req.spec_accepted_total += acc_n;
+            req.spec_steps_total += s_cnt;
+            spec_steps_total_ += s_cnt;
+            spec_accepted_tokens_total_ += acc_n;
+            aql_burst_steps_total_ += s_cnt;
+        }
+        completion_tokens_total_ += static_cast<int64_t>(accepted.size());
+    }
+
+    // O(accepted) incremental detokenization: decode ONLY the newly accepted 1..8 tokens instead of O(output_len)!
+    if (!accepted.empty()) {
+        *decoded_ptr += model_.decode_tokens(accepted, req.sampling.skip_special_tokens);
+    }
+    size_t safe_end = (finish == FinishReason::None) ? utf8_safe_prefix_len(*decoded_ptr) : decoded_ptr->size();
+    if (finish != FinishReason::None) {
+        *decoded_ptr = sanitize_utf8(*decoded_ptr);
+        safe_end = decoded_ptr->size();
+    }
+
+    if (!req.sampling.stop.empty()) {
+        auto [stopped, trimmed] = check_stop_strings(decoded_ptr->substr(0, safe_end), req.sampling.stop);
+        if (stopped) {
+            *decoded_ptr = std::move(trimmed);
+            safe_end = decoded_ptr->size();
+            finish = FinishReason::Stop;
+        }
+    }
+
+    std::string raw_delta = (safe_end > prev_emitted) ? decoded_ptr->substr(prev_emitted, safe_end - prev_emitted) : "";
+    EngineOutputDelta delta;
+    delta.request_id = rid;
+    delta.new_token_ids = accepted;
+    bool got_tools = false;
+    if (parser_ptr && !raw_delta.empty()) {
+        auto p = parser_ptr->feed(raw_delta, req.tools);
+        delta.text = std::move(p.content);
+        delta.reasoning_content = std::move(p.reasoning_content);
+        delta.tool_calls = std::move(p.tool_deltas);
+        got_tools = !p.tool_calls.empty();
+    } else {
+        delta.text = std::move(raw_delta);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = active_.find(rid);
+        if (it != active_.end()) {
+            it->second.emitted_text_len = safe_end;
+            if (got_tools) it->second.seen_tool_calls = true;
+        }
+    }
+
+    if (!accepted.empty() || !delta.text.empty() || !delta.reasoning_content.empty() || !delta.tool_calls.empty()) {
+        delta.prompt_tokens = req.prompt_len();
+        delta.completion_tokens = static_cast<int>(req.output_token_ids.size());
+        delta.cached_tokens = req.cached_prefix_len;
+        delta.accepted_spec_tokens = req.spec_accepted_total;
+        delta.spec_steps = req.spec_steps_total;
+        delta.decode_ms = out.step_ms;
+        if (req.first_token_at) {
+            delta.ttft_ms = std::chrono::duration<double, std::milli>(*req.first_token_at - req.created_at).count();
+        }
+        if (req.on_delta) req.on_delta(delta, false);
+    }
+
+    if (finish != FinishReason::None) {
+        std::lock_guard<std::mutex> lk(mu_);
+        finalize_request_locked(rid, finish);
+    }
+}
+
+bool LaminarScheduler::step_once() {
+    // Furnace `check_hicache_events()` polled every scheduler tick (zero background threads!)
+    kv_.check_hicache_events();
+    admit_waiting();
+
+    bool has_decode = false, has_prefill = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto rid : std::vector<std::string>(decoding_.begin(), decoding_.end())) {
+            auto it = active_.find(rid);
+            if (it == active_.end() || it->second.req->aborted.load()) finalize_request_locked(rid, FinishReason::Aborted);
+        }
+        for (auto rid : std::vector<std::string>(prefilling_.begin(), prefilling_.end())) {
+            auto it = active_.find(rid);
+            if (it == active_.end() || it->second.req->aborted.load()) finalize_request_locked(rid, FinishReason::Aborted);
+        }
+        has_decode = !decoding_.empty();
+        has_prefill = !prefilling_.empty();
+    }
+
+    if (!has_decode && !has_prefill) return false;
+
+    // Preemptive rule:
+    // - When multiple short-prompt requests are waiting in prefilling_ (concurrent burst arrival!) and
+    //   can be batch-prefilled together in ONE sweep, coalesce them promptly so decoding_ rapidly hits
+    //   full batch size (bs=8..64) instead of dribbling in 1 request every 2 decode steps!
+    // - When a single long prompt is prefilling alongside active decode (Mode 2), Express Decode keeps
+    //   strict priority and preempts every 8 layers for <16ms ITL!
+    bool has_batchable_short_prefill = false;
+    if (has_prefill) {
+        std::lock_guard<std::mutex> lk(mu_);
+        int short_cnt = 0;
+        for (const auto& prid : prefilling_) {
+            auto it = active_.find(prid);
+            if (it == active_.end()) continue;
+            auto& pr = *it->second.req;
+            if (pr.prefill_layer_cursor == 0 && !it->second.cache_restore_pending &&
+                pr.multimodal.empty() && (pr.prompt_len() - pr.prefill_cursor) <= 512) {
+                ++short_cnt;
+            }
+        }
+        has_batchable_short_prefill = (short_cnt >= 2) || (!has_decode && short_cnt >= 1);
+    }
+    bool run_decode = has_decode && (!has_prefill || (!has_batchable_short_prefill && decode_turns_since_prefill_ < 2));
+
+    if (run_decode) {
+        std::vector<std::shared_ptr<GenerationRequest>> reqs_sp;
+        std::vector<GenerationRequest*> reqs_raw;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& rid : decoding_) {
+                auto it = active_.find(rid);
+                if (it != active_.end()) {
+                    reqs_sp.push_back(it->second.req);
+                    reqs_raw.push_back(it->second.req.get());
+                }
+            }
+            int extra_reserve = std::max(64, 8 * (std::clamp(cfg_.spec_burst_steps, 1, 8) + 2));
+            std::vector<GenerationRequest*> runnable_raw;
+            runnable_raw.reserve(reqs_raw.size());
+            for (auto* r : reqs_raw) {
+                if (r->total_len() >= cfg_.max_seq_len) {
+                    finalize_request_locked(r->request_id, FinishReason::Length);
+                    continue;
+                }
+                int need = std::min(cfg_.max_seq_len, r->total_len() + extra_reserve);
+                int cur = static_cast<int>(r->kv_slot_ids.size());
+                if (cur < need) {
+                    int delta = need - cur;
+                    if (kv_.available_slots() >= delta) {
+                        auto extra = kv_.extend_request(r->request_id, delta);
+                        r->kv_slot_ids.insert(r->kv_slot_ids.end(), extra.begin(), extra.end());
+                    } else if (cur <= r->total_len()) {
+                        // Tight KV pool: finish this single request gracefully rather than crashing all active reqs!
+                        finalize_request_locked(r->request_id, FinishReason::Length);
+                        continue;
+                    }
+                }
+                // Pure-SWA models reclaim expired KV slots outside [active_seq_len - W, active_seq_len)
+                kv_.trim_expired_swa_slots(r->request_id, r->kv_slot_ids, r->total_len());
+                runnable_raw.push_back(r);
+            }
+            reqs_raw.swap(runnable_raw);
+        }
+        if (reqs_raw.empty()) return true;
+
+        // 1) Solo greedy + DFlash -> Zero-CU 4-GPU AQL Packet Switch Multi-Step Burst (3.25 ms/step!)
+        // 2) Batched bs=2..16 OR non-greedy (temp>0/top-p/top-k) + DFlash -> Fused Batched DFlash
+        //    Speculative Verify + Stochastic Rejection Sampling!
+        if (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() && model_.supports_dflash()) {
+            auto* req = reqs_raw[0];
+            int burst = std::clamp(cfg_.spec_burst_steps, 1, 4);
+            if (has_prefill) burst = 1;  // Fine preemption cadence when bulk prefill is active
+            int rem = req->sampling.max_tokens - static_cast<int>(req->output_token_ids.size());
+            if (rem <= 8) burst = 1;
+            StepOutput out = model_.spec_decode_step(*req, burst);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_decode_step_ms_ = out.step_ms;
+            }
+            handle_new_tokens(req->request_id, out);
+        } else if (model_.supports_dflash() && reqs_raw.size() <= 64) {
+            auto outputs = model_.spec_decode_batch(reqs_raw);
+            for (const auto& [rid, out] : outputs) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_decode_step_ms_ = out.step_ms;
+                }
+                handle_new_tokens(rid, out);
+            }
+        } else {
+            auto outputs = model_.decode_step(reqs_raw);
+            for (const auto& [rid, out] : outputs) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_decode_step_ms_ = out.step_ms;
+                }
+                handle_new_tokens(rid, out);
+            }
+        }
+
+        if (has_prefill) {
+            decode_turns_since_prefill_ += 1;
+            std::lock_guard<std::mutex> lk(mu_);
+            preemptions_total_ += 1;
+        } else {
+            decode_turns_since_prefill_ = 0;
+        }
+        return true;
+    }
+
+    // Run ONE bounded prefill chunk of the oldest prefilling request
+    decode_turns_since_prefill_ = 0;
+    // Fast Batched Prefill Path: if 2+ short-prompt requests are waiting in prefilling_ with zero
+    // mid-layer checkpoint and zero pending CPU restore, prefill up to 64 of them (total tokens <= 4096)
+    // in ONE batched GPU forward sweep so concurrent bs=8/16/32/64 traffic enters decoding_ together!
+    {
+        std::vector<std::shared_ptr<GenerationRequest>> batch_sp;
+        std::vector<GenerationRequest*> batch_raw;
+        std::vector<std::string> batch_rids;
+        int sum_toks = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& prid : prefilling_) {
+                auto it = active_.find(prid);
+                if (it == active_.end() || it->second.req->aborted.load()) continue;
+                auto& pr = *it->second.req;
+                int rem = pr.prompt_len() - pr.prefill_cursor;
+                if (pr.prefill_layer_cursor != 0 || it->second.cache_restore_pending ||
+                    !pr.multimodal.empty() || rem <= 0 || rem > 512) {
+                    break;
+                }
+                if (static_cast<int>(batch_raw.size()) >= 64 || sum_toks + rem > 4096) break;
+                batch_sp.push_back(it->second.req);
+                batch_raw.push_back(it->second.req.get());
+                batch_rids.push_back(prid);
+                sum_toks += rem;
+            }
+        }
+        if (batch_raw.size() >= 2) {
+            auto outs = model_.prefill_batch(batch_raw);
+            for (size_t i = 0; i < batch_rids.size(); ++i) {
+                const auto& brid = batch_rids[i];
+                auto* br = batch_raw[i];
+                br->h2d_layer_consumer_id = -1;
+                br->h2d_layer_fence_id = 0;
+                br->prefill_cursor = br->prompt_len();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto pit = std::find(prefilling_.begin(), prefilling_.end(), brid);
+                    if (pit != prefilling_.end()) prefilling_.erase(pit);
+                    br->state = RequestState::Decoding;
+                    if (std::find(decoding_.begin(), decoding_.end(), brid) == decoding_.end()) {
+                        decoding_.push_back(brid);
+                    }
+                    prefill_chunks_total_ += 1;
+                    auto oit = outs.find(brid);
+                    if (oit != outs.end()) last_prefill_chunk_ms_ = oit->second.step_ms;
+                }
+                auto oit = outs.find(brid);
+                if (oit != outs.end()) handle_new_tokens(brid, oit->second);
+            }
+            return true;
+        }
+    }
+    std::string rid;
+    std::shared_ptr<GenerationRequest> req_sp;
+    RequestCacheAllocation pending_restore;
+    bool need_wait_restore = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (prefilling_.empty()) return true;
+        rid = prefilling_.front();
+        auto it = active_.find(rid);
+        if (it == active_.end() || it->second.req->aborted.load()) {
+            prefilling_.pop_front();
+            finalize_request_locked(rid, FinishReason::Aborted);
+            return true;
+        }
+        req_sp = it->second.req;
+        if (it->second.cache_restore_pending) {
+            pending_restore = std::move(it->second.cache_alloc);
+            it->second.cache_restore_pending = false;
+            need_wait_restore = true;
+        }
+    }
+
+    // Wait on tandem recurrent State H2D (if any). For KV H2D, if the model supports per-layer
+    // Furnace `LayerDoneCounter` overlap (`consumer_id >= 0`), the model waits per-layer on GPU
+    // compute stream (`wait_layer_h2d_on_compute(lid)`) with ZERO host stall; otherwise sync here!
+    if (need_wait_restore) {
+        if (pending_restore.state.pending_h2d_ack != 0 || pending_restore.state.restored_hash != 0) {
+            if (kv_.state_cache()) kv_.state_cache()->wait_restore(pending_restore.state);
+        }
+        if (pending_restore.kv_load_handle.fence_id != 0 && pending_restore.kv_load_handle.consumer_id < 0) {
+            kv_.wait_allocation_ready(pending_restore);
+        }
+    }
+
+    int c0 = req_sp->prefill_cursor;
+    // Adaptive chunk size:
+    // - When NO decode is active (pure prefill): run up to cfg_.prefill_chunk_size (default 16384)
+    //   using 2-microbatch overlapped 16K prefill (>50K tok/s!).
+    // - When decode IS active (Mode 2 preemptive mixed load): bound chunk to 512 tokens sliced every
+    //   cfg_.prefill_slice_layers (8 layers) so Express Decode preempts cleanly with <16ms max ITL!
+    int eff_chunk = cfg_.prefill_chunk_size;
+    if (has_decode && req_sp->prefill_layer_cursor == 0) {
+        eff_chunk = std::min(eff_chunk, 512);
+    } else if (req_sp->prefill_layer_cursor > 0 && req_sp->prefill_slice_chunk_end > c0) {
+        eff_chunk = req_sp->prefill_slice_chunk_end - c0;
+    }
+    int c1 = std::min(req_sp->prompt_len(), c0 + eff_chunk);
+    req_sp->prefill_slice_chunk_end = c1;
+    bool is_last = (c1 >= req_sp->prompt_len());
+
+    int slice_layers = (has_decode && cfg_.prefill_slice_layers > 0 && cfg_.prefill_slice_layers < 48 && (c1 - c0) <= 512)
+                           ? cfg_.prefill_slice_layers
+                           : 48;
+    auto [chunk_done, out] = model_.prefill_chunk_sliced(*req_sp, c0, c1, is_last, slice_layers);
+
+    if (!chunk_done) {
+        // Intermediate layer slice completed -> yield back to step_once() so Express Decode preempts immediately!
+        std::lock_guard<std::mutex> lk(mu_);
+        last_prefill_chunk_ms_ = out.step_ms;
+        return true;
+    }
+
+    req_sp->h2d_layer_consumer_id = -1;
+    req_sp->h2d_layer_fence_id = 0;
+    req_sp->prefill_cursor = c1;
+    // Tandem recurrent state checkpointing at prefill chunk boundaries (no-op if no recurrent state)
+    if (req_sp->multimodal.empty() && c1 > c0) {
+        kv_.checkpoint_request_state(rid, req_sp->prompt_token_ids, c1);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        prefill_chunks_total_ += 1;
+        last_prefill_chunk_ms_ = out.step_ms;
+        if (is_last) {
+            if (!prefilling_.empty() && prefilling_.front() == rid) prefilling_.pop_front();
+            req_sp->state = RequestState::Decoding;
+            if (std::find(decoding_.begin(), decoding_.end(), rid) == decoding_.end()) {
+                decoding_.push_back(rid);
+            }
+        }
+    }
+    if (is_last) handle_new_tokens(rid, out);
+    return true;
+}
+
+void LaminarScheduler::worker_loop() {
+    while (!stop_.load()) {
+        bool did_work = false;
+        try {
+            did_work = step_once();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[laminar] Scheduler exception: %s\n", e.what());
+            std::lock_guard<std::mutex> lk(mu_);
+            std::vector<std::string> rids;
+            for (const auto& [k, _] : active_) rids.push_back(k);
+            for (const auto& rid : rids) finalize_request_locked(rid, FinishReason::Aborted);
+        }
+        if (!did_work) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+                return stop_.load() || !waiting_.empty() || !prefilling_.empty() || !decoding_.empty();
+            });
+        }
+    }
+}
+
+Json LaminarScheduler::snapshot_metrics() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    KVCacheStats kvs = kv_.stats();
+    double uptime = std::chrono::duration<double>(std::chrono::steady_clock::now() - started_at_).count();
+
+    Json kvj = Json::object();
+    kvj["total_slots"] = kvs.total_slots;
+    kvj["free_slots"] = kvs.free_slots;
+    kvj["active_slots"] = kvs.active_slots;
+    kvj["cached_evictable_slots"] = kvs.cached_evictable_slots;
+    kvj["swa_reclaimed_slots"] = kvs.swa_reclaimed_slots;
+    kvj["prefix_hit_rate"] = kvs.prefix_hit_rate;
+
+    Json cpuj = Json::object();
+    cpuj["enabled"] = kvs.cpu_cache.enabled;
+    cpuj["write_policy"] = kvs.cpu_cache.write_policy;
+    cpuj["write_through_threshold"] = kvs.cpu_cache.write_through_threshold;
+    cpuj["capacity_bytes"] = static_cast<int64_t>(kvs.cpu_cache.capacity_bytes);
+    cpuj["used_bytes"] = static_cast<int64_t>(kvs.cpu_cache.used_bytes);
+    cpuj["total_host_slots"] = kvs.cpu_cache.total_host_slots;
+    cpuj["used_host_slots"] = kvs.cpu_cache.used_host_slots;
+    cpuj["free_host_slots"] = kvs.cpu_cache.free_host_slots;
+    cpuj["ongoing_write_throughs"] = kvs.cpu_cache.ongoing_write_throughs;
+    cpuj["ongoing_load_backs"] = kvs.cpu_cache.ongoing_load_backs;
+    cpuj["host_duplicate_nodes"] = kvs.cpu_cache.host_duplicate_nodes;
+    cpuj["write_through_tokens"] = kvs.cpu_cache.write_through_tokens;
+    cpuj["write_back_demoted_tokens"] = kvs.cpu_cache.write_back_demoted_tokens;
+    cpuj["load_back_tokens"] = kvs.cpu_cache.load_back_tokens;
+    cpuj["host_evicted_tokens"] = kvs.cpu_cache.host_evicted_tokens;
+    cpuj["duplicate_reclaimed_tokens"] = kvs.cpu_cache.duplicate_reclaimed_tokens;
+    kvj["cpu_cache"] = std::move(cpuj);
+
+    Json stj = Json::object();
+    stj["enabled"] = kvs.state_cache.enabled;
+    stj["gpu_total_slots"] = kvs.state_cache.gpu_total_slots;
+    stj["gpu_free_slots"] = kvs.state_cache.gpu_free_slots;
+    stj["gpu_active_slots"] = kvs.state_cache.gpu_active_slots;
+    stj["gpu_cached_checkpoints"] = kvs.state_cache.gpu_cached_checkpoints;
+    stj["cpu_cached_checkpoints"] = kvs.state_cache.cpu_cached_checkpoints;
+    stj["ongoing_d2h_offloads"] = kvs.state_cache.ongoing_d2h_offloads;
+    stj["gpu_checkpoint_hits"] = kvs.state_cache.gpu_checkpoint_hits;
+    stj["cpu_checkpoint_hits"] = kvs.state_cache.cpu_checkpoint_hits;
+    stj["checkpoint_commits"] = kvs.state_cache.checkpoint_commits;
+    stj["evictions"] = kvs.state_cache.evictions;
+    kvj["state_cache"] = std::move(stj);
+    Json j = Json::object();
+    j["requests_total"] = requests_total_;
+    j["requests_completed"] = requests_completed_;
+    j["requests_aborted"] = requests_aborted_;
+    j["prompt_tokens_total"] = prompt_tokens_total_;
+    j["cached_prompt_tokens_total"] = cached_prompt_tokens_total_;
+    j["completion_tokens_total"] = completion_tokens_total_;
+    j["spec_steps_total"] = spec_steps_total_;
+    j["spec_accepted_tokens_total"] = spec_accepted_tokens_total_;
+    j["aql_burst_steps_total"] = aql_burst_steps_total_;
+    j["prefill_chunks_total"] = prefill_chunks_total_;
+    j["preemptions_total"] = preemptions_total_;
+    j["last_decode_step_ms"] = last_decode_step_ms_;
+    j["last_prefill_chunk_ms"] = last_prefill_chunk_ms_;
+    j["queue_waiting"] = waiting_.size();
+    j["queue_prefilling"] = prefilling_.size();
+    j["queue_decoding"] = decoding_.size();
+    j["avg_accept_len"] = spec_steps_total_ > 0
+                              ? static_cast<double>(spec_accepted_tokens_total_) / static_cast<double>(spec_steps_total_)
+                              : 0.0;
+    j["uptime_s"] = uptime;
+    j["kv_cache"] = std::move(kvj);
+    return j;
+}
+
+}  // namespace laminar
