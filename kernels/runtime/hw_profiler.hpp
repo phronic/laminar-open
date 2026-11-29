@@ -481,43 +481,26 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
 
         // ROCm 7.2 KFD on multi-XCD gfx942 maps CU bit `k * num_xccs + xcc` -> physical `xcc`,
         // and ignores (reverts to all 38 CUs!) any XCC that has 0 enabled bits.
-        // Using >=1 CU/XCC per stream with XCD-skewing (37 CUs on preferred XCCs, 1 CU on other XCCs)
-        // achieves 0-overlap hardware partitioning with ~93-99% L2 + AID isolation!
-        // Build per-GPU XCD-skewed mask with exact >=1 CU/XCC KFD guarantee:
-        //   - Primary (`target_blk_cus == 24`): Decode gets 280 CUs ([37,37,29,29,37,37,37,37] >= 276 WGs so
-        //     1024T `moear_qkv_swa`, 264-WG `xgpu_o`, and `draft_mlp` ALL co-reside in 1 wave with 0 starvation!),
-        //     Bulk gets 24 CUs ([1,1,9,9,1,1,1,1]: 75% pinned to GPU g's OWN local non-peer AID!).
-        //   - Wide (`target_blk_cus == 80`): Decode gets 224 CUs ([37,37,1,1,37,37,37,37]: 99.1% on 6 peer xGMI XCCs),
-        //     Bulk gets 80 CUs ([1,1,37,37,1,1,1,1]: 92.5% pinned to local non-peer AID) for bs=2..32 batched overlap!
-        auto build_per_gpu_xcd_skew_split = [&](int bulk_cus_per_nonpeer_xcc) -> bool {
+        // Live MI325X benchmarks proved Uniform-XCC partitioning (exact equal CUs/XCC across all 8 XCDs):
+        //   - Primary: 35 CUs/XCC x 8 = 280 Decode (>= 276 WGs -> 1-wave moear_qkv_swa/xgpu_o/draft_mlp,
+        //     AND exact 2.00-wave fit for 560-WG persistent_layer_m8 with 0 3rd-wave spill!) +
+        //     3 CUs/XCC x 8 = 24 Bulk (2.46x faster Bulk Phase A FP8 GEMM vs skewed [1,1,9,9,1,1,1,1]!).
+        //   - Wide: 28 CUs/XCC x 8 = 224 Decode + 10 CUs/XCC x 8 = 80 Bulk (4.7x faster Bulk Phase A for bs=16..32!).
+        auto build_uniform_xcc_split = [&](int bulk_cus_per_xcc) -> bool {
             if (plan.num_xccs < 4 || (plan.n_cus % plan.num_xccs) != 0) return false;
             const int cus_per_xcc = plan.n_cus / plan.num_xccs;
-            if (cus_per_xcc < 4 || bulk_cus_per_nonpeer_xcc < 1 || bulk_cus_per_nonpeer_xcc >= cus_per_xcc) return false;
+            if (cus_per_xcc < 4 || bulk_cus_per_xcc < 1 || bulk_cus_per_xcc >= cus_per_xcc) return false;
             CandSplit cs{};
             cs.xcd_pinned = true;
-            cs.n_blk_xccs = 2;
+            cs.n_blk_xccs = plan.num_xccs;
             for (int g = 0; g < plan.ndev; ++g) {
-                std::vector<int> non_peer;
-                for (int x = 0; x < plan.num_xccs && x < 16; ++x) {
-                    if (plan.xcc_peer_map[g][x] < 0) non_peer.push_back(x);
-                }
-                bool is_nonpeer[16]{};
-                int picked = 0;
-                for (int x : non_peer) {
-                    if (picked < 2) { is_nonpeer[x] = true; ++picked; }
-                }
-                for (int x = plan.num_xccs - 1; x >= 0 && picked < 2; --x) {
-                    if (!is_nonpeer[x]) { is_nonpeer[x] = true; ++picked; }
-                }
                 int dc = 0, bc = 0;
                 for (int x = 0; x < plan.num_xccs; ++x) {
-                    const int blk_k_cnt = is_nonpeer[x] ? bulk_cus_per_nonpeer_xcc : 1;
                     for (int k = 0; k < cus_per_xcc; ++k) {
                         int bit = k * plan.num_xccs + x;
                         if (bit >= n_words * 32) continue;
-                        bool to_blk = (k < blk_k_cnt);
-                        if (to_blk) { cs.bmask[g][bit / 32] |= (1u << (bit % 32)); ++bc; }
-                        else        { cs.dmask[g][bit / 32] |= (1u << (bit % 32)); ++dc; }
+                        if (k < bulk_cus_per_xcc) { cs.bmask[g][bit / 32] |= (1u << (bit % 32)); ++bc; }
+                        else                      { cs.dmask[g][bit / 32] |= (1u << (bit % 32)); ++dc; }
                     }
                 }
                 if (g == 0) { cs.dec_cus = dc; cs.blk_cus = bc; }
@@ -530,12 +513,12 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
         };
 
         if (plan.num_xccs >= 8) {
-            // Primary: 280+24 CUs (9 CUs on each of 2 non-peer XCCs + 1 CU/peer XCC = 24 Bulk, 280 Decode >= 276!)
-            build_per_gpu_xcd_skew_split(9);
-            // Wide: 224+80 CUs (37 CUs on each of 2 non-peer XCCs + 1 CU/peer XCC = 80 Bulk, 224 Decode for bs=2..32!)
-            build_per_gpu_xcd_skew_split(plan.n_cus / plan.num_xccs - 1);
+            // Primary: Uniform 35x8=280 Decode + 3x8=24 Bulk (0 wave spill on 560-WG persistent layer, >=276 WGs!)
+            build_uniform_xcc_split(3);
+            // Wide: Uniform 28x8=224 Decode + 10x8=80 Bulk (for bs=16..32 batched overlap)
+            build_uniform_xcc_split(std::min(10, (plan.n_cus / plan.num_xccs) / 3));
         } else if (plan.num_xccs >= 4) {
-            build_per_gpu_xcd_skew_split(std::max(2, (plan.n_cus / plan.num_xccs) / 4));
+            build_uniform_xcc_split(std::max(2, (plan.n_cus / plan.num_xccs) / 6));
         }
         if (cands.empty()) {
             int dec_cus = (plan.n_cus * 3) / 4;

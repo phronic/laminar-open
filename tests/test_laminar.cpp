@@ -1654,10 +1654,10 @@ void test_laminar3_execution_contract() {
         plan.bulk_cus = 24;
         plan.wide_decode_cus = 224;
         plan.wide_bulk_cus = 80;
-        plan.compute_dec_ovh = 1.05;
-        plan.hbm_dec_ovh = 1.60;
+        plan.compute_dec_ovh = 1.22;
+        plan.hbm_dec_ovh = 1.10;
         plan.xgmi_dec_ovh = 1.10;
-        plan.gate_hbm_phase_during_decode = true;
+        plan.gate_hbm_phase_during_decode = false;
         DualQueueController ctrl;
         ctrl.init_from_plan(plan);
         assert(ctrl.mode == DualQueueMode::SpatialPhaseGated);
@@ -1697,11 +1697,12 @@ void test_laminar3_execution_contract() {
         ctrl.observe_decode(16, dec, 9.0, true);
         assert(ctrl.mode == DualQueueMode::SpatialPhaseGated && ctrl.reprobe_count == 1 && ctrl.mode_switches == 3);
         assert(ctrl.fullchip_batch_ms == 8.0 && ctrl.spatial_batch_ms == 0.0);
-
-        // Hardware-measured xGMI contention cliff (e.g. 3.5x on TP4 MI325X) selects CooperativeFullChip immediately
-        // with zero destructive re-probes, and latency-budget layer slicing adapts 1..8 layers!
+        // Hardware-measured xGMI or HBM contention cliff (e.g. MI325X TP4 hbm_ovh=1.27x / xgmi_ovh=3.51x)
+        // selects CooperativeFullChip immediately with zero destructive spatial re-probes!
         auto xgmi_cliff = plan;
+        xgmi_cliff.compute_dec_ovh = 1.05;
         xgmi_cliff.xgmi_dec_ovh = 3.51;
+        xgmi_cliff.gate_hbm_phase_during_decode = true;
         DualQueueController xctrl;
         xctrl.init_from_plan(xgmi_cliff);
         assert(xctrl.mode == DualQueueMode::CooperativeFullChip && xctrl.xgmi_contended);
@@ -1709,6 +1710,26 @@ void test_laminar3_execution_contract() {
             xctrl.observe_decode(1, ExecutionLane::FullChip, 3.8, true);
         }
         assert(xctrl.mode == DualQueueMode::CooperativeFullChip && xctrl.reprobe_count == 0);
+        // Low-HBM/low-xGMI gated plan selects Zero-xGMI SpatialPhaseSplit and falls back cleanly if ratio > 1.30x!
+        auto split_plan = plan;
+        split_plan.compute_dec_ovh = 1.05;
+        split_plan.hbm_dec_ovh = 1.12;
+        split_plan.xgmi_dec_ovh = 1.10;
+        split_plan.gate_hbm_phase_during_decode = true;
+        DualQueueController sctrl;
+        sctrl.init_from_plan(split_plan);
+        assert(sctrl.mode == DualQueueMode::SpatialPhaseSplit && !sctrl.xgmi_contended);
+        sctrl.select_lanes(split_plan, 1, 4096, dec, bulk, gate);
+        assert(dec == ExecutionLane::SpatialExpress && bulk == ExecutionLane::SpatialBulk && !gate);
+        sctrl.observe_decode(1, ExecutionLane::FullChip, 3.8, false);
+        for (int i = 0; i < 4; ++i) sctrl.observe_decode(1, ExecutionLane::SpatialExpress, 5.5, true);
+        assert(sctrl.mode == DualQueueMode::CooperativeFullChip && sctrl.mode_switches == 1);
+        // High compute contention + gated plan falls directly into CooperativeFullChip.
+        auto comp_cliff = split_plan;
+        comp_cliff.compute_dec_ovh = 1.40;
+        DualQueueController cctrl;
+        cctrl.init_from_plan(comp_cliff);
+        assert(cctrl.mode == DualQueueMode::CooperativeFullChip);
         xctrl.observe_prefill_slice(2, 4.4);
         assert(xctrl.compute_budget_slice_layers(1, 4, 48) == 3);
         assert(xctrl.compute_budget_slice_layers(8, 4, 48) == 4);
@@ -1717,6 +1738,7 @@ void test_laminar3_execution_contract() {
         xctrl.prefill_ms_per_layer_ema = 5.0;
         assert(xctrl.compute_budget_slice_layers(1, 4, 48) == 1);
 
+        plan.compute_dec_ovh = 1.05;
         plan.hbm_dec_ovh = 1.05;
         plan.gate_hbm_phase_during_decode = false;
         DualQueueController ungated;
@@ -1854,7 +1876,7 @@ void test_laminar3_execution_contract() {
         scfg.prefill_slice_layers = 8;
         scfg.mode2_prefill_chunk_size = 4096;
         scfg.enable_bulk_phase_gate = decode_bs == 1;
-        SpatialMockModel smodel(decode_bs, scfg.enable_bulk_phase_gate);
+        SpatialMockModel smodel(decode_bs, /*gate_enabled=*/false);
         LaminarScheduler sched(scfg, smodel);
         std::atomic<int> done_cnt{0};
         auto mk = [&](const std::string& id, int plen, int mt) {
@@ -1878,7 +1900,7 @@ void test_laminar3_execution_contract() {
         }
         sched.stop();
         auto metrics = sched.snapshot_metrics();
-        assert(metrics.at("dual_queue_mode").as_string() == "spatial_phase_gated");
+        assert(metrics.at("dual_queue_mode").as_string() == "spatial_phase_split");
         assert(metrics.at("dual_queue_switches").as_int() == 0 && metrics.at("dual_queue_reprobes").as_int() == 0);
         assert(metrics.at(decode_bs == 1 ? "fullchip_solo_ms" : "fullchip_batch_ms").as_double() > 0.0);
         assert(metrics.at(decode_bs == 1 ? "spatial_solo_ms" : "spatial_batch_ms").as_double() > 0.0);

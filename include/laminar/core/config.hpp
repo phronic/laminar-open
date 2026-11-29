@@ -30,7 +30,7 @@ struct LaminarConfig {
     bool enable_prefix_cache = true;
     int prefill_chunk_size = 16384;
     int prefill_slice_layers = 4;         // Mode 2 layer-slice granularity when decode is active (48 = full chunk)
-    int mode2_prefill_chunk_size = 4096;  // Mode 2 bulk prefill chunk size in tokens when decode is active
+    int mode2_prefill_chunk_size = 4096;  // Mode 2 bulk prefill chunk size in tokens when decode is active (optimal 3-4L 2-MB slices!)
     bool mode2_concurrent_streams = false;// Legacy unmasked concurrent streams (superseded by auto spatial_partition)
     bool enable_spatial_partition = true; // Auto-profiled HSA CU-Mask spatial concurrent prefill + decode
     int spatial_decode_cus = 0;           // 0 = auto-profiled optimal split; >0 = explicit decode CU count
@@ -42,7 +42,7 @@ struct LaminarConfig {
     float dflash_prob_prune_tau = 0.112f; // L0 DFlash cumulative probability pre-trim threshold (0 = disabled)
     bool enable_targeted_verify_i8 = false;   // Opt-in W8A16 Targeted INT8->BF16 verify head (BF16 head + L0 prob pre-trim avoids 17ms outlier fallback cliff!)
     bool enable_piggyback = true;             // Piggyback short/medium prefill chunks onto active decode batches
-    int piggyback_max_tokens = 512;       // Max total prefill tokens piggybacked onto a single decode step
+    int piggyback_max_tokens = 1024;      // Max total prefill tokens piggybacked onto a single batched decode step
     int piggyback_max_decode_seqs = 32;   // Max active decode seqs eligible for piggybacking
     int spec_burst_steps = 4;
     bool enable_dflash = true;

@@ -466,6 +466,7 @@ private:
         hipEvent_t ev_ma = nullptr, ev_mb = nullptr;
         hipEvent_t ev_ar_ma = nullptr, ev_ar_mb = nullptr;
         hipEvent_t ev_bulk_slice_done = nullptr;
+        hipEvent_t ev_bulk_phase_a_done = nullptr;
         // Dedicated Zero-Save Express Decode buffers (isolated from Bulk Prefill pf_* / dyn_* / aux_cat!)
         // Eliminates ALL bulk_*_save D2D copies on Mode 2 preemption and allows concurrent HIGH/LOW streams.
         uint16_t* exp_resid_a = nullptr;     // [16, 4096]
@@ -620,7 +621,9 @@ private:
         bool use_bulk_streams = false,
         bool skip_init_upload = false,
         ExecutionLane lane = ExecutionLane::FullChip,
-        bool enable_phase_gate = false);
+        bool enable_phase_gate = false,
+        bool stop_after_phase_a = false,
+        bool resume_from_phase_b = false);
     void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false, int stream_sel = -1);
     int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
     void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
@@ -763,6 +766,14 @@ private:
     ResidentSlotMeta dp4_resident_slots_[4][64];
     int dp4_resident_active_b_[4]{};
     uint64_t next_rng_stream_id_ = 1;
+    // Zero-copy resident state for Solo Express AQL bursts (eliminates per-burst H2D + sync bubbles!)
+    bool solo_res_synced_ = false;
+    std::string solo_res_req_id_;
+    int solo_res_uploaded_slots_ = 0;
+    int solo_res_expected_prefix_ = -1;
+    int32_t solo_res_expected_last_tok_ = -1;
+    bool bulk_phase_a_pending_ = false;
+    int bulk_phase_a_lid_ = -1;
 
     // State of an in-flight async GPU-resident batch (for 1-step-ahead shadow streaming in scheduler)
     struct InflightBatch {

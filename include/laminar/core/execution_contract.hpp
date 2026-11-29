@@ -63,10 +63,11 @@ struct SpatialPartitionPlan {
 
 /// Operating mode of the rolling online Dual-Queue Contention Controller.
 enum class DualQueueMode : int {
-    CooperativeFullChip = 0,     // 304-CU Zero-Save cooperative 4-layer time-slicing
-    SpatialPhaseGated = 1,       // Primary 7+1 split (266+38 CUs) + GPU-side phase gate on MoE/AR
-    SpatialWidePhaseGated = 2,   // Wide-bulk 6+2 split (228+76 CUs) + GPU-side phase gate on MoE/AR
+    CooperativeFullChip = 0,     // 304-CU Zero-Save cooperative layer time-slicing
+    SpatialPhaseGated = 1,       // Primary 280+24 split + GPU-side phase gate on MoE/AR
+    SpatialWidePhaseGated = 2,   // Wide-bulk 224+80 split + GPU-side phase gate on MoE/AR
     SpatialUngated = 3,          // Compute-bound workload: free spatial overlap with zero gating
+    SpatialPhaseSplit = 4,       // Zero-xGMI-collision split: Phase A (QKV/FMHA/O) async on Bulk CUs || Decode, Phase B on FullChip!
 };
 
 inline const char* dual_queue_mode_name(DualQueueMode m) {
@@ -75,6 +76,7 @@ inline const char* dual_queue_mode_name(DualQueueMode m) {
         case DualQueueMode::SpatialPhaseGated: return "spatial_phase_gated";
         case DualQueueMode::SpatialWidePhaseGated: return "spatial_wide_phase_gated";
         case DualQueueMode::SpatialUngated: return "spatial_ungated";
+        case DualQueueMode::SpatialPhaseSplit: return "spatial_phase_split";
     }
     return "unknown";
 }
@@ -105,12 +107,16 @@ struct DualQueueController {
         initialized = true;
         wide_available = sp.wide_valid;
         startup_needs_gate = sp.gate_hbm_phase_during_decode || sp.gate_xgmi_phase_during_decode;
-        xgmi_contended = (sp.xgmi_dec_ovh > 1.80);
+        // On 4-GPU synchronous TP4 (109 barriers/step), concurrent Bulk HBM/MALL pressure (>1.15x) or xGMI (>1.80x)
+        // amplifies cross-GPU barrier skew; start directly in Zero-Save CooperativeFullChip (0 calibration spikes!).
+        // Use SpatialPhaseSplit when compute contention is low and HBM/xGMI contention is modest, or SpatialUngated if contention-free.
+        xgmi_contended = (sp.xgmi_dec_ovh > 1.80) || (sp.hbm_dec_ovh > 1.15);
         if (!sp.valid || xgmi_contended) {
-            // Hardware 3-axis profiler proved TP4 xGMI contention cliff (e.g. 3.5x on MI325X):
-            // use Zero-Save Latency-Budgeted Cooperative FullChip (304 CUs, 0 xGMI collision, 0 calibration spikes!).
             mode = DualQueueMode::CooperativeFullChip;
-        } else if (!startup_needs_gate && sp.compute_dec_ovh <= 1.20) {
+        } else if (startup_needs_gate) {
+            mode = (sp.compute_dec_ovh <= 1.25) ? DualQueueMode::SpatialPhaseSplit
+                                                : DualQueueMode::CooperativeFullChip;
+        } else if (sp.compute_dec_ovh <= 1.20) {
             mode = DualQueueMode::SpatialUngated;
         } else {
             mode = DualQueueMode::SpatialPhaseGated;
@@ -127,7 +133,7 @@ struct DualQueueController {
             out_phase_gate = false;
             return;
         }
-        out_phase_gate = (mode != DualQueueMode::SpatialUngated);
+        out_phase_gate = (mode == DualQueueMode::SpatialPhaseGated || mode == DualQueueMode::SpatialWidePhaseGated);
         // Keep solo & small batches (decode_bs < 16, where M <= 64 invokes 264/276-WG cooperative kernels)
         // strictly on Primary (>= 276 CUs for 1-wave co-residency!); use Wide-Bulk (224+80 CUs) ONLY when
         // wide_decode_cus >= 276 OR decode_bs in [16..32] (where M > 64 uses pure FP8 GEMM + V17 MoE!).
@@ -171,12 +177,13 @@ struct DualQueueController {
             if (!bulk_active) {
                 fc_ema = (fc_ema < 0.05) ? step_ms : (0.80 * fc_ema + 0.20 * step_ms);
             } else if (mode == DualQueueMode::CooperativeFullChip && !xgmi_contended) {
-                // Periodic re-probe on HBM-only fallbacks (skipped when startup profiler proved hardware xGMI cliff!)
+                // Periodic re-probe back into spatial mode (skipped when startup profiler proved hardware HBM/xGMI contention!)
                 if (++coop_steps_since_fallback >= kReprobeInterval) {
                     coop_steps_since_fallback = 0;
                     spatial_samples_since_switch = 0;
                     sp_ema = 0.0;
-                    mode = DualQueueMode::SpatialPhaseGated;
+                    mode = startup_needs_gate ? DualQueueMode::SpatialPhaseSplit
+                                              : DualQueueMode::SpatialPhaseGated;
                     ++reprobe_count;
                     ++mode_switches;
                 }
@@ -187,14 +194,18 @@ struct DualQueueController {
             if (spatial_samples_since_switch >= 4 && fc_ema > 0.3) {
                 const double ratio = sp_ema / fc_ema;
                 if (mode == DualQueueMode::SpatialUngated && ratio > 1.35) {
-                    // Ungated overlap hurting decode -> engage GPU-side phase gate!
                     mode = DualQueueMode::SpatialPhaseGated;
                     spatial_samples_since_switch = 0;
                     sp_ema = 0.0;
                     ++mode_switches;
+                } else if (mode == DualQueueMode::SpatialPhaseSplit && ratio > 1.30) {
+                    // Phase-Split exceeded 1.30x overhead -> fall back cleanly to Cooperative FullChip
+                    mode = DualQueueMode::CooperativeFullChip;
+                    spatial_samples_since_switch = 0;
+                    coop_steps_since_fallback = 0;
+                    ++mode_switches;
                 } else if ((mode == DualQueueMode::SpatialPhaseGated || mode == DualQueueMode::SpatialWidePhaseGated) &&
                            ratio > 1.50) {
-                    // Even phase-gated spatial exceeds 1.50x -> fall back cleanly to Cooperative FullChip (with re-probe!)
                     mode = DualQueueMode::CooperativeFullChip;
                     spatial_samples_since_switch = 0;
                     coop_steps_since_fallback = 0;
