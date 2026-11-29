@@ -1394,6 +1394,102 @@ __global__ void __launch_bounds__(256, 4) quant_per_token_fp8_fnuz_kernel(
     const int tid = threadIdx.x;
     const int n_vec = K >> 3;  // 8 bf16 per uint4
     const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
+    uint2* orow = reinterpret_cast<uint2*>(out + static_cast<size_t>(m) * K);
+    __shared__ float sm[4];
+    if (K == 2048) {
+        // Single-pass register-cached path: 256 threads * 8 bf16 = 2048 elems (1x load, 1x barrier!)
+        const uint4 v = xr[tid];
+        const float f0 = bf16_to_f32(v.x & 0xffffu), f1 = bf16_to_f32(v.x >> 16);
+        const float f2 = bf16_to_f32(v.y & 0xffffu), f3 = bf16_to_f32(v.y >> 16);
+        const float f4 = bf16_to_f32(v.z & 0xffffu), f5 = bf16_to_f32(v.z >> 16);
+        const float f6 = bf16_to_f32(v.w & 0xffffu), f7 = bf16_to_f32(v.w >> 16);
+        float am = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
+                         fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+        am = wave_max(am);
+        if ((tid & 63) == 0) sm[tid >> 6] = am;
+        __syncthreads();
+        const float tot = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        const float am_s = fmaxf(tot, 1e-10f);
+        if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+        const float inv = 240.0f / am_s;
+        uint32_t p0 = __builtin_amdgcn_cvt_pk_fp8_f32(f0 * inv, f1 * inv, 0, false);
+        p0 = __builtin_amdgcn_cvt_pk_fp8_f32(f2 * inv, f3 * inv, p0, true);
+        uint32_t p1 = __builtin_amdgcn_cvt_pk_fp8_f32(f4 * inv, f5 * inv, 0, false);
+        p1 = __builtin_amdgcn_cvt_pk_fp8_f32(f6 * inv, f7 * inv, p1, true);
+        orow[tid] = make_uint2(p0, p1);
+        return;
+    }
+    if (K == 4096) {
+        // Single-pass register-cached path: 256 threads * 16 bf16 = 4096 elems (1x load, 1x barrier!)
+        const uint4 v0 = xr[tid];
+        const uint4 v1 = xr[tid + 256];
+        float f[16] = {
+            bf16_to_f32(v0.x & 0xffffu), bf16_to_f32(v0.x >> 16),
+            bf16_to_f32(v0.y & 0xffffu), bf16_to_f32(v0.y >> 16),
+            bf16_to_f32(v0.z & 0xffffu), bf16_to_f32(v0.z >> 16),
+            bf16_to_f32(v0.w & 0xffffu), bf16_to_f32(v0.w >> 16),
+            bf16_to_f32(v1.x & 0xffffu), bf16_to_f32(v1.x >> 16),
+            bf16_to_f32(v1.y & 0xffffu), bf16_to_f32(v1.y >> 16),
+            bf16_to_f32(v1.z & 0xffffu), bf16_to_f32(v1.z >> 16),
+            bf16_to_f32(v1.w & 0xffffu), bf16_to_f32(v1.w >> 16),
+        };
+        float am = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) am = fmaxf(am, fabsf(f[j]));
+        am = wave_max(am);
+        if ((tid & 63) == 0) sm[tid >> 6] = am;
+        __syncthreads();
+        const float tot = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        const float am_s = fmaxf(tot, 1e-10f);
+        if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+        const float inv = 240.0f / am_s;
+        uint32_t q0 = __builtin_amdgcn_cvt_pk_fp8_f32(f[0] * inv, f[1] * inv, 0, false);
+        q0 = __builtin_amdgcn_cvt_pk_fp8_f32(f[2] * inv, f[3] * inv, q0, true);
+        uint32_t q1 = __builtin_amdgcn_cvt_pk_fp8_f32(f[4] * inv, f[5] * inv, 0, false);
+        q1 = __builtin_amdgcn_cvt_pk_fp8_f32(f[6] * inv, f[7] * inv, q1, true);
+        uint32_t q2 = __builtin_amdgcn_cvt_pk_fp8_f32(f[8] * inv, f[9] * inv, 0, false);
+        q2 = __builtin_amdgcn_cvt_pk_fp8_f32(f[10] * inv, f[11] * inv, q2, true);
+        uint32_t q3 = __builtin_amdgcn_cvt_pk_fp8_f32(f[12] * inv, f[13] * inv, 0, false);
+        q3 = __builtin_amdgcn_cvt_pk_fp8_f32(f[14] * inv, f[15] * inv, q3, true);
+        orow[tid] = make_uint2(q0, q1);
+        orow[tid + 256] = make_uint2(q2, q3);
+        return;
+    }
+    float am = 0.0f;
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 v = xr[i];
+        uint32_t ws[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            am = fmaxf(am, fabsf(bf16_to_f32(ws[j] & 0xffffu)));
+            am = fmaxf(am, fabsf(bf16_to_f32(ws[j] >> 16)));
+        }
+    }
+    am = wave_max(am);
+    if ((tid & 63) == 0) sm[tid >> 6] = am;
+    __syncthreads();
+    const float tot = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    const float am_s = fmaxf(tot, 1e-10f);
+    if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+    const float inv = 240.0f / am_s;
+    for (int i = tid; i < n_vec; i += 256) {
+        uint4 v = xr[i];
+        uint32_t p0 = __builtin_amdgcn_cvt_pk_fp8_f32(bf16_to_f32(v.x & 0xffffu) * inv, bf16_to_f32(v.x >> 16) * inv, 0, false);
+        p0 = __builtin_amdgcn_cvt_pk_fp8_f32(bf16_to_f32(v.y & 0xffffu) * inv, bf16_to_f32(v.y >> 16) * inv, p0, true);
+        uint32_t p1 = __builtin_amdgcn_cvt_pk_fp8_f32(bf16_to_f32(v.z & 0xffffu) * inv, bf16_to_f32(v.z >> 16) * inv, 0, false);
+        p1 = __builtin_amdgcn_cvt_pk_fp8_f32(bf16_to_f32(v.w & 0xffffu) * inv, bf16_to_f32(v.w >> 16) * inv, p1, true);
+        orow[i] = make_uint2(p0, p1);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) quant_per_token_fp8_fnuz_strided_kernel(
+    const uint16_t* __restrict__ x, int stride_elems,
+    uint8_t* __restrict__ out, float* __restrict__ scale, int M, int K) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int n_vec = K >> 3;
+    const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * stride_elems);
     float am = 0.0f;
     for (int i = tid; i < n_vec; i += 256) {
         uint4 v = xr[i];
@@ -1410,9 +1506,9 @@ __global__ void __launch_bounds__(256, 4) quant_per_token_fp8_fnuz_kernel(
     __syncthreads();
     if (tid == 0) {
         float tot = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
-        float sc = fmaxf(tot, 1e-10f) * (1.0f / 240.0f);
-        scale[m] = sc;
-        sm[0] = 240.0f / fmaxf(tot, 1e-10f);
+        float am_s = fmaxf(tot, 1e-10f);
+        scale[m] = am_s * (1.0f / 240.0f);
+        sm[0] = 240.0f / am_s;
     }
     __syncthreads();
     const float inv = sm[0];
@@ -1425,6 +1521,106 @@ __global__ void __launch_bounds__(256, 4) quant_per_token_fp8_fnuz_kernel(
                     | ((__builtin_amdgcn_cvt_pk_fp8_f32(bf16_to_f32(v.w & 0xffffu) * inv, bf16_to_f32(v.w >> 16) * inv, 0, false) & 0xffffu) << 16);
         orow[i] = make_uint2(p0, p1);
     }
+}
+
+__global__ void __launch_bounds__(256, 4) rmsnorm_to_fp8_fnuz_4096_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint8_t* __restrict__ out_fp8, float* __restrict__ scale, int M, float eps) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const size_t base = static_cast<size_t>(m) * 4096 + static_cast<size_t>(tid) * 16;
+    const uint4 x0 = *reinterpret_cast<const uint4*>(x + base);
+    const uint4 x1 = *reinterpret_cast<const uint4*>(x + base + 8);
+    const uint4 w0 = *reinterpret_cast<const uint4*>(w + static_cast<size_t>(tid) * 16);
+    const uint4 w1 = *reinterpret_cast<const uint4*>(w + static_cast<size_t>(tid) * 16 + 8);
+    float v[16];
+    const uint32_t xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    const uint32_t ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float a = bf16_to_f32(xs[i] & 0xffffu);
+        float b = bf16_to_f32(xs[i] >> 16);
+        v[2 * i] = a;
+        v[2 * i + 1] = b;
+        ss += a * a + b * b;
+    }
+    ss = wave_sum(ss);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) sm[tid >> 6] = ss;
+    __syncthreads();
+    const float inv_rms = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 4096.0f) + eps);
+    float am = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float y0 = v[2 * i] * inv_rms * bf16_to_f32(ws[i] & 0xffffu);
+        float y1 = v[2 * i + 1] * inv_rms * bf16_to_f32(ws[i] >> 16);
+        v[2 * i] = y0;
+        v[2 * i + 1] = y1;
+        am = fmaxf(am, fmaxf(fabsf(y0), fabsf(y1)));
+    }
+    am = wave_max(am);
+    __shared__ float sm_am[4];
+    if ((tid & 63) == 0) sm_am[tid >> 6] = am;
+    __syncthreads();
+    const float tot_am = fmaxf(fmaxf(sm_am[0], sm_am[1]), fmaxf(sm_am[2], sm_am[3]));
+    const float am_s = fmaxf(tot_am, 1e-10f);
+    const float inv = 240.0f / am_s;
+    if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+    uint4 pk;
+    uint32_t q[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i] * inv, v[4 * i + 1] * inv, 0, false);
+        q[i] = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i + 2] * inv, v[4 * i + 3] * inv, lo, true);
+    }
+    pk = make_uint4(q[0], q[1], q[2], q[3]);
+    *reinterpret_cast<uint4*>(out_fp8 + base) = pk;
+}
+
+__global__ void __launch_bounds__(256, 4) silu_mul_to_fp8_fnuz_4096_kernel(
+    const uint16_t* __restrict__ gu, uint8_t* __restrict__ out_fp8, float* __restrict__ scale, int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const size_t g_base = static_cast<size_t>(m) * 8192 + static_cast<size_t>(tid) * 16;
+    const uint4 g0 = *reinterpret_cast<const uint4*>(gu + g_base);
+    const uint4 g1 = *reinterpret_cast<const uint4*>(gu + g_base + 8);
+    const uint4 u0 = *reinterpret_cast<const uint4*>(gu + g_base + 4096);
+    const uint4 u1 = *reinterpret_cast<const uint4*>(gu + g_base + 4096 + 8);
+    const uint32_t gs[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+    const uint32_t us[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+    float v[16];
+    float am = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float ga = bf16_to_f32(gs[i] & 0xffffu);
+        float gb = bf16_to_f32(gs[i] >> 16);
+        float ua = bf16_to_f32(us[i] & 0xffffu);
+        float ub = bf16_to_f32(us[i] >> 16);
+        float ya = (ga * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(ga * 1.44269504088896340736f)))) * ua;
+        float yb = (gb * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(gb * 1.44269504088896340736f)))) * ub;
+        v[2 * i] = ya;
+        v[2 * i + 1] = yb;
+        am = fmaxf(am, fmaxf(fabsf(ya), fabsf(yb)));
+    }
+    am = wave_max(am);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) sm[tid >> 6] = am;
+    __syncthreads();
+    const float tot_am = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    const float am_s = fmaxf(tot_am, 1e-10f);
+    const float inv = 240.0f / am_s;
+    if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+    uint32_t q[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i] * inv, v[4 * i + 1] * inv, 0, false);
+        q[i] = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i + 2] * inv, v[4 * i + 3] * inv, lo, true);
+    }
+    *reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(m) * 4096 + static_cast<size_t>(tid) * 16) =
+        make_uint4(q[0], q[1], q[2], q[3]);
 }
 
 __global__ void __launch_bounds__(256, 4) requant_fp8_blk128_to_per_row_kernel(
@@ -1817,6 +2013,36 @@ void quant_per_token_fp8_fnuz(
     const uint16_t* x_bf16, uint8_t* x_fp8, float* scale_f32, int M, int K, hipStream_t stream) {
     if (M <= 0 || K <= 0) return;
     hipLaunchKernelGGL(quant_per_token_fp8_fnuz_kernel, dim3(M), dim3(256), 0, stream, x_bf16, x_fp8, scale_f32, M, K);
+}
+
+void quant_per_token_fp8_fnuz_strided(
+    const uint16_t* x_bf16, int stride_elems, uint8_t* x_fp8, float* scale_f32, int M, int K, hipStream_t stream) {
+    if (M <= 0 || K <= 0) return;
+    hipLaunchKernelGGL(quant_per_token_fp8_fnuz_strided_kernel, dim3(M), dim3(256), 0, stream,
+                       x_bf16, stride_elems, x_fp8, scale_f32, M, K);
+}
+
+void rmsnorm_to_fp8_fnuz(
+    const uint16_t* x_bf16, const uint16_t* w_bf16,
+    uint8_t* out_fp8, float* scale_f32, int M, int D, float eps, hipStream_t stream) {
+    if (M <= 0 || D <= 0) return;
+    if (D == 4096) {
+        hipLaunchKernelGGL(rmsnorm_to_fp8_fnuz_4096_kernel, dim3(M), dim3(256), 0, stream,
+                           x_bf16, w_bf16, out_fp8, scale_f32, M, eps);
+        return;
+    }
+    throw std::runtime_error("rmsnorm_to_fp8_fnuz only supports D=4096");
+}
+
+void silu_mul_to_fp8_fnuz(
+    const uint16_t* gate_up_bf16, uint8_t* out_fp8, float* scale_f32, int M, int inter, hipStream_t stream) {
+    if (M <= 0 || inter <= 0) return;
+    if (inter == 4096) {
+        hipLaunchKernelGGL(silu_mul_to_fp8_fnuz_4096_kernel, dim3(M), dim3(256), 0, stream,
+                           gate_up_bf16, out_fp8, scale_f32, M);
+        return;
+    }
+    throw std::runtime_error("silu_mul_to_fp8_fnuz only supports inter=4096");
 }
 
 void requant_fp8_blk128_to_per_row(

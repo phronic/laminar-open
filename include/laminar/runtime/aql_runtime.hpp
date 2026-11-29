@@ -422,8 +422,10 @@ struct V17MoeParams {
     int* num_tiles;
     int M, with_router, skip_topk_reduce, v16_pair, max_tiles, ep_start, ep_end, atomic_mode;
     float* acc_f32;
+    int skip_quant_x;
+    int force_m_blk;
 };
-static_assert(sizeof(V17MoeParams) == 216);
+static_assert(sizeof(V17MoeParams) == 224);
 
 struct PrefillArParams {
     uint8_t* ipc[4];
@@ -435,9 +437,11 @@ struct PrefillArParams {
     unsigned* ctl;
     int rank, tp, numel, mode, grid_wgs, hidden;
     float eps;
-    int fused_op, _pad;
+    int fused_op, in_is_f16_x4;
+    void* out_fp8;
+    float* out_fp8_s;
 };
-static_assert(sizeof(PrefillArParams) == 120);
+static_assert(sizeof(PrefillArParams) == 136);
 
 struct Ep4IpcBuf {
     uint8_t* disp_fp8;
@@ -697,7 +701,14 @@ private:
     size_t lt_ws_bytes_ = 64 * 1024 * 1024;
     hipModule_t fmha_v3_mod_[4]{};
     hipFunction_t fmha_v3_fn_[4]{};
-    mutable std::unordered_map<uint64_t, hipblasLtMatmulAlgo_t> lt_algo_cache_[4];
+    struct LtPlan {
+        hipblasLtMatmulDesc_t desc = nullptr;
+        hipblasLtMatrixLayout_t layA = nullptr;
+        hipblasLtMatrixLayout_t layB = nullptr;
+        hipblasLtMatrixLayout_t layC = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+    };
+    mutable std::unordered_map<uint64_t, LtPlan> lt_plan_cache_[4];
     bool fmha_v3_ready_ = false;
     bool initialized_ = false;
 };

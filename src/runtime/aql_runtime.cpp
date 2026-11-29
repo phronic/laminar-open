@@ -31,6 +31,13 @@ void must_dlsym(void* h, const char* sym, Fn& out) {
 AqlRuntime::~AqlRuntime() {
     for (int g = 0; g < 4; ++g) {
         (void)hipSetDevice(g);
+        for (auto& [k, pl] : lt_plan_cache_[g]) {
+            if (pl.layA) hipblasLtMatrixLayoutDestroy(pl.layA);
+            if (pl.layB) hipblasLtMatrixLayoutDestroy(pl.layB);
+            if (pl.layC) hipblasLtMatrixLayoutDestroy(pl.layC);
+            if (pl.desc) hipblasLtMatmulDescDestroy(pl.desc);
+        }
+        lt_plan_cache_[g].clear();
         if (fmha_v3_mod_[g]) (void)hipModuleUnload(fmha_v3_mod_[g]);
         if (lt_ws_[g]) (void)hipFree(lt_ws_[g]);
         if (blaslt_[g]) hipblasLtDestroy(blaslt_[g]);
@@ -381,56 +388,50 @@ int AqlRuntime::gemm_fp8_scaled_nt(
     const uint8_t* B_fp8, const float* scale_b,
     uint16_t* C_bf16, hipStream_t s) const {
     if (gpu < 0 || gpu >= 4 || !blaslt_[gpu] || M <= 0 || N <= 0 || K <= 0) return -1;
-    hipblasLtMatmulDesc_t desc = nullptr;
-    hipblasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
-    hipblasLtMatmulPreference_t pref = nullptr;
-    hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
-    hipblasLtMatmulMatrixScale_t sc_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
     float alpha = 1.0f, beta = 0.0f;
-    int rc = 0;
-    if (hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return -2;
-    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_b, sizeof(scale_b));
-    hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_a, sizeof(scale_a));
-    hipblasLtMatrixLayoutCreate(&layA, HIP_R_8F_E4M3_FNUZ, K, N, K);
-    hipblasLtMatrixLayoutCreate(&layB, HIP_R_8F_E4M3_FNUZ, K, M, K);
-    hipblasLtMatrixLayoutCreate(&layC, HIP_R_16BF, N, M, N);
     const uint64_t key = (static_cast<uint64_t>(M) << 36) ^ (static_cast<uint64_t>(N) << 18) ^ static_cast<uint64_t>(K);
-    auto it = lt_algo_cache_[gpu].find(key);
-    hipblasLtMatmulAlgo_t algo{};
-    bool have_algo = false;
-    if (it != lt_algo_cache_[gpu].end()) {
-        algo = it->second;
-        have_algo = true;
+    auto it = lt_plan_cache_[gpu].find(key);
+    LtPlan* plan = nullptr;
+    if (it != lt_plan_cache_[gpu].end()) {
+        plan = &it->second;
     } else {
+        LtPlan np{};
+        hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+        hipblasLtMatmulMatrixScale_t sc_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+        if (hipblasLtMatmulDescCreate(&np.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return -2;
+        hipblasLtMatmulDescSetAttribute(np.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        hipblasLtMatmulDescSetAttribute(np.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        hipblasLtMatmulDescSetAttribute(np.desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
+        hipblasLtMatmulDescSetAttribute(np.desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
+        hipblasLtMatmulDescSetAttribute(np.desc, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_b, sizeof(scale_b));
+        hipblasLtMatmulDescSetAttribute(np.desc, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_a, sizeof(scale_a));
+        hipblasLtMatrixLayoutCreate(&np.layA, HIP_R_8F_E4M3_FNUZ, K, N, K);
+        hipblasLtMatrixLayoutCreate(&np.layB, HIP_R_8F_E4M3_FNUZ, K, M, K);
+        hipblasLtMatrixLayoutCreate(&np.layC, HIP_R_16BF, N, M, N);
+        hipblasLtMatmulPreference_t pref = nullptr;
         hipblasLtMatmulPreferenceCreate(&pref);
         hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes_, sizeof(lt_ws_bytes_));
         hipblasLtMatmulHeuristicResult_t heur[1];
         int n_ret = 0;
-        auto st_h = hipblasLtMatmulAlgoGetHeuristic(blaslt_[gpu], desc, layA, layB, layC, layC, pref, 1, heur, &n_ret);
+        auto st_h = hipblasLtMatmulAlgoGetHeuristic(blaslt_[gpu], np.desc, np.layA, np.layB, np.layC, np.layC, pref, 1, heur, &n_ret);
         hipblasLtMatmulPreferenceDestroy(pref);
-        if (st_h == HIPBLAS_STATUS_SUCCESS && n_ret > 0) {
-            algo = heur[0].algo;
-            lt_algo_cache_[gpu].emplace(key, algo);
-            have_algo = true;
+        if (st_h != HIPBLAS_STATUS_SUCCESS || n_ret <= 0) {
+            hipblasLtMatrixLayoutDestroy(np.layA);
+            hipblasLtMatrixLayoutDestroy(np.layB);
+            hipblasLtMatrixLayoutDestroy(np.layC);
+            hipblasLtMatmulDescDestroy(np.desc);
+            return -3;
         }
+        np.algo = heur[0].algo;
+        auto [ins, _] = lt_plan_cache_[gpu].emplace(key, np);
+        plan = &ins->second;
     }
-    if (!have_algo) {
-        rc = -3;
-    } else {
-        auto st_m = hipblasLtMatmul(
-            blaslt_[gpu], desc, &alpha, B_fp8, layA, A_fp8, layB, &beta,
-            C_bf16, layC, C_bf16, layC, &algo, lt_ws_[gpu], lt_ws_bytes_, s);
-        if (st_m != HIPBLAS_STATUS_SUCCESS) rc = -4;
-    }
-    hipblasLtMatrixLayoutDestroy(layA);
-    hipblasLtMatrixLayoutDestroy(layB);
-    hipblasLtMatrixLayoutDestroy(layC);
-    hipblasLtMatmulDescDestroy(desc);
-    return rc;
+    hipblasLtMatmulDescSetAttribute(plan->desc, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_b, sizeof(scale_b));
+    hipblasLtMatmulDescSetAttribute(plan->desc, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_a, sizeof(scale_a));
+    auto st_m = hipblasLtMatmul(
+        blaslt_[gpu], plan->desc, &alpha, B_fp8, plan->layA, A_fp8, plan->layB, &beta,
+        C_bf16, plan->layC, C_bf16, plan->layC, &plan->algo, lt_ws_[gpu], lt_ws_bytes_, s);
+    return (st_m == HIPBLAS_STATUS_SUCCESS) ? 0 : -4;
 }
 
 }  // namespace laminar::rt

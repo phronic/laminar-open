@@ -122,7 +122,19 @@ void pack_lm_head_bf16_gpu(const uint16_t* w_bf16, uint16_t* w_pack, int nvalid,
 void quant_per_token_fp8_fnuz(
     const uint16_t* x_bf16, uint8_t* x_fp8, float* scale_f32,
     int M, int K, hipStream_t stream);
-// 12. Requant block-128 FP8 E4M3FNUZ [N, K] + s_blk[ceil(N/128), K/128] -> per-row FP8 E4M3FNUZ [N, K] + s_row[N]
+// 11b. Strided per-row FP8 quantization: x_bf16[M, stride] (taking cols [0..K)) -> x_fp8[M, K] + scale_f32[M]
+void quant_per_token_fp8_fnuz_strided(
+    const uint16_t* x_bf16, int stride_elems, uint8_t* x_fp8, float* scale_f32,
+    int M, int K, hipStream_t stream);
+// 11c. Fused RMSNorm -> per-row FP8 E4M3FNUZ (eliminates intermediate BF16 round-trip!)
+void rmsnorm_to_fp8_fnuz(
+    const uint16_t* x_bf16, const uint16_t* w_bf16,
+    uint8_t* out_fp8, float* scale_f32,
+    int M, int D, float eps, hipStream_t stream);
+// 11d. Fused SiLU(gate)*up -> per-row FP8 E4M3FNUZ (for Dense MLP & DFlash MLP!)
+void silu_mul_to_fp8_fnuz(
+    const uint16_t* gate_up_bf16, uint8_t* out_fp8, float* scale_f32,
+    int M, int inter, hipStream_t stream);
 void requant_fp8_blk128_to_per_row(
     const uint8_t* w_blk, const float* s_blk, uint8_t* w_row, float* s_row,
     int N, int K, hipStream_t stream);
