@@ -210,6 +210,10 @@ public:
     /// Optional hook called before committing a finished request's KV slots into the radix prefix cache
     /// (used by Dual-Topology DP4+EP4 to ensure TP4 KV slabs are synced before radix commit).
     virtual void on_request_finished(GenerationRequest& req) { (void)req; }
+    /// Batched variant called when multiple requests finish on the same decode burst (avoids N serial GPU syncs!).
+    virtual void on_requests_finished(const std::vector<GenerationRequest*>& reqs) {
+        for (auto* r : reqs) if (r) on_request_finished(*r);
+    }
     virtual Json runtime_info() const {
         Json j = Json::object();
         j["model_type"] = model_type();

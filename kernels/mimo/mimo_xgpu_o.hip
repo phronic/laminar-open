@@ -4373,6 +4373,7 @@ struct DflashPreDraftParams {
 //   bit 7: win_ind_i64
 //   bit 8: win_idx_i32
 //   bit 9: map_i64
+//   bit 11 (Pre): use the trained DFlash 1024-token prefix window
 
 __device__ __forceinline__ int64_t load_i32_or_i64(const void* ptr, int idx, int is_i64) {
   return is_i64 ? reinterpret_cast<const int64_t*>(ptr)[idx]
@@ -4397,6 +4398,10 @@ __global__ void __launch_bounds__(256, 4) dflash_pre_draft_setup_kernel(DflashPr
   const int win_ind_i64 = (p.flags >> 7) & 1;
   const int win_idx_i32 = (p.flags >> 8) & 1;
   const int map_i64     = (p.flags >> 9) & 1;
+  constexpr int kDflashSwa1024 = 1 << 11;
+  auto prefix_count = [&](int64_t len) -> int64_t {
+    return (p.flags & kDflashSwa1024) && len > 1024 ? 1024 : len;
+  };
 
   const int n_tok = p.bs * p.block_size;
   const int n_embed_wgs = (p.embed_weight && p.g_input_embeds) ? n_tok : 0;
@@ -4446,7 +4451,7 @@ __global__ void __launch_bounds__(256, 4) dflash_pre_draft_setup_kernel(DflashPr
         if (p.g_req_pool_indices) p.g_req_pool_indices[b] = req_idx;
         if (p.g_seq_lens) p.g_seq_lens[b] = len;
         if (p.qo_indptr) store_i32_or_i64(p.qo_indptr, b + 1, (int64_t)(b + 1) * p.block_size, qo_i64);
-        full_acc += len;
+        full_acc += prefix_count(len);
         if (p.kv_indptr) store_i32_or_i64(p.kv_indptr, b + 1, full_acc, kv_ind_i64);
         if (p.swa_size > 0) {
           const int64_t wlen = (len < (int64_t)p.swa_size) ? len : (int64_t)p.swa_size;
@@ -4483,11 +4488,12 @@ __global__ void __launch_bounds__(256, 4) dflash_pre_draft_setup_kernel(DflashPr
     const int b = kv_bid / p.full_wgs_per_req;
     const int sub = kv_bid % p.full_wgs_per_req;
     int64_t kv_off = 0;
-    for (int i = 0; i < b; ++i) kv_off += load_i32_or_i64(p.prefix_lens, i, len_i64);
-    const int32_t kv_len = (int32_t)load_i32_or_i64(p.prefix_lens, b, len_i64);
+    for (int i = 0; i < b; ++i) kv_off += prefix_count(load_i32_or_i64(p.prefix_lens, i, len_i64));
+    const int64_t pref = load_i32_or_i64(p.prefix_lens, b, len_i64);
+    const int32_t kv_len = (int32_t)prefix_count(pref);
     if (kv_len <= 0) return;
     const int64_t req_idx = load_i32_or_i64(p.req_pool_indices, b, req_i64);
-    const int32_t* src = p.req_to_token + req_idx * p.req_to_token_stride;
+    const int32_t* src = p.req_to_token + req_idx * p.req_to_token_stride + (pref - kv_len);
     void* dst = kv_idx_i32
         ? (void*)(reinterpret_cast<int32_t*>(p.kv_indices) + kv_off)
         : (void*)(reinterpret_cast<int64_t*>(p.kv_indices) + kv_off);

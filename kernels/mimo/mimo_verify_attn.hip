@@ -5133,7 +5133,8 @@ __device__ __forceinline__ void store_v_transposed_dpp4(v4i vv, int t2, int d_of
 // - Full 64-bit `kv_start` + `sl * stride0` addressing (safe up to 4M+ total KV tokens!)
 // - Supports BF16 (`KV_FP8=0`), `float8_e4m3fnuz` (`KV_FP8=1`), `float8_e4m3fn` (`KV_FP8=2`) with 0 spills!
 template <int Q_STRIDE, bool CAUSAL, bool FAST_I32, int KV_FP8 = 0, int GQA_H = 16, int D_QK_T = D_QK>
-__global__ void __launch_bounds__(((GQA_H == 8 || Q_STRIDE == 4) ? 128 : 256), (GQA_H == 8 || Q_STRIDE == 4) ? 4 : 2)
+__global__ void __launch_bounds__(GQA_H * Q_STRIDE * 2,
+    (GQA_H * Q_STRIDE == 32) ? 1 : ((GQA_H == 8 || Q_STRIDE == 4) ? 4 : 2))
 mimo_verify_attn_flat_32x32_1xhbm_stage1(Params p) {
   constexpr int H_PER_WAVE = 32 / Q_STRIDE;  // 8 (Q_STRIDE=4) or 4 (Q_STRIDE=8)
   constexpr int NWAVES = GQA_H / H_PER_WAVE; // 4 (GQA_H=16,Q=8), 2 (GQA_H=16,Q=4 or GQA_H=8,Q=8), 1 (GQA_H=8,Q=4)
@@ -5454,6 +5455,237 @@ mimo_verify_attn_flat_32x32_1xhbm_stage1(Params p) {
       *reinterpret_cast<v4i*>(part_o_h + row_off * D_V + c_e * 16 + 8) = *reinterpret_cast<const v4i*>(&sm.epi.o[wave][lane >> 3][c_e * 16 + 8]);
     }
   }
+}
+
+// Four heads per wave, four waves sharing one schedule. Unlike the small-batch
+// reducer, the large-batch case usually has only 2-3 partials per output.
+template <int BLK_SHIFT>
+__global__ void __launch_bounds__(256) dp4_flat_reduce(Params p) {
+  const int seq = blockIdx.x, m = blockIdx.z;
+  __shared__ int cum[65];
+  compute_wg_schedule(p, p.num_splits, BLK_SHIFT, cum);
+  __syncthreads();
+  const int beg = cum[seq], end = cum[seq + 1];
+  const int qh = blockIdx.y * 16 + (threadIdx.x >> 4);
+  const int lane = threadIdx.x & 15;
+  const int qi64 = (p.kv_idx_i64 >> 1) & 1;
+  const int64_t q0 = p.qo_indptr ? load_idx(p.qo_indptr, seq, qi64) : (int64_t)seq * p.max_q_len;
+  if (p.qo_indptr && q0 + m >= load_idx(p.qo_indptr, seq + 1, qi64)) return;
+  const size_t row = ((size_t)m * p.nq + qh) * p.num_splits;
+  const float2* ml = reinterpret_cast<const float2*>(p.part_ml) + row;
+  const __half* src = reinterpret_cast<const __half*>(p.part_o) + row * D_V + lane * 8;
+  const float sink = p.sinks ? load_sink(p.sinks, qh, p.sink_bf16) * LOG2E : -1e30f;
+  float mx = sink;
+  for (int sp = beg + lane; sp < end; sp += 16) mx = fmaxf(mx, ml[sp].x);
+  mx = max16(mx);
+  float den = p.sinks ? fast_exp2f(sink - mx) : 0.f;
+  float sum[8] = {};
+  for (int sp = beg; sp < end; ++sp) {
+    const float2 stats = ml[sp];
+    const float w = fast_exp2f(stats.x - mx) * stats.y;
+    using half8 = _Float16 __attribute__((ext_vector_type(8)));
+    const half8 ov = *reinterpret_cast<const half8*>(src + sp * D_V);
+    den += w;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sum[j] = fmaf((float)ov[j], w, sum[j]);
+  }
+  const float inv = den > 0.f ? fast_rcpf(den) : 0.f;
+  uint16_t out[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) out[j] = f2bf(sum[j] * inv);
+  *reinterpret_cast<v4i*>(p.out + ((q0 + m) * p.nq + qh) * D_V + lane * 8) =
+      *reinterpret_cast<const v4i*>(out);
+}
+
+template <int Q, bool FAST_I32>
+static void launch_large_dflash(Params p, hipStream_t s) {
+  hipLaunchKernelGGL((mimo_verify_attn_flat_32x32_1xhbm_stage1<Q, false, FAST_I32, 0, 8, 128>),
+                     dim3(p.num_splits, p.nq / 8), dim3(Q * 16), 0, s, p);
+  if (p.nq >= 64 && p.nq % 16 == 0)
+    hipLaunchKernelGGL((dp4_flat_reduce<5>), dim3(p.bs, p.nq / 16, p.max_q_len), dim3(256), 0, s, p);
+  else
+    hipLaunchKernelGGL((mimo_verify_attn_flat_q8_stage2<5, 128, 1, FAST_I32>),
+                       dim3(p.bs, p.nq, p.max_q_len), dim3(64), 0, s, p);
+}
+
+// One block owns eight heads, including all query positions and all 128
+// output channels. Five waves split the KV band in 32-position tiles.
+// K, V and the weighted FP32 partials time-share the same 10 KiB of LDS.
+template <int KV_FP8>
+__device__ __forceinline__ v4i load_swa8(const uint16_t* cache, int64_t off) {
+  if constexpr (KV_FP8 == 0)
+    return __builtin_nontemporal_load(reinterpret_cast<const v4i*>(cache + off));
+  else
+    return fp8x8_to_v4i<KV_FP8>(*reinterpret_cast<const uint64_t*>(
+        reinterpret_cast<const uint8_t*>(cache) + off));
+}
+
+template <int Q, int KV_FP8>
+__global__ void __launch_bounds__(320) swa_gqa8_1xhbm(Params p) {
+  const int b = blockIdx.x, h0 = blockIdx.y * 8, kvh = h0 * p.nkv / p.nq;
+  const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+  const int kg = lane >> 5, col = lane & 31;
+  const int qi64 = (p.kv_idx_i64 >> 1) & 1, ki64 = (p.kv_idx_i64 >> 2) & 1;
+  const int64_t q0 = p.qo_indptr ? load_idx(p.qo_indptr, b, qi64) : (int64_t)b * p.max_q_len;
+  const int qlen = p.qo_indptr ? (int)(load_idx(p.qo_indptr, b+1, qi64) - q0) : p.max_q_len;
+  if (qlen <= 0) return;
+  const int64_t k0 = load_idx(p.kv_indptr, b, ki64);
+  const int pref = (int)(load_idx(p.kv_indptr, b+1, ki64) - k0);
+  const int total = p.append_extend_kv ? pref + qlen : pref;
+  const int pos0 = total - qlen;
+  const int base = max(0, pos0 - p.sliding_window) + 32 * wave;
+  const int tok = base + col;
+  const int64_t slot = tok >= total ? -1 :
+      (p.append_extend_kv && tok >= pref ? load_idx(p.cache_loc, q0 + tok - pref, p.loc_i64) :
+                                           load_idx(p.kv_indices, k0 + tok, p.kv_idx_i64 & 1));
+
+  const int t4 = lane & 3, c8 = (lane >> 2) & 7;
+  v4i v[4][2];
+  v4i packed_k[D_QK / 64][4];
+#pragma unroll
+  for (int panel = 0; panel < 4; ++panel) {
+    const int src_lane = panel * 8 + kg * 4 + t4;
+    const int64_t vs = __shfl(slot, src_lane, 64);
+    const int64_t koff = (vs < 0 ? 0 : vs) * p.k_stride0 + kvh * D_QK + c8 * 8;
+#pragma unroll
+    for (int chunk = 0; chunk < D_QK / 64; ++chunk)
+      packed_k[chunk][panel] = base + src_lane < total ?
+          load_swa8<KV_FP8>(p.k_cache, koff + chunk * 64) : (v4i){};
+    const int64_t voff = vs * p.v_stride0 + kvh * D_V + c8 * 8;
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+      v[panel][j] = vs >= 0 ? load_swa8<KV_FP8>(p.v_cache, voff + j * 64) : (v4i){};
+  }
+  __shared__ union {
+    v4i kt[5][16][8];
+    uint64_t vt[5][2][D_V];
+    v4f partial[5][2][64];
+  } sm;
+  v4i k[D_QK / 16];
+#pragma unroll
+  for (int chunk = 0; chunk < D_QK / 64; ++chunk) {
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int t = i * 8 + kg * 4 + t4;
+        sm.kt[wave][t][c8 ^ (t & 7)] = packed_k[chunk][half*2+i];
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      if (col / 16 == half) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) k[chunk*4+j] = sm.kt[wave][col & 15][(j*2+kg) ^ (col & 7)];
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+  }
+  __shared__ float2 stats[5][32];
+  const float scale = p.sm_scale * get_k_scale<KV_FP8>(p, kvh) * LOG2E;
+  const float vscale = get_v_scale<KV_FP8>(p, kvh);
+#pragma unroll
+  for (int group = 0; group < Q / 4; ++group) {
+    const int head = h0 + (group * 32 + col) / Q;
+    const int qm = col & (Q-1);
+    v16f logits = {};
+    const uint16_t* qp = p.q + ((q0 + qm) * p.nq + head) * D_QK + kg * 8;
+#pragma unroll
+    for (int j = 0; j < D_QK / 16; ++j) {
+      const v4i q = qm < qlen ? *reinterpret_cast<const v4i*>(qp + j * 16) : (v4i){};
+      logits = __builtin_amdgcn_mfma_f32_32x32x8bf16_1k(s01(k[j]), s01(q), logits, 0, 0, 0);
+      logits = __builtin_amdgcn_mfma_f32_32x32x8bf16_1k(s23(k[j]), s23(q), logits, 0, 0, 0);
+    }
+    float mx = -INFINITY;
+    if (base >= pos0 + qlen - 1 - p.sliding_window && base + 31 <= pos0 && base + 31 < total) {
+      logits *= scale;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) mx = fmaxf(mx, logits[j]);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const int t = base + (j >> 2) * 8 + kg * 4 + (j & 3);
+        const int qpos = pos0 + qm;
+        logits[j] = t < total && t <= qpos && qpos - t <= p.sliding_window ?
+                    logits[j] * scale : -INFINITY;
+        mx = fmaxf(mx, logits[j]);
+      }
+    }
+    mx = fmaxf(mx, __shfl_xor(mx, 32));
+    const float safe_mx = mx == -INFINITY ? 0.f : mx;
+    float den = 0.f;
+    v4s prob[4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const float vj = fast_exp2f(logits[j] - safe_mx);
+      den += vj;
+      prob[j >> 2][j & 3] = f2bf(vj);
+    }
+    den += __shfl_xor(den, 32);
+    if (kg == 0) stats[wave][col] = make_float2(mx, den);
+    v16f acc[4] = {};
+#pragma unroll
+    for (int panel = 0; panel < 4; ++panel) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j)
+        store_v_transposed_dpp4(v[panel][j], t4, c8 * 8 + j * 64, sm.vt[wave][kg]);
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+      for (int d = 0; d < 4; ++d) {
+        const v4s vt = __builtin_bit_cast(v4s, sm.vt[wave][kg][d * 32 + col]);
+        acc[d] = __builtin_amdgcn_mfma_f32_32x32x8bf16_1k(vt, prob[panel], acc[d], 0, 0, 0);
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+    __syncthreads();
+    const float sink = p.sinks ? load_sink(p.sinks, head, p.sink_bf16) * LOG2E : -INFINITY;
+    float gmax = sink;
+#pragma unroll
+    for (int w = 0; w < 5; ++w) gmax = fmaxf(gmax, stats[w][col].x);
+    if (gmax == -INFINITY) gmax = 0.f;
+    float gden = fast_exp2f(sink - gmax);
+#pragma unroll
+    for (int w = 0; w < 5; ++w)
+      gden += stats[w][col].y * fast_exp2f(stats[w][col].x - gmax);
+    const float weight = gden > 0.f ? fast_exp2f(mx - gmax) * vscale * fast_rcpf(gden) : 0.f;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          v4f vals;
+#pragma unroll
+          for (int r = 0; r < 4; ++r) vals[r] = acc[d][half*8+j*4+r] * weight;
+          sm.partial[wave][j][lane] = vals;
+        }
+        __syncthreads();
+        if (tid < 128) {
+          const int src_lane = ((tid & 1) << 5) + (tid >> 2), j = (tid >> 1) & 1;
+          const int row = group * 32 + (tid >> 2);
+          if ((row & (Q-1)) < qlen) {
+            v4f sum = {};
+#pragma unroll
+            for (int w = 0; w < 5; ++w) sum += sm.partial[w][j][src_lane];
+            uint16_t out[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) out[r] = f2bf(sum[r]);
+            const int chan = d * 32 + half * 16 + (tid & 3) * 4;
+            uint16_t* dst = p.out + ((q0 + (row & (Q-1))) * p.nq + h0 + row / Q) * D_V + chan;
+            *reinterpret_cast<uint64_t*>(dst) = __builtin_bit_cast(uint64_t, out);
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+}
+
+template <int Q>
+static void launch_swa_gqa8(const Params& p, hipStream_t s) {
+  const dim3 grid(p.bs, p.nq / 8);
+  if (p.kv_fp8)
+    hipLaunchKernelGGL((swa_gqa8_1xhbm<Q, 1>), grid, dim3(320), 0, s, p);
+  else
+    hipLaunchKernelGGL((swa_gqa8_1xhbm<Q, 0>), grid, dim3(320), 0, s, p);
 }
 
 // =========================================================================
@@ -6249,23 +6481,13 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
         }
         return (int)hipGetLastError();
       } else {
-        // High-batch DFlash (bs=33..64): 2-wave 32x32x8 1x-HBM Stage 1 (D_QK_T=128, GQA_H=8, DPP V-transpose, skip-alpha!)
-        // 608 splits on TP8 (nq=8 -> 608 WGs = 2 WGs/CU), 304 splits on TP4 (nq=16 -> 608 WGs = 2 WGs/CU).
-        p.num_splits = (p.nq == 8) ? 608 : 304;
-        if (fast_i32) {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_flat_32x32_1xhbm_stage1<8, false, true, 0, 8, 128>),
-              dim3(p.num_splits, p.nq / 8), dim3(128), 0, s, p);
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_flat_q8_stage2<5, 128, 1, true>),
-              dim3(p.bs, p.nq, p.max_q_len), dim3(64), 0, s, p);
+        p.num_splits = p.nq >= 64 ? 128 : ((p.nq == 8) ? 608 : 304);
+        if (p.max_q_len <= 4) {
+          if (fast_i32) mimo_verify_attn::launch_large_dflash<4, true>(p, s);
+          else mimo_verify_attn::launch_large_dflash<4, false>(p, s);
         } else {
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_flat_32x32_1xhbm_stage1<8, false, false, 0, 8, 128>),
-              dim3(p.num_splits, p.nq / 8), dim3(128), 0, s, p);
-          hipLaunchKernelGGL(
-              (mimo_verify_attn::mimo_verify_attn_flat_q8_stage2<5, 128, 1, false>),
-              dim3(p.bs, p.nq, p.max_q_len), dim3(64), 0, s, p);
+          if (fast_i32) mimo_verify_attn::launch_large_dflash<8, true>(p, s);
+          else mimo_verify_attn::launch_large_dflash<8, false>(p, s);
         }
         return (int)hipGetLastError();
       }
@@ -6355,6 +6577,11 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
               (mimo_verify_attn::mimo_verify_attn_swa_1pass_dv<1, 16, 64, 9, 1>),
               dim3(p_in.bs, p_in.nq, 2), dim3(576), 0, s, p_in);
         }
+      } else if (p_in.bs >= 16 && p_in.max_q_len <= 8 && p_in.nq % 8 == 0 &&
+                 gqa % 8 == 0 && p_in.nq % p_in.nkv == 0 && p_in.d_qk == 192 &&
+                 (kv_fp8 == 0 || kv_fp8 == 1) && p_in.is_causal) {
+        if (p_in.max_q_len <= 4) mimo_verify_attn::launch_swa_gqa8<4>(p_in, s);
+        else mimo_verify_attn::launch_swa_gqa8<8>(p_in, s);
       } else if (p_in.max_q_len <= 4 && gqa >= 4 && (p_in.nq % 4 == 0)) {
         if (kv_fp8 == 0) {
           hipLaunchKernelGGL(
@@ -6659,7 +6886,7 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
       } else {
         if (p.bs >= 16 && p.max_q_len <= 4) {
           // High-Batch Q=2..4: 4-wave 16x16x16 1x-HBM (115 VGPRs, 10.5 KB LDS -> 4 WGs/CU = 16 waves/CU, HALF FLOPs!)
-          p.num_splits = 608;
+          p.num_splits = p.nq >= 64 ? 152 : 608;
           if (kv_fp8 == 0) {
             if (fast_i32) {
               hipLaunchKernelGGL(
@@ -6693,7 +6920,10 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
           } else {
             return -4;
           }
-          if (fast_i32) {
+          if (p.nq >= 64) {
+            hipLaunchKernelGGL((mimo_verify_attn::dp4_flat_reduce<4>),
+                               dim3(p.bs, p.nq / 16, p.max_q_len), dim3(256), 0, s, p);
+          } else if (fast_i32) {
             hipLaunchKernelGGL(
                 (mimo_verify_attn::mimo_verify_attn_flat_q8_stage2<4, 128, 1, true>),
                 dim3(p.bs, p.nq, p.max_q_len), dim3(64), 0, s, p);
@@ -6706,7 +6936,7 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
         }
         if (p.bs >= 16) {
           // High-Batch Q=5..8: 4-wave 32x32x8 1x-HBM Stage 1 (608 WGs = 2 WGs/CU, DPP V-transpose, skip-alpha!)
-          p.num_splits = 608;
+          p.num_splits = p.nq >= 64 ? 152 : 608;
           {
             if (kv_fp8 == 0) {
               if (fast_i32) {

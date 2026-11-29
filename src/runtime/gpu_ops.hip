@@ -3551,7 +3551,8 @@ __global__ void batch_build_draft_meta_kernel(
     int64_t mask_token_id,
     int64_t* __restrict__ dyn_tok_ids,
     int32_t* __restrict__ dyn_kv_offsets,
-    int32_t* __restrict__ dyn_q_offsets) {
+    int32_t* __restrict__ dyn_q_offsets,
+    int dflash_sliding_window) {
     const int tid = threadIdx.x;
     const int active_b = *active_b_ptr;
     if (tid == 0) {
@@ -3559,7 +3560,10 @@ __global__ void batch_build_draft_meta_kernel(
         dyn_kv_offsets[0] = 0;
         dyn_q_offsets[0] = 0;
         for (int b = 0; b < B_pad; ++b) {
-            if (b < active_b) kv_acc += prefix_lens[b];
+            if (b < active_b) {
+                const int pref = prefix_lens[b];
+                kv_acc += dflash_sliding_window > 0 ? min(pref, dflash_sliding_window) : pref;
+            }
             dyn_kv_offsets[b + 1] = kv_acc;
             dyn_q_offsets[b + 1] = (b + 1) * W;
         }
@@ -3589,8 +3593,9 @@ __global__ void batch_copy_draft_kv_slots_kernel(
     if (b >= active_b) return;
     const int pref = prefix_lens[b];
     const int kv_off = dyn_kv_offsets[b];
-    const int32_t* src = req_to_token + static_cast<size_t>(b) * max_pos_stride;
-    for (int i = tid; i < pref; i += blockDim.x) {
+    const int len = dyn_kv_offsets[b + 1] - kv_off;
+    const int32_t* src = req_to_token + static_cast<size_t>(b) * max_pos_stride + (pref - len);
+    for (int i = tid; i < len; i += blockDim.x) {
         dyn_kv_slots[kv_off + i] = src[i];
     }
 }
@@ -4125,12 +4130,13 @@ void batch_build_draft_inputs_gpu(
     const int32_t* prefix_lens, const int32_t* cand_tokens,
     const int32_t* active_b_ptr, int B_pad, int block_size, int64_t mask_token_id,
     int64_t* dyn_tok_ids, int32_t* dyn_kv_slots,
-    int32_t* dyn_kv_offsets, int32_t* dyn_q_offsets, hipStream_t stream) {
+    int32_t* dyn_kv_offsets, int32_t* dyn_q_offsets, hipStream_t stream,
+    int dflash_sliding_window) {
     if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
     hipLaunchKernelGGL(
         batch_build_draft_meta_kernel, dim3(1), dim3(256), 0, stream,
         prefix_lens, cand_tokens, active_b_ptr, B_pad, block_size, mask_token_id,
-        dyn_tok_ids, dyn_kv_offsets, dyn_q_offsets);
+        dyn_tok_ids, dyn_kv_offsets, dyn_q_offsets, dflash_sliding_window);
     hipLaunchKernelGGL(
         batch_copy_draft_kv_slots_kernel, dim3(B_pad), dim3(256), 0, stream,
         req_to_token, max_pos_stride, prefix_lens, active_b_ptr,

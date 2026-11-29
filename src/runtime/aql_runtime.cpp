@@ -151,6 +151,8 @@ void AqlRuntime::init(const std::string& kernel_dir) {
     must_dlsym(h_xgmi_, "ep4_xgmi_dispatch_fp8_launch", fn_ep4_disp_fp8_launch_);
     must_dlsym(h_xgmi_, "ep4_xgmi_combine_bf16_launch", fn_ep4_comb_bf16_launch_);
     must_dlsym(h_xgmi_, "ep4_xgmi_combine_fp8_launch", fn_ep4_comb_fp8_launch_);
+    must_dlsym(h_xgmi_, "ep4_xgmi_dispatch_fp8_eo", fn_ep4_disp_fp8_eo_launch_);
+    must_dlsym(h_xgmi_, "ep4_xgmi_combine_f16_fp8", fn_ep4_comb_f16_fp8_launch_);
     must_dlsym(h_pfar_, "mimo_prefill_ar_ipc_bytes", fn_pfar_ipc_);
     must_dlsym(h_pfar_, "mimo_prefill_ar_launch", fn_pfar_launch_);
     must_dlsym(h_rkv_, "mimo_rope_kv_launch", fn_rkv_launch_);
@@ -445,6 +447,12 @@ int AqlRuntime::launch_ep4_combine_bf16(const Ep4Params& p, int grid_wgs, hipStr
 }
 int AqlRuntime::launch_ep4_combine_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
     return fn_ep4_comb_fp8_launch_(&p, grid_wgs, s);
+}
+int AqlRuntime::launch_ep4_dispatch_fp8_eo(const Ep4FusedParams& p, int grid_wgs, hipStream_t s) const {
+    return fn_ep4_disp_fp8_eo_launch_(&p, grid_wgs, s);
+}
+int AqlRuntime::launch_ep4_combine_f16_fp8(const Ep4FusedParams& p, int grid_wgs, hipStream_t s) const {
+    return fn_ep4_comb_f16_fp8_launch_(&p, grid_wgs, s);
 }
 int AqlRuntime::launch_prefill_ar(const PrefillArParams& p, hipStream_t s) const {
     return fn_pfar_launch_(&p, s);

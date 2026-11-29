@@ -832,6 +832,9 @@ void test_fused_fp8_ar_and_v17_abi() {
     static_assert(offsetof(rt::V17MoeParams, skip_quant_x) == 216);
     static_assert(offsetof(rt::V17MoeParams, force_m_blk) == 220);
     static_assert(offsetof(rt::V17MoeParams, yield_flag) == 224);
+    static_assert(sizeof(rt::Ep4Params) == 464);
+    static_assert(sizeof(rt::Ep4FusedParams) == 536);
+    static_assert(offsetof(rt::Ep4FusedParams, ep_xq_eo_out) == 464);
     namespace fs = std::filesystem;
     fs::path kdir = fs::path("build") / "kernels";
     if (fs::exists(kdir / "liblaminar_prefill_ar.so") && fs::exists(kdir / "liblaminar_tp4_moe.so")) {
@@ -849,7 +852,14 @@ void test_fused_fp8_ar_and_v17_abi() {
         assert(fn_moe_sz() == static_cast<int>(sizeof(rt::V17MoeParams)));
         dlclose(h_moe);
     }
-    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (PrefillArParams=176B, V17MoeParams=232B exact ABI match)\n");
+    if (fs::exists(kdir / "liblaminar_xgmi.so")) {
+        void* h_xg = dlopen((kdir / "liblaminar_xgmi.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        assert(h_xg != nullptr);
+        assert(dlsym(h_xg, "ep4_xgmi_dispatch_fp8_eo") != nullptr);
+        assert(dlsym(h_xg, "ep4_xgmi_combine_f16_fp8") != nullptr);
+        dlclose(h_xg);
+    }
+    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (PrefillArParams=176B, V17MoeParams=232B, Ep4FusedParams=536B exact ABI match)\n");
 }
 
 void test_lam_binary_cache_format() {

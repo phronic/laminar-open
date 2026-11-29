@@ -469,9 +469,11 @@ bool LaminarScheduler::step_once() {
                     }
                 }
             }
-            // Only interrupt decode for pure prefill_batch when piggybacking is disabled or not eligible
+            // Only interrupt decode for pure prefill_batch when piggybacking is disabled, ineligible,
+            // or a large burst (>=32 short prompts) should sweep in one fast prefill_batch into DP4+EP4!
             bool can_piggyback_now = cfg_.enable_piggyback && model_.supports_piggyback() &&
                                      has_decode && has_piggyback_eligible_prefill &&
+                                     short_cnt < 32 &&
                                      active_dec_count >= 1 &&
                                      active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64) &&
                                      !model_.is_bulk_slice_running();
@@ -486,7 +488,8 @@ bool LaminarScheduler::step_once() {
     bool run_decode = has_decode &&
                       (!has_prefill ||
                        (spatial_mode && !phase_split_mode && bulk_running) ||
-                       (cfg_.enable_piggyback && model_.supports_piggyback() && has_piggyback_eligible_prefill &&
+                       (!has_batchable_short_prefill && cfg_.enable_piggyback && model_.supports_piggyback() &&
+                        has_piggyback_eligible_prefill &&
                         active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64)) ||
                        (!has_batchable_short_prefill && decode_turns_since_prefill_ < max_dec_turns));
     if (run_decode) {
@@ -762,16 +765,27 @@ bool LaminarScheduler::step_once() {
                 }
                 double batch_ema = (batch_ema_cnt > 0) ? (batch_ema_sum / batch_ema_cnt) : 0.0;
                 elastic_plan.req_w.resize(B, 8);
+                // For high-batch (B >= 32), anchor the padded graph bucket ceiling `bucket_cap` on `batch_ema`
+                // (not the single loudest outlier out of 256 requests, which previously dragged W=4 -> W=6 = +50% cost!).
+                int bucket_cap = std::min(8, std::max(2, caps.max_spec_block));
+                if (B >= 32 && cfg_.spec_block_size == 0 && cfg_.adaptive_spec) {
+                    int bw = select_per_request_spec_width(
+                        B, cfg_.adaptive_spec, cfg_.spec_block_size,
+                        batch_ema, batch_ema, 0.0f, bucket_cap);
+                    // Promote high-batch DP4 from W=4 -> W=6 only when whole-batch acceptance truly exceeds 3.75!
+                    if (B >= 65 && batch_ema >= 3.75) bw = std::max(bw, 6);
+                    bucket_cap = std::clamp(bw, 2, bucket_cap);
+                }
                 int max_w = 2, min_w = 8;
                 for (int b = 0; b < B; ++b) {
                     int w = select_per_request_spec_width(
                         B, cfg_.adaptive_spec, cfg_.spec_block_size,
                         reqs_raw[b]->accept_ema, batch_ema, reqs_raw[b]->draft_confidence,
-                        caps.max_spec_block);
+                        bucket_cap);
                     if (!reqs_raw[b]->pending_draft_tokens.empty()) {
                         w = std::min(w, static_cast<int>(reqs_raw[b]->pending_draft_tokens.size()) + 1);
                     }
-                    w = std::clamp(w, 2, std::min(8, std::max(2, caps.max_spec_block)));
+                    w = std::clamp(w, 2, bucket_cap);
                     reqs_raw[b]->target_spec_width = w;
                     elastic_plan.req_w[b] = w;
                     elastic_plan.total_active_rows += w;
@@ -790,7 +804,8 @@ bool LaminarScheduler::step_once() {
             auto compute_safe_burst = [&](const std::vector<GenerationRequest*>& batch, bool prefill_pending) -> int {
                 if (prefill_pending) return 1;
                 int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
-                int target = (batch.size() == 1) ? max_b : std::min(max_b, 2);
+                const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(batch.size()) >= caps.dp_ep_min_bs);
+                int target = (batch.size() == 1 || is_dp4_b) ? max_b : std::min(max_b, 2);
                 int min_rem = 1000000;
                 for (auto* r : batch) {
                     int rem = r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size());
@@ -851,7 +866,8 @@ bool LaminarScheduler::step_once() {
                                 }
                                 if (all_will_continue) {
                                     int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
-                                    int tgt = (reqs_raw.size() == 1) ? max_b : std::min(max_b, 2);
+                                    const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(reqs_raw.size()) >= caps.dp_ep_min_bs);
+                                    int tgt = (reqs_raw.size() == 1 || is_dp4_b) ? max_b : std::min(max_b, 2);
                                     int max_by_rem = std::max(1, min_rem_after / 8);
                                     next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
                                     can_shadow_continue = model_.spec_decode_batch_continue_async(next_burst);
@@ -867,6 +883,33 @@ bool LaminarScheduler::step_once() {
                             last_decode_step_ms_ = step_ms;
                             if (spatial_tp_batch(dec_n) && (spatial_enabled || !bulk_running)) {
                                 dq_ctrl_.observe_decode(dec_n, dec_lane, step_ms, mixed_decode);
+                            }
+                        }
+                        // Batch-sync KV of all finishing requests in ONE call (eliminates 256 serial DP4->TP4 syncs!)
+                        if (outputs.size() >= 2) {
+                            const auto& model_eos = model_.eos_token_ids();
+                            std::vector<GenerationRequest*> finishing_reqs;
+                            for (auto* r : reqs_raw) {
+                                if (!r || r->aborted.load() || !r->multimodal.empty()) continue;
+                                auto oit = outputs.find(r->request_id);
+                                if (oit == outputs.end()) continue;
+                                int cur_out = static_cast<int>(r->output_token_ids.size());
+                                bool will_fin = false;
+                                for (int32_t tid : oit->second.next_token_ids) {
+                                    if (!r->sampling.ignore_eos) {
+                                        if (model_eos.count(tid)) { will_fin = true; break; }
+                                        for (int32_t s : r->sampling.stop_token_ids) {
+                                            if (s == tid) { will_fin = true; break; }
+                                        }
+                                        if (will_fin) break;
+                                    }
+                                    ++cur_out;
+                                    if (cur_out >= r->sampling.max_tokens) { will_fin = true; break; }
+                                }
+                                if (will_fin) finishing_reqs.push_back(r);
+                            }
+                            if (finishing_reqs.size() >= 2) {
+                                model_.on_requests_finished(finishing_reqs);
                             }
                         }
                         for (const auto& [rid, out] : outputs) {

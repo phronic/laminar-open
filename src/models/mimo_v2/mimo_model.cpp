@@ -2914,7 +2914,7 @@ void MiMoV2ModelPackage::ensure_kv_on_dp4(const std::vector<GenerationRequest*>&
     for (auto* req : reqs) {
         int r = req->dp_rank;
         if (r < 0 || r >= 4) continue;
-        const int need_len = req->total_len() - 1;
+        const int need_len = std::max(req->total_len() - 1, req->tp4_kv_valid_len);
         if (req->dp4_kv_valid_len < need_len && req->tp4_kv_valid_len >= need_len) {
             int beg = std::max(0, req->dp4_kv_valid_len);
             const bool use_swa_ring = (swa_ring_pool_ && req->swa_ring_slot >= 0);
@@ -3075,13 +3075,15 @@ void MiMoV2ModelPackage::ensure_kv_on_tp4(GenerationRequest& req) {
 }
 
 void MiMoV2ModelPackage::on_request_finished(GenerationRequest& req) {
+    if (!cfg_.enable_prefix_cache) return;
     if (dp4_ep4_ready_ && req.dp_rank >= 0 && req.tp4_kv_valid_len < req.dp4_kv_valid_len) {
         ensure_kv_on_tp4(req);
-        for (int r = 0; r < 4; ++r) {
-            (void)hipSetDevice(r);
-            (void)hipStreamSynchronize(aql_->stream(r));
-        }
     }
+}
+
+void MiMoV2ModelPackage::on_requests_finished(const std::vector<GenerationRequest*>& reqs) {
+    if (!cfg_.enable_prefix_cache || !dp4_ep4_ready_ || reqs.empty()) return;
+    ensure_kv_on_tp4_batch(reqs);
 }
 void MiMoV2ModelPackage::build_express_aql_program() {
     aql_->reset_programs();
@@ -3451,7 +3453,7 @@ void MiMoV2ModelPackage::build_express_aql_program() {
             };
 
             if (express_mode_ == 0 || express_mode_ == 1) {
-                int pre_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8);
+                int pre_flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 11);
                 rt::DflashPreDraftParams prep{};
                 prep.bonus_tokens = g.bonus_tokens; prep.prefix_lens = g.prefix_lens;
                 prep.req_pool_indices = g.req_pool_idx; prep.req_to_token = g.req_to_token;
@@ -5098,6 +5100,7 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
     }
     return {true, out};
 }
+namespace { int pick_graph_bucket(int B); }
 
 std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
     const std::vector<GenerationRequest*>& reqs) {
@@ -5234,8 +5237,8 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
                                  H_DIM * sizeof(uint16_t), hipMemcpyDeviceToDevice, st);
         }
         gpu::rmsnorm_bf16(g0.dp_o_out, g0.final_norm, g0.norm_buf, B, H_DIM, EPS, st);
-        gpu::gemm_bf16_to_f32_nt(aql_->blas(0), B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_f32);
-        gpu::shard_argmax_f32(g0.dp_lm_logits_f32, 0, vocab_size_, B, g0.argmax_vals, g0.argmax_ids, st);
+        gpu::gemm_bf16_nt(aql_->blas(0), B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16);
+        gpu::shard_argmax_bf16(g0.dp_lm_logits_bf16, 0, vocab_size_, B, g0.argmax_vals, g0.argmax_ids, st);
         (void)hipMemcpyAsync(first_toks.data(), g0.argmax_ids, B * sizeof(int32_t), hipMemcpyDeviceToHost, st);
         (void)hipStreamSynchronize(st);
         for (int b = 0; b < B; ++b) new_prefs[b] = reqs[b]->prompt_len();
@@ -5254,6 +5257,49 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
     if (has_dflash_) {
         if (init_batch_blk == 16 && cfg_.solo_m16_mode != "direct16" && B <= 2) {
             run_dflash_draft_chained16_batch(reqs, first_toks, new_prefs, drafts);
+        } else if (dp4_ep4_ready_ && B >= cfg_.dp4_ep4_min_bs && B <= 4 * DP4_MAX_LOCAL_B) {
+            // Fast DP4 parallel 1-shot draft for high-batch arrivals (1 DP4 pass vs 4 serial TP4 passes + pre-warms DP4 KV!)
+            std::array<std::vector<GenerationRequest*>, 4> rank_reqs;
+            std::array<std::vector<int32_t>, 4> rank_bonus;
+            std::array<std::vector<int>, 4> rank_prefs;
+            std::array<std::vector<int>, 4> rank_orig_idx;
+            bool all_have_room = true;
+            for (int b = 0; b < B; ++b) {
+                if (static_cast<int>(reqs[b]->kv_slot_ids.size()) < new_prefs[b] + 8) { all_have_room = false; break; }
+                int rr = (reqs[b]->dp_rank >= 0 && reqs[b]->dp_rank < 4 &&
+                          static_cast<int>(rank_reqs[reqs[b]->dp_rank].size()) < DP4_MAX_LOCAL_B)
+                             ? reqs[b]->dp_rank
+                             : (b & 3);
+                reqs[b]->dp_rank = rr;
+                rank_reqs[rr].push_back(reqs[b]);
+                rank_bonus[rr].push_back(first_toks[b]);
+                rank_prefs[rr].push_back(new_prefs[b]);
+                rank_orig_idx[rr].push_back(b);
+            }
+            if (all_have_room) {
+                ensure_kv_on_dp4(reqs);
+                int max_lb = 1;
+                for (int r = 0; r < 4; ++r) max_lb = std::max(max_lb, static_cast<int>(rank_reqs[r].size()));
+                const int B_lp = pick_graph_bucket(max_lb);
+                std::array<std::vector<std::vector<int32_t>>, 4> rank_drafts;
+                run_dp4_dflash_draft_batch(rank_reqs, rank_bonus, rank_prefs, B_lp, rank_drafts);
+                drafts.resize(B);
+                for (int r = 0; r < 4; ++r) {
+                    for (size_t i = 0; i < rank_orig_idx[r].size(); ++i) {
+                        drafts[rank_orig_idx[r][i]] = std::move(rank_drafts[r][i]);
+                    }
+                }
+            } else {
+                for (int b0 = 0; b0 < B; b0 += 64) {
+                    int b1 = std::min(B, b0 + 64);
+                    std::vector<GenerationRequest*> sub_reqs(reqs.begin() + b0, reqs.begin() + b1);
+                    std::vector<int32_t> sub_toks(first_toks.begin() + b0, first_toks.begin() + b1);
+                    std::vector<int> sub_prefs(new_prefs.begin() + b0, new_prefs.begin() + b1);
+                    std::vector<std::vector<int32_t>> sub_drafts;
+                    run_dflash_draft_batch(sub_reqs, sub_toks, sub_prefs, 8, sub_drafts);
+                    for (auto& d : sub_drafts) drafts.push_back(std::move(d));
+                }
+            }
         } else {
             for (int b0 = 0; b0 < B; b0 += 64) {
                 int b1 = std::min(B, b0 + 64);
@@ -6122,7 +6168,8 @@ void MiMoV2ModelPackage::run_dflash_draft_batch(
         auto* req = reqs[b];
         const int pref = new_prefix_lens[b];
         if (static_cast<int>(req->kv_slot_ids.size()) < pref + W) return;
-        h_kv_slots.insert(h_kv_slots.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + pref);
+        const int df_beg = std::max(0, pref - 1024);
+        h_kv_slots.insert(h_kv_slots.end(), req->kv_slot_ids.begin() + df_beg, req->kv_slot_ids.begin() + pref);
         h_kv_offs[b + 1] = static_cast<int32_t>(h_kv_slots.size());
         h_q_offs[b + 1] = (b + 1) * W;
 
@@ -7128,12 +7175,12 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
     const int key = (B_local_pad * 32 + W) * 4 + head_mode;
     auto& slot = dp4_mega_step_graphs_[key];
     const int rmode = aql_->ep4_aid_routing_valid() ? 1 : 0;
-    const int disp_grid = (M_local <= 32) ? 64 : 128;
+    const int disp_grid = (M_local <= 32) ? 64 : ((M_local >= 128) ? 256 : 128);
     const int ep_ns = M_global * TOPK;
     const bool use_ep4_m64 = (M_global >= 512);
+    const bool use_fused_ep4 = (cfg_.enable_ep4_fp8_combine && M_global >= 256);
     const int ep_m_blk = (M_global <= 512) ? 16 : 64;
     const int ep_max_t = std::min(ep_ns, EP4_EXPERTS_PER_RANK + ep_ns / ep_m_blk + 1);
-
     auto emit_body = [&](int r_only) {
         const int r0 = (r_only >= 0) ? r_only : 0;
         const int r1 = (r_only >= 0) ? (r_only + 1) : 4;
@@ -7169,7 +7216,7 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
 
                 if (lid == 0) {
                     gpu::rmsnorm_quant_fp8_fnuz(g.resid_a, lw.in_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
-                } else {
+                } else if (lid == 1 || !use_fused_ep4) {
                     const uint16_t* prev_mlp = (lid == 1) ? g.dp_o_out : g.ep4_local_out;
                     gpu::add_rmsnorm_quant_fp8_fnuz(prev_mlp, g.resid_a, lw.in_norm, g.dp_x_fp8, g.dp_x_fp8_s, M_local, H_DIM, EPS, st);
                     if (prev_aux >= 0) {
@@ -7235,43 +7282,100 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
                             /*ep_size=*/4, g.br_ep_hist, g.br_hot_mask, st);
                     }
 
-                    rt::Ep4Params ep_d{};
-                    ep_d.rank = r; ep_d.M_local = M_local; ep_d.epoch = 0u; ep_d.routing_mode = rmode;
-                    for (int q = 0; q < 4; ++q) ep_d.ipc[q] = aql_->ep4_ipcs()[q];
-                    for (int x = 0; x < 8; ++x) ep_d.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
-                    ep_d.x_local = g.norm_buf; ep_d.ids_local = g.moe_ids; ep_d.tw_local = g.moe_tw;
-                    ep_d.ep_x_out = g.ep4_x_in; ep_d.ep_ids_out = g.ep4_ids; ep_d.ep_tw_out = g.ep4_tw;
-                    if (aql_->launch_ep4_dispatch_fp8(ep_d, disp_grid, st) != 0) {
-                        throw std::runtime_error("dp4 mega ep4_dispatch_fp8 failed");
-                    }
+                    if (use_fused_ep4) {
+                        // Zero-Roundtrip Fused EP4 Pipeline:
+                        // 1) ep4_dispatch_fp8_eo -> writes V17 blk128 FP8-eo DIRECTLY (skips BF16 ep4_x_in + v17_quant_x_eo!)
+                        rt::Ep4FusedParams ep_d{};
+                        ep_d.base.rank = r; ep_d.base.M_local = M_local; ep_d.base.epoch = 0u; ep_d.base.routing_mode = rmode;
+                        for (int q = 0; q < 4; ++q) ep_d.base.ipc[q] = aql_->ep4_ipcs()[q];
+                        for (int x = 0; x < 8; ++x) ep_d.base.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                        ep_d.base.x_local = g.norm_buf; ep_d.base.ids_local = g.moe_ids; ep_d.base.tw_local = g.moe_tw;
+                        ep_d.base.ep_x_out = nullptr; ep_d.base.ep_ids_out = g.ep4_ids; ep_d.base.ep_tw_out = g.ep4_tw;
+                        ep_d.ep_xq_eo_out = g.moe_xq_v17; ep_d.ep_xs_eo_out = g.moe_xs_v17;
+                        if (aql_->launch_ep4_dispatch_fp8_eo(ep_d, disp_grid, st) != 0) {
+                            throw std::runtime_error("dp4 mega ep4_dispatch_fp8_eo failed");
+                        }
 
-                    rt::V17MoeParams v17{};
-                    v17.x = g.ep4_x_in; v17.ids = g.ep4_ids; v17.tw = g.ep4_tw;
-                    v17.xq_eo = g.moe_xq_v17; v17.xs_eo = g.moe_xs_v17;
-                    v17.w13_p = lw.ep4_w13_v14; v17.w2_p = lw.ep4_w2_v14;
-                    v17.inter_q = g.ep4_inter_q; v17.inter_s = g.ep4_inter_s;
-                    v17.down = g.ep4_down; v17.out = g.ep4_y_out;
-                    v17.sorted_slots = g.moe_v17_sorted_slots; v17.tile_exp = g.moe_v17_tile_exp;
-                    v17.tile_beg = g.moe_v17_tile_beg; v17.tile_cnt = g.moe_v17_tile_cnt;
-                    v17.exp_cnt = g.moe_v17_exp_cnt; v17.exp_off = g.moe_v17_exp_off; v17.num_tiles = g.moe_v17_num_tiles;
-                    v17.M = M_global; v17.with_router = 0; v17.v16_pair = 1; v17.max_tiles = ep_max_t;
-                    v17.ep_start = 0; v17.ep_end = 0;
-                    v17.atomic_mode = use_ep4_m64 ? 3 : 0;
-                    v17.acc_f32 = g.moe_v17_acc_f32;
-                    if (aql_->launch_ep4_moe_v17(v17, st) != 0) throw std::runtime_error("dp4 mega ep4_moe_v17 failed");
+                        // 2) V17 EP4 MoE (skip_quant_x=1, atomic_mode=4 -> leaves packed FP16x4 in acc_f32!)
+                        rt::V17MoeParams v17{};
+                        v17.x = nullptr; v17.ids = g.ep4_ids; v17.tw = g.ep4_tw;
+                        v17.xq_eo = g.moe_xq_v17; v17.xs_eo = g.moe_xs_v17;
+                        v17.w13_p = lw.ep4_w13_v14; v17.w2_p = lw.ep4_w2_v14;
+                        v17.inter_q = g.ep4_inter_q; v17.inter_s = g.ep4_inter_s;
+                        v17.down = g.ep4_down; v17.out = g.ep4_y_out;
+                        v17.sorted_slots = g.moe_v17_sorted_slots; v17.tile_exp = g.moe_v17_tile_exp;
+                        v17.tile_beg = g.moe_v17_tile_beg; v17.tile_cnt = g.moe_v17_tile_cnt;
+                        v17.exp_cnt = g.moe_v17_exp_cnt; v17.exp_off = g.moe_v17_exp_off; v17.num_tiles = g.moe_v17_num_tiles;
+                        v17.M = M_global; v17.with_router = 0; v17.v16_pair = 1; v17.max_tiles = ep_max_t;
+                        v17.ep_start = 0; v17.ep_end = 0;
+                        v17.atomic_mode = 4;
+                        v17.acc_f32 = g.moe_v17_acc_f32;
+                        v17.skip_quant_x = 1;
+                        if (aql_->launch_ep4_moe_v17(v17, st) != 0) throw std::runtime_error("dp4 mega ep4_moe_v17 failed");
 
-                    rt::Ep4Params ep_c{};
-                    ep_c.rank = r; ep_c.M_local = M_local; ep_c.epoch = 0u; ep_c.routing_mode = rmode;
-                    for (int q = 0; q < 4; ++q) ep_c.ipc[q] = aql_->ep4_ipcs()[q];
-                    for (int x = 0; x < 8; ++x) ep_c.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
-                    ep_c.ep_y_in = g.ep4_y_out; ep_c.ids_local = g.moe_ids; ep_c.y_local_out = g.ep4_local_out;
-                    if (cfg_.enable_ep4_fp8_combine) {
-                        if (aql_->launch_ep4_combine_fp8(ep_c, disp_grid, st) != 0) {
-                            throw std::runtime_error("dp4 mega ep4_combine_fp8 failed");
+                        // 3) ep4_combine_f16_fp8 -> reads+zeroes acc_f32 directly, AND fuses next layer's
+                        //    resid_a += y_local + capture_aux_slot + rmsnorm->dp_x_fp8 (kills 144 kernels/step!)
+                        rt::Ep4FusedParams ep_c{};
+                        ep_c.base.rank = r; ep_c.base.M_local = M_local; ep_c.base.epoch = 0u; ep_c.base.routing_mode = rmode;
+                        for (int q = 0; q < 4; ++q) ep_c.base.ipc[q] = aql_->ep4_ipcs()[q];
+                        for (int x = 0; x < 8; ++x) ep_c.base.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                        ep_c.base.ids_local = g.moe_ids;
+                        ep_c.base.y_local_out = g.ep4_local_out;
+                        ep_c.ep_y_f16_inout = reinterpret_cast<uint16_t*>(g.moe_v17_acc_f32);
+                        if (lid + 1 < NUM_LAYERS) {
+                            ep_c.resid_inout = g.resid_a;
+                            ep_c.norm_gamma = g.layers[lid + 1].in_norm;
+                            ep_c.out_fp8 = g.dp_x_fp8;
+                            ep_c.out_fp8_s = g.dp_x_fp8_s;
+                            ep_c.aux_cat = g.aux_cat;
+                            ep_c.aux_slot = aux_slot_for_layer(lid);
+                            ep_c.norm_eps = EPS;
+                        } else {
+                            ep_c.resid_inout = nullptr;
+                            ep_c.aux_slot = -1;
+                        }
+                        if (aql_->launch_ep4_combine_f16_fp8(ep_c, disp_grid, st) != 0) {
+                            throw std::runtime_error("dp4 mega ep4_combine_f16_fp8 failed");
                         }
                     } else {
-                        if (aql_->launch_ep4_combine_bf16(ep_c, disp_grid, st) != 0) {
-                            throw std::runtime_error("dp4 mega ep4_combine_bf16 failed");
+                        rt::Ep4Params ep_d{};
+                        ep_d.rank = r; ep_d.M_local = M_local; ep_d.epoch = 0u; ep_d.routing_mode = rmode;
+                        for (int q = 0; q < 4; ++q) ep_d.ipc[q] = aql_->ep4_ipcs()[q];
+                        for (int x = 0; x < 8; ++x) ep_d.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                        ep_d.x_local = g.norm_buf; ep_d.ids_local = g.moe_ids; ep_d.tw_local = g.moe_tw;
+                        ep_d.ep_x_out = g.ep4_x_in; ep_d.ep_ids_out = g.ep4_ids; ep_d.ep_tw_out = g.ep4_tw;
+                        if (aql_->launch_ep4_dispatch_fp8(ep_d, disp_grid, st) != 0) {
+                            throw std::runtime_error("dp4 mega ep4_dispatch_fp8 failed");
+                        }
+
+                        rt::V17MoeParams v17{};
+                        v17.x = g.ep4_x_in; v17.ids = g.ep4_ids; v17.tw = g.ep4_tw;
+                        v17.xq_eo = g.moe_xq_v17; v17.xs_eo = g.moe_xs_v17;
+                        v17.w13_p = lw.ep4_w13_v14; v17.w2_p = lw.ep4_w2_v14;
+                        v17.inter_q = g.ep4_inter_q; v17.inter_s = g.ep4_inter_s;
+                        v17.down = g.ep4_down; v17.out = g.ep4_y_out;
+                        v17.sorted_slots = g.moe_v17_sorted_slots; v17.tile_exp = g.moe_v17_tile_exp;
+                        v17.tile_beg = g.moe_v17_tile_beg; v17.tile_cnt = g.moe_v17_tile_cnt;
+                        v17.exp_cnt = g.moe_v17_exp_cnt; v17.exp_off = g.moe_v17_exp_off; v17.num_tiles = g.moe_v17_num_tiles;
+                        v17.M = M_global; v17.with_router = 0; v17.v16_pair = 1; v17.max_tiles = ep_max_t;
+                        v17.ep_start = 0; v17.ep_end = 0;
+                        v17.atomic_mode = use_ep4_m64 ? 3 : 0;
+                        v17.acc_f32 = g.moe_v17_acc_f32;
+                        if (aql_->launch_ep4_moe_v17(v17, st) != 0) throw std::runtime_error("dp4 mega ep4_moe_v17 failed");
+
+                        rt::Ep4Params ep_c{};
+                        ep_c.rank = r; ep_c.M_local = M_local; ep_c.epoch = 0u; ep_c.routing_mode = rmode;
+                        for (int q = 0; q < 4; ++q) ep_c.ipc[q] = aql_->ep4_ipcs()[q];
+                        for (int x = 0; x < 8; ++x) ep_c.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
+                        ep_c.ep_y_in = g.ep4_y_out; ep_c.ids_local = g.moe_ids; ep_c.y_local_out = g.ep4_local_out;
+                        if (cfg_.enable_ep4_fp8_combine) {
+                            if (aql_->launch_ep4_combine_fp8(ep_c, disp_grid, st) != 0) {
+                                throw std::runtime_error("dp4 mega ep4_combine_fp8 failed");
+                            }
+                        } else {
+                            if (aql_->launch_ep4_combine_bf16(ep_c, disp_grid, st) != 0) {
+                                throw std::runtime_error("dp4 mega ep4_combine_bf16 failed");
+                            }
                         }
                     }
                 }
@@ -7449,7 +7553,10 @@ bool MiMoV2ModelPackage::spec_decode_batch_launch_async(
         return false;
     }
 
-    const bool use_dp4 = (dp4_ep4_ready_ && B >= cfg_.dp4_ep4_min_bs && B <= 256);
+    // Sticky DP4 hysteresis: enter DP4 at dp4_ep4_min_bs, stay on DP4 down to B>=33 while finishing a wave (0 mid-wave KV migration!)
+    const int dp4_stay_min = std::min(cfg_.dp4_ep4_min_bs, 33);
+    const bool use_dp4 = dp4_ep4_ready_ && B <= 256 &&
+                         (B >= cfg_.dp4_ep4_min_bs || (inflight_batch_.last_is_dp4 && B >= dp4_stay_min));
     ExecutionLane eff_lane = ExecutionLane::FullChip;
     if (!use_dp4 && B <= 32) {
         if (lane == ExecutionLane::SpatialExpressWide && aql_->spatial_wide_valid()) {
@@ -8333,7 +8440,8 @@ void MiMoV2ModelPackage::run_dp4_dflash_draft_batch(
         for (int b = 0; b < Br; ++b) {
             auto* req = rank_reqs[r][b];
             const int pref = rank_new_prefs[r][b];
-            h_kv_slots.insert(h_kv_slots.end(), req->kv_slot_ids.begin(), req->kv_slot_ids.begin() + pref);
+            const int df_beg = std::max(0, pref - 1024);
+            h_kv_slots.insert(h_kv_slots.end(), req->kv_slot_ids.begin() + df_beg, req->kv_slot_ids.begin() + pref);
             h_kv_offs[b + 1] = static_cast<int32_t>(h_kv_slots.size());
             h_q_offs[b + 1] = (b + 1) * 8;
             h_tids[b * 8 + 0] = rank_bonus[r][b];
@@ -10332,10 +10440,15 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
                 (void)hipMemcpyAsync(g.swa_ring_base, &ring_base64, 8, hipMemcpyHostToDevice, st);
             }
             (void)hipMemcpyAsync(g.kv_indptr, kv_ind, 8, hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(g.df_kv_indptr, kv_ind, 8, hipMemcpyHostToDevice, st);
+            const int df_pref_beg = (express_mode_ != 2) ? std::max(0, prefix_len - 1024) : 0;
+            const int df_pref_len = prefix_len - df_pref_beg;
+            int32_t df_kv_ind[2] = {0, df_pref_len};
+            (void)hipMemcpyAsync(g.df_kv_indptr, df_kv_ind, 8, hipMemcpyHostToDevice, st);
             if (prefix_len > 0) {
                 (void)hipMemcpyAsync(g.kv_indices, req.kv_slot_ids.data(), prefix_len * 4, hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(g.df_kv_indices, req.kv_slot_ids.data(), prefix_len * 4, hipMemcpyHostToDevice, st);
+                if (df_pref_len > 0) {
+                    (void)hipMemcpyAsync(g.df_kv_indices, req.kv_slot_ids.data() + df_pref_beg, df_pref_len * 4, hipMemcpyHostToDevice, st);
+                }
             }
             (void)hipMemcpyAsync(g.win_kv_indptr, win_ind, 8, hipMemcpyHostToDevice, st);
             if (win_len > 0) {

@@ -515,6 +515,21 @@ static_assert(sizeof(Ep4Params) == 464);
 constexpr int EP4_MAX_LOCAL_M = 512;
 constexpr int EP4_COV5_OFF = static_cast<int>(sizeof(Ep4Params));
 
+struct Ep4FusedParams {
+    Ep4Params base;
+    uint32_t* ep_xq_eo_out;
+    float*    ep_xs_eo_out;
+    uint16_t* ep_y_f16_inout;
+    uint16_t* resid_inout;
+    const uint16_t* norm_gamma;
+    uint8_t*  out_fp8;
+    float*    out_fp8_s;
+    uint16_t* aux_cat;
+    int       aux_slot;
+    float     norm_eps;
+};
+static_assert(sizeof(Ep4FusedParams) == 536);
+
 struct EmbedGatherArgs { const int64_t* token_ids; const uint16_t* embed_w; uint16_t* out; int M; int H; };
 struct AuxCaptureArgs { const uint16_t* resid; uint16_t* aux_concat; int slot_idx; int M; };
 struct DraftNormArgs { const uint16_t* x; const uint16_t* gamma; uint16_t* out; int M; float eps; };
@@ -725,6 +740,8 @@ public:
     int launch_ep4_dispatch_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const;
     int launch_ep4_combine_bf16(const Ep4Params& p, int grid_wgs, hipStream_t s) const;
     int launch_ep4_combine_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const;
+    int launch_ep4_dispatch_fp8_eo(const Ep4FusedParams& p, int grid_wgs, hipStream_t s) const;
+    int launch_ep4_combine_f16_fp8(const Ep4FusedParams& p, int grid_wgs, hipStream_t s) const;
     int launch_prefill_ar(const PrefillArParams& p, hipStream_t s) const;
     int launch_rope_kv(
         const void* qkv, const void* positions, const void* cos_sin_cache, const void* locations,
@@ -813,6 +830,8 @@ private:
     int (*fn_ep4_disp_fp8_launch_)(const void*, int, void*) = nullptr;
     int (*fn_ep4_comb_bf16_launch_)(const void*, int, void*) = nullptr;
     int (*fn_ep4_comb_fp8_launch_)(const void*, int, void*) = nullptr;
+    int (*fn_ep4_disp_fp8_eo_launch_)(const void*, int, void*) = nullptr;
+    int (*fn_ep4_comb_f16_fp8_launch_)(const void*, int, void*) = nullptr;
     size_t (*fn_pfar_ipc_)() = nullptr;
     int (*fn_pfar_launch_)(const void*, void*) = nullptr;
     int (*fn_rkv_launch_)(

@@ -130,6 +130,7 @@ public:
         GenerationRequest& req, int burst_steps = 1,
         ExecutionLane lane = ExecutionLane::FullChip) override;
     void on_request_finished(GenerationRequest& req) override;
+    void on_requests_finished(const std::vector<GenerationRequest*>& reqs) override;
 
     Json runtime_info() const override;
 private:

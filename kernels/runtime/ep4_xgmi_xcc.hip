@@ -107,6 +107,21 @@ struct Ep4Params {
     Ep4IpcBuf ipc[4];
 };
 
+struct Ep4FusedParams {
+    Ep4Params base;
+    uint32_t* ep_xq_eo_out;
+    float* ep_xs_eo_out;
+    uint16_t* ep_y_f16_inout;
+    uint16_t* resid_inout;
+    const uint16_t* norm_gamma;
+    uint8_t* out_fp8;
+    float* out_fp8_s;
+    uint16_t* aux_cat;
+    int aux_slot;
+    float norm_eps;
+};
+static_assert(sizeof(Ep4Params) == 464 && sizeof(Ep4FusedParams) == 536);
+
 // Helper: within a physical XCC's AID (2 XCCs = n_wgs / 4 WGs), elect a deterministic local WG index
 // [0 .. wgs_per_aid-1] so each AID's 2 XCCs partition all rows for their assigned peer cleanly!
 __device__ __forceinline__ uint32_t aid_local_wg(const Ep4Params& p, int xcc, int bar_base, int slot) {
@@ -916,5 +931,348 @@ extern "C" int ep4_xgmi_combine_fp8_launch(const void* params_ptr, int grid_wgs,
     if (p.M_local <= 0 || p.M_local > MAX_LOCAL_M) return -1;
     int grid = (grid_wgs > 0) ? grid_wgs : ((p.M_local <= 32) ? 64 : 128);
     hipLaunchKernelGGL(ep4_combine_fp8_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, p);
+    return (int)hipGetLastError();
+}
+
+namespace fused_ep4 {
+constexpr int blocks = H_DIM / 128;
+using words2 = uint32_t __attribute__((ext_vector_type(2)));
+using halves8 = _Float16 __attribute__((ext_vector_type(8)));
+using bits8 = uint16_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ words2 load_sys64(const void* addr) {
+    words2 v;
+    asm volatile("global_load_dwordx2 %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(addr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void store_sys64(void* addr, words2 v) {
+    asm volatile("global_store_dwordx2 %0, %1, off sc0 sc1" :: "v"(addr), "v"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t pack4(float a, float b, float c, float d) {
+    uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(c, d, lo, true);
+}
+
+template<int Width>
+__device__ __forceinline__ float group_max(float v) {
+    #pragma unroll
+    for (int sh = 1; sh < Width; sh <<= 1) v = fmaxf(v, __shfl_xor(v, sh));
+    return v;
+}
+
+__device__ __forceinline__ int wire_row(unsigned epoch, int src, int row) {
+    return (((epoch & 1u) * EP_SIZE + src) * MAX_LOCAL_M) + row;
+}
+
+// Match the legacy epoch counters, flag indices and per-AID publish protocol.
+// Drain every producer wave before its WG leader can announce completion.
+template<bool Dispatch>
+__device__ __forceinline__ void exchange_barrier(const Ep4Params& p, uint32_t ep, int xcc, bool routed) {
+    constexpr int wg_base = Dispatch ? 32 : 64, bar = Dispatch ? 0 : 16;
+    constexpr int counter = Dispatch ? 100 : 101;
+    const int slot = ep & 1u;
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (routed) {
+            aid_sync_and_publish(p, ep, xcc, gridDim.x, wg_base, bar, wg_base + 8, Dispatch, counter);
+        } else {
+            const auto& local = p.ipc[p.rank];
+            if (add_agent32(local.local_bar + bar + slot, 1u) + 1u == gridDim.x) {
+                st_sys32(local.local_bar + bar + slot, 0u);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    const auto& dest = p.ipc[(p.rank + d) & 3];
+                    auto* flags = Dispatch ? dest.disp_flags : dest.comb_flags;
+                    st_sys32(flags + (slot * EP_SIZE + p.rank) * 16, ep);
+                }
+                auto* flags = Dispatch ? local.disp_flags : local.comb_flags;
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int src = (p.rank + d) & 3;
+                    while (ld_sys32(flags + (slot * EP_SIZE + src) * 16) < ep) __builtin_amdgcn_s_sleep(1);
+                }
+                if (!p.epoch) st_sys32(local.local_bar + counter, ep);
+                st_sys32(local.local_bar + bar + 4 + slot, ep);
+            }
+            while (ld_sys32(local.local_bar + bar + 4 + slot) < ep) __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+}
+
+// A WG owns one destination on routed grids; on uniform grids it computes
+// the EO pair only once and multicasts it to the destinations needing it.
+template<bool Routed>
+__device__ __forceinline__ void dispatch_rows(const Ep4FusedParams& f, uint32_t ep,
+                                              int first, int stride, int peer) {
+    const auto& p = f.base;
+    const int tid = threadIdx.x, lane16 = tid & 15;
+    const int local_base = p.rank * p.M_local;
+    const int begin = Routed ? peer : 0, end = Routed ? peer + 1 : EP_SIZE;
+    __shared__ unsigned needed;
+    for (int r = first; r < p.M_local; r += stride) {
+        const int wire = wire_row(ep, p.rank, r);
+        if (tid < 64) {
+            int id = tid < TOPK ? p.ids_local[r * TOPK + tid] : -1;
+            float wt = tid < TOPK ? p.tw_local[r * TOPK + tid] : 0.f;
+            unsigned mask = 0;
+            for (int dest = begin; dest < end; ++dest) {
+                const bool owned = unsigned(id - dest * EXP_PER_RANK) < EXP_PER_RANK && tid < TOPK;
+                if (__ballot(owned)) mask |= 1u << dest;
+                if (tid < TOPK) {
+                    const int masked = owned ? id - dest * EXP_PER_RANK : -1;
+                    if (dest == p.rank) {
+                        int k = (local_base + r) * TOPK + tid;
+                        p.ep_ids_out[k] = masked;
+                        p.ep_tw_out[k] = wt;
+                    } else {
+                        int k = wire * TOPK + tid;
+                        st_sys32(p.ipc[dest].disp_ids + k, uint32_t(masked));
+                        st_sys32(p.ipc[dest].disp_tw + k, __float_as_uint(wt));
+                    }
+                }
+            }
+            if (tid == 0) needed = mask;
+        }
+        __syncthreads();
+        const unsigned mask = needed;
+        if (mask) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                int b = (tid >> 4) + half * 16;
+                auto x = *reinterpret_cast<const bits8*>(p.x_local + r * H_DIM + b * 128 + lane16 * 8);
+                float v[8], am = 0.f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    v[i] = bf16_to_f32(x[i]);
+                    am = fmaxf(am, fabsf(v[i]));
+                }
+                const float sc = fmaxf(group_max<16>(am), 1e-10f) / 240.f;
+                const float inv = 1.f / sc;
+                words2 q = {pack4(v[0]*inv, v[2]*inv, v[4]*inv, v[6]*inv),
+                            pack4(v[1]*inv, v[3]*inv, v[5]*inv, v[7]*inv)};
+                // V17 transposes the 4x4 tile of eight-byte EO pairs.
+                int pair = b * 16 + (lane16 & 3) * 4 + (lane16 >> 2);
+                for (int dest = begin; dest < end; ++dest) {
+                    if (!(mask & (1u << dest))) continue;
+                    if (dest == p.rank) {
+                        reinterpret_cast<words2*>(f.ep_xq_eo_out)[(local_base+r)*(H_DIM/8) + pair] = q;
+                        if (!lane16) f.ep_xs_eo_out[(local_base+r)*blocks + b] = sc;
+                    } else {
+                        store_sys64(p.ipc[dest].disp_fp8 + wire*H_DIM + pair*8, q);
+                        if (!lane16) st_sys32(p.ipc[dest].disp_scale + wire*blocks + b, __float_as_uint(sc));
+                    }
+                }
+            }
+        }
+        __syncthreads(); // all waves have consumed needed before the next row
+    }
+}
+
+// The V17 half accumulator stores 1/4 of the actual partial result.
+// Each invocation exclusively owns these eight contiguous halves.
+__device__ __forceinline__ void take_partial(uint16_t* ptr, float* v) {
+    uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+    *reinterpret_cast<uint4*>(ptr) = make_uint4(0, 0, 0, 0);
+    halves8 h = __builtin_bit_cast(halves8, raw);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = float(h[i]) * 4.f;
+}
+
+__device__ __forceinline__ void push_partial(const Ep4FusedParams& f, int home, int r, uint32_t ep) {
+    const auto& p = f.base;
+    const int tid = threadIdx.x, wire = wire_row(ep, p.rank, r);
+    const auto& dst = p.ipc[home];
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        int col = half * (H_DIM / 2) + tid * 8;
+        float v[8], am = 0.f;
+        take_partial(f.ep_y_f16_inout + (home*p.M_local + r)*H_DIM + col, v);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[i]));
+        am = group_max<16>(am);
+        float sc = am == 0.f ? 0.f : fmaxf(am, 1e-10f) / 240.f;
+        if ((tid & 15) == 0) st_sys32(dst.comb_scale + wire*blocks + col/128, __float_as_uint(sc));
+        if (sc != 0.f) {
+            float inv = 1.f / sc;
+            words2 q = {pack4(v[0]*inv, v[1]*inv, v[2]*inv, v[3]*inv),
+                        pack4(v[4]*inv, v[5]*inv, v[6]*inv, v[7]*inv)};
+            store_sys64(dst.comb_fp8 + wire*H_DIM + col, q);
+        }
+    }
+}
+
+__device__ __forceinline__ void reduce_row(const Ep4FusedParams& f, int r, uint32_t ep) {
+    const auto& p = f.base;
+    const auto& local = p.ipc[p.rank];
+    const int tid = threadIdx.x;
+    const bool norm = f.resid_inout && f.norm_gamma && f.out_fp8 && f.out_fp8_s;
+    float ss = 0.f;
+    bits8 resid[2], gamma[2];
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int col = half*(H_DIM/2) + tid*8;
+        float sum[8];
+        take_partial(f.ep_y_f16_inout + (p.rank*p.M_local + r)*H_DIM + col, sum);
+        #pragma unroll
+        for (int d = 1; d < EP_SIZE; ++d) {
+            int wire = wire_row(ep, (p.rank + d) & 3, r);
+            float sc = __uint_as_float(ld_sys32(local.comb_scale + wire*blocks + col/128));
+            if (sc != 0.f) {
+                words2 pk = load_sys64(local.comb_fp8 + wire*H_DIM + col);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(pk[i], false);
+                    auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(pk[i], true);
+                    sum[i*4]   += lo[0]*sc; sum[i*4+1] += lo[1]*sc;
+                    sum[i*4+2] += hi[0]*sc; sum[i*4+3] += hi[1]*sc;
+                }
+            }
+        }
+        if (!f.resid_inout) {
+            bits8 out;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) out[i] = f32_to_bf16(sum[i]);
+            *reinterpret_cast<bits8*>(p.y_local_out + r*H_DIM + col) = out;
+        } else {
+            bits8* ptr = reinterpret_cast<bits8*>(f.resid_inout + r*H_DIM + col);
+            bits8 rv = *ptr;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) rv[i] = f32_to_bf16(bf16_to_f32(rv[i]) + sum[i]);
+            *ptr = rv;
+            if (f.aux_cat && f.aux_slot >= 0)
+                *reinterpret_cast<bits8*>(f.aux_cat + (size_t(r)*5 + f.aux_slot)*H_DIM + col) = rv;
+            if (norm) {
+                resid[half] = rv;
+                gamma[half] = *reinterpret_cast<const bits8*>(f.norm_gamma + col);
+                #pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    float a = bf16_to_f32(rv[i]), b = bf16_to_f32(rv[i+1]);
+                    ss += a*a + b*b;
+                }
+            }
+        }
+    }
+    if (!norm) return;
+    // Same thread-to-column mapping, summation tree and two reciprocal
+    // expressions as gpu_ops::add_rmsnorm_quant_fp8_fnuz_kernel.
+    __shared__ float wave[4], rms_inv, quant_inv;
+    #pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) ss += __shfl_xor(ss, sh);
+    if (!(tid & 63)) wave[tid >> 6] = ss;
+    __syncthreads();
+    if (!tid) rms_inv = rsqrtf((wave[0]+wave[1]+wave[2]+wave[3]) / float(H_DIM) + f.norm_eps);
+    __syncthreads();
+    float inv = rms_inv, am = 0.f;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float y = bf16_to_f32(resid[half][i]) * inv * bf16_to_f32(gamma[half][i]);
+            am = fmaxf(am, fabsf(y));
+        }
+    }
+    am = group_max<64>(am);
+    if (!(tid & 63)) wave[tid >> 6] = am;
+    __syncthreads();
+    if (!tid) {
+        float mx = fmaxf(fmaxf(wave[0], wave[1]), fmaxf(wave[2], wave[3]));
+        mx = fmaxf(mx, 1e-10f);
+        f.out_fp8_s[r] = mx * (1.f / 240.f);
+        quant_inv = 240.f / mx;
+    }
+    __syncthreads();
+    float qinv = inv * quant_inv;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float v[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            v[i] = bf16_to_f32(resid[half][i]) * qinv * bf16_to_f32(gamma[half][i]);
+        words2 q = {pack4(v[0], v[1], v[2], v[3]), pack4(v[4], v[5], v[6], v[7])};
+        *reinterpret_cast<words2*>(f.out_fp8 + r*H_DIM + half*(H_DIM/2) + tid*8) = q;
+    }
+}
+} // namespace fused_ep4
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+ep4_dispatch_fp8_eo_xcc_kernel(Ep4FusedParams f) {
+    using namespace fused_ep4;
+    const auto& p = f.base;
+    const int tid = threadIdx.x, xcc = hw_xcc_id();
+    const uint32_t ep = resolve_ep(p, 100);
+    // Whole rounds over all eight XCCs give two equal WG quotas per AID.
+    const bool routed = p.routing_mode == 1 && !(gridDim.x & 7) && xcc < 8;
+    if (routed) {
+        int peer = p.xcc_peer_map[xcc];
+        dispatch_rows<true>(f, ep, aid_local_wg(p, xcc, 32, ep & 1u), gridDim.x/4, peer < 0 ? p.rank : peer);
+    } else {
+        dispatch_rows<false>(f, ep, blockIdx.x, gridDim.x, 0);
+    }
+    exchange_barrier<true>(p, ep, xcc, routed);
+    const auto& local = p.ipc[p.rank];
+    __shared__ unsigned needed;
+    for (int d = 1; d < EP_SIZE; ++d) {
+        const int src = (p.rank + d) & 3;
+        for (int r = blockIdx.x; r < p.M_local; r += gridDim.x) {
+            const int wire = wire_row(ep, src, r), row = src*p.M_local + r;
+            if (tid < 64) {
+                int id = -1;
+                if (tid < TOPK) {
+                    id = int32_t(ld_sys32(local.disp_ids + wire*TOPK + tid));
+                    p.ep_ids_out[row*TOPK + tid] = id;
+                    p.ep_tw_out[row*TOPK + tid] = __uint_as_float(ld_sys32(local.disp_tw + wire*TOPK + tid));
+                }
+                const bool any = __ballot(id >= 0) != 0;
+                if (!tid) needed = any;
+            }
+            __syncthreads();
+            if (needed) {
+                reinterpret_cast<uint4*>(f.ep_xq_eo_out)[row*(H_DIM/16) + tid] =
+                    ld_sys128(local.disp_fp8 + wire*H_DIM + tid*16);
+                if (tid < blocks/4)
+                    reinterpret_cast<uint4*>(f.ep_xs_eo_out)[row*(blocks/4) + tid] =
+                        ld_sys128(local.disp_scale + wire*blocks + tid*4);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+ep4_combine_f16_fp8_xcc_kernel(Ep4FusedParams f) {
+    using namespace fused_ep4;
+    const auto& p = f.base;
+    const int xcc = hw_xcc_id();
+    const uint32_t ep = resolve_ep(p, 101);
+    const bool routed = p.routing_mode == 1 && !(gridDim.x & 7) && xcc < 8;
+    if (routed) {
+        int home = p.xcc_peer_map[xcc], first = aid_local_wg(p, xcc, 64, ep & 1u);
+        if (home >= 0 && home != p.rank)
+            for (int r = first; r < p.M_local; r += gridDim.x/4) push_partial(f, home, r, ep);
+    } else {
+        for (int d = 1; d < EP_SIZE; ++d)
+            for (int r = blockIdx.x; r < p.M_local; r += gridDim.x)
+                push_partial(f, (p.rank+d)&3, r, ep);
+    }
+    exchange_barrier<false>(p, ep, xcc, routed);
+    // Self rows were deliberately excluded above. Global (not AID-local)
+    // ownership here covers every remaining accumulator vector exactly once.
+    for (int r = blockIdx.x; r < p.M_local; r += gridDim.x) reduce_row(f, r, ep);
+}
+
+extern "C" int ep4_xgmi_dispatch_fp8_eo(const Ep4FusedParams* p, int grid_wgs, void* stream) {
+    if (p->base.M_local <= 0 || p->base.M_local > MAX_LOCAL_M) return -1;
+    int grid = grid_wgs > 0 ? grid_wgs : (p->base.M_local <= 32 ? 64 : 128);
+    hipLaunchKernelGGL(ep4_dispatch_fp8_eo_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, *p);
+    return (int)hipGetLastError();
+}
+
+extern "C" int ep4_xgmi_combine_f16_fp8(const Ep4FusedParams* p, int grid_wgs, void* stream) {
+    if (p->base.M_local <= 0 || p->base.M_local > MAX_LOCAL_M) return -1;
+    int grid = grid_wgs > 0 ? grid_wgs : (p->base.M_local <= 32 ? 64 : 128);
+    hipLaunchKernelGGL(ep4_combine_f16_fp8_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, *p);
     return (int)hipGetLastError();
 }

@@ -333,7 +333,8 @@ void batch_build_draft_inputs_gpu(
     int32_t* dyn_kv_slots,           // flattened prefix KV slots for DFlash
     int32_t* dyn_kv_offsets,         // [B_pad + 1]
     int32_t* dyn_q_offsets,          // [B_pad + 1]
-    hipStream_t stream);
+    hipStream_t stream,
+    int dflash_sliding_window = 1024);  // nonpositive keeps the entire prefix
 
 // Cross-GPU TP4 Post-Draft argmax merge + update cand_tokens[b, 1..W-1] + advance burst step counter.
 void tp4_draft_post_advance_gpu(
