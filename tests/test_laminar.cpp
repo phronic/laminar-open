@@ -12,6 +12,7 @@
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
 #include "laminar/server/http_server.hpp"
+#include "laminar/runtime/gpu_ops.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
 #include <arpa/inet.h>
@@ -628,6 +629,301 @@ void test_http_server_e2e() {
     std::printf("  [PASS] test_http_server_e2e (health, chat JSON, reasoning, tools, SSE, /tokenize, 400 validation, metrics)\n");
 }
 
+void test_gpu_verify_sampler_and_shadow_scheduler() {
+    // 1. Test Scheduler async shadow streaming + exact max_tokens & stop string termination
+    class AsyncShadowMockModel final : public ModelPackage {
+    public:
+        std::string model_type() const override { return "async_shadow_mock"; }
+        int vocab_size() const override { return 256; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        bool supports_dflash() const override { return true; }
+        bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>&) const override { return true; }
+        void load() override {}
+        std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
+            return std::make_unique<ThinkTagReasoningParser>();
+        }
+        std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
+            return std::make_unique<MiMoToolCallParser>();
+        }
+        std::vector<int32_t> encode_text(std::string_view text) const override {
+            std::vector<int32_t> ids;
+            for (unsigned char c : text) ids.push_back(c);
+            return ids;
+        }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+            std::string s;
+            for (int32_t id : ids) if (id > 0 && id < 128) s.push_back(static_cast<char>(id));
+            return s;
+        }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override {
+            PreparedInputs p;
+            p.prompt_token_ids = {'H', 'i'};
+            return p;
+        }
+        StepOutput prefill_chunk(GenerationRequest&, int, int, bool is_last, bool) override {
+            StepOutput o;
+            if (is_last) { o.next_token_ids = {'a'}; o.draft_next_tokens = {'b', 'c', 'd', 'e', 'f', 'g', 'h'}; }
+            return o;
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>& reqs) override {
+            std::unordered_map<std::string, StepOutput> out;
+            for (auto* r : reqs) { StepOutput o; o.next_token_ids = {'z'}; out.emplace(r->request_id, std::move(o)); }
+            return out;
+        }
+        bool spec_decode_batch_launch_async(const std::vector<GenerationRequest*>& reqs, int burst_steps) override {
+            inflight_rids_.clear();
+            for (auto* r : reqs) inflight_rids_.push_back(r->request_id);
+            inflight_burst_ = burst_steps;
+            active_ = true;
+            launch_count_ += 1;
+            return true;
+        }
+        bool spec_decode_batch_continue_async(int burst_steps) override {
+            inflight_burst_ = burst_steps;
+            active_ = true;
+            continue_count_ += 1;
+            return true;
+        }
+        std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override {
+            std::unordered_map<std::string, StepOutput> out;
+            for (const auto& rid : inflight_rids_) {
+                StepOutput o;
+                o.used_aql_switch = true;
+                o.spec_steps_executed = inflight_burst_;
+                for (int s = 0; s < inflight_burst_; ++s) {
+                    for (int j = 0; j < 4; ++j) {
+                        int idx = emitted_[rid]++;
+                        o.next_token_ids.push_back(static_cast<int32_t>('a' + (idx % 26)));
+                    }
+                }
+                o.accepted_count = static_cast<int>(o.next_token_ids.size());
+                o.draft_next_tokens = {'x', 'y', 'z', 'a', 'b', 'c', 'd'};
+                out.emplace(rid, std::move(o));
+            }
+            active_ = false;
+            return out;
+        }
+        bool has_inflight_batch() const override { return active_; }
+
+        int launch_count_ = 0;
+        int continue_count_ = 0;
+    private:
+        std::unordered_set<int32_t> eos_{0};
+        std::vector<std::string> inflight_rids_;
+        int inflight_burst_ = 1;
+        bool active_ = false;
+        std::unordered_map<std::string, int> emitted_;
+    };
+
+    AsyncShadowMockModel mock;
+    LaminarConfig cfg;
+    cfg.kv_pool_tokens = 2048;
+    cfg.max_seq_len = 512;
+    cfg.cpu_kv_cache_mb = 0;
+    cfg.cpu_state_cache_mb = 0;
+    cfg.spec_burst_steps = 2;
+    LaminarScheduler sched(cfg, mock);
+    sched.start();
+
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    int done_cnt = 0;
+    std::string out1, out2;
+    int len1 = 0, len2 = 0;
+    FinishReason fr1 = FinishReason::None, fr2 = FinishReason::None;
+
+    auto r1 = std::make_shared<GenerationRequest>();
+    r1->request_id = "shadow_req_1";
+    r1->prompt_token_ids = {'H', 'i'};
+    r1->parse_chat = false;
+    r1->sampling.temperature = 0.7f;
+    r1->sampling.max_tokens = 37;  // Non-multiple of 4 -> verifies zero max_tokens overshoot!
+    r1->on_delta = [&](const EngineOutputDelta& d, bool done) {
+        std::lock_guard<std::mutex> lk(done_mu);
+        out1 += d.text;
+        if (done) { len1 = d.completion_tokens; fr1 = d.finish_reason; ++done_cnt; done_cv.notify_all(); }
+    };
+
+    auto r2 = std::make_shared<GenerationRequest>();
+    r2->request_id = "shadow_req_2";
+    r2->prompt_token_ids = {'H', 'i'};
+    r2->parse_chat = false;
+    r2->sampling.temperature = 0.7f;
+    r2->sampling.max_tokens = 64;
+    r2->sampling.stop = {"fgh"};
+    r2->on_delta = [&](const EngineOutputDelta& d, bool done) {
+        std::lock_guard<std::mutex> lk(done_mu);
+        out2 += d.text;
+        if (done) { len2 = d.completion_tokens; fr2 = d.finish_reason; ++done_cnt; done_cv.notify_all(); }
+    };
+
+    sched.submit(r1);
+    sched.submit(r2);
+    {
+        std::unique_lock<std::mutex> lk(done_mu);
+        bool ok = done_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return done_cnt == 2; });
+        assert(ok);
+    }
+    sched.stop();
+    assert(len1 == 37 && static_cast<int>(out1.size()) == 37 && fr1 == FinishReason::Length);
+    assert(fr2 == FinishReason::Stop && out2.find("fgh") == std::string::npos);
+    assert(mock.launch_count_ >= 1 && mock.continue_count_ >= 1);
+
+    // 2. Test GPU kernel (if a ROCm device is visible in this process):
+    //    verify exact greedy chain walk determinism AND stochastic Philox4x32 distribution!
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) == hipSuccess && ndev >= 1) {
+        (void)hipSetDevice(0);
+        hipStream_t st = nullptr;
+        (void)hipStreamCreate(&st);
+
+        // 2a. Greedy chain walk determinism: B=2
+        //     req 0 matches 3 drafts -> accepts 4 tokens (3 matched + 1 mismatch)
+        //     req 1 matches all 7 drafts -> accepts 8 tokens (7 matched + 1 bonus)
+        const int B = 2, M = B * 8;
+        std::vector<float> h_vals(4 * M * 64, -1e30f);
+        std::vector<int32_t> h_ids(4 * M * 64, -1);
+        std::vector<float> h_stats(4 * M * 4, 0.0f);
+        std::vector<int32_t> h_cands(M, 0);
+        for (int r = 0; r < 4; ++r) {
+            for (int m = 0; m < M; ++m) {
+                h_stats[(r * M + m) * 4 + 0] = -1e30f;
+            }
+        }
+        auto set_top1 = [&](int row, int rank_win, int32_t tok, float val) {
+            h_vals[(rank_win * M + row) * 64 + 0] = val;
+            h_ids[(rank_win * M + row) * 64 + 0] = tok;
+            h_stats[(rank_win * M + row) * 4 + 0] = val;
+            h_stats[(rank_win * M + row) * 4 + 1] = 1.0f;
+        };
+        // req 0 drafts: [10, 20, 30, 40, 50, 60, 70]; target preds: [10, 20, 30, 99, ...]
+        h_cands[0] = 5;
+        for (int j = 0; j < 7; ++j) h_cands[1 + j] = (j + 1) * 10;
+        set_top1(0, 0, 10, 5.0f);
+        set_top1(1, 1, 20, 6.0f);
+        set_top1(2, 2, 30, 7.0f);
+        set_top1(3, 3, 99, 8.0f);
+        for (int j = 4; j < 8; ++j) set_top1(j, 0, 111, 2.0f);
+
+        // req 1 drafts: [101..107]; target preds: [101..107, 200]
+        h_cands[8] = 100;
+        for (int j = 0; j < 7; ++j) h_cands[9 + j] = 101 + j;
+        for (int j = 0; j < 7; ++j) set_top1(8 + j, j % 4, 101 + j, 9.0f);
+        set_top1(15, 2, 200, 10.0f);
+
+        std::vector<gpu::GpuSamplingParam> h_sp(B);
+        for (int b = 0; b < B; ++b) {
+            h_sp[b] = {1.0f, 1.0f, 0.0f, -1, 123u, 456u, 0u, 1u | 2u | 4u};
+        }
+
+        float *d_vals = nullptr, *d_stats = nullptr;
+        int32_t *d_ids = nullptr, *d_cands = nullptr, *d_al = nullptr, *d_toks = nullptr;
+        gpu::GpuSamplingParam* d_sp = nullptr;
+        assert(hipMalloc(&d_vals, h_vals.size() * sizeof(float)) == hipSuccess);
+        assert(hipMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == hipSuccess);
+        assert(hipMalloc(&d_stats, h_stats.size() * sizeof(float)) == hipSuccess);
+        assert(hipMalloc(&d_cands, h_cands.size() * sizeof(int32_t)) == hipSuccess);
+        assert(hipMalloc(&d_sp, h_sp.size() * sizeof(gpu::GpuSamplingParam)) == hipSuccess);
+        assert(hipMalloc(&d_al, B * sizeof(int32_t)) == hipSuccess);
+        assert(hipMalloc(&d_toks, M * sizeof(int32_t)) == hipSuccess);
+
+        (void)hipMemcpy(d_vals, h_vals.data(), h_vals.size() * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_stats, h_stats.data(), h_stats.size() * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_cands, h_cands.data(), h_cands.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(gpu::GpuSamplingParam), hipMemcpyHostToDevice);
+
+        gpu::test_gpu_verify_sampler_single_gpu(B, 1, d_vals, d_ids, d_stats, d_cands, d_sp, d_al, d_toks, st);
+        (void)hipStreamSynchronize(st);
+
+        std::vector<int32_t> out_al(B), out_toks(M);
+        (void)hipMemcpy(out_al.data(), d_al, B * sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(out_toks.data(), d_toks, M * sizeof(int32_t), hipMemcpyDeviceToHost);
+        assert(out_al[0] == 4);
+        assert(out_toks[0] == 10 && out_toks[1] == 20 && out_toks[2] == 30 && out_toks[3] == 99);
+        assert(out_al[1] == 8);
+        for (int j = 0; j < 7; ++j) assert(out_toks[8 + j] == 101 + j);
+        assert(out_toks[15] == 200);
+
+        // 2b. Stochastic distribution test across 4000 draws:
+        //     3 tokens spread across 3 shards with exact target probabilities [0.60, 0.30, 0.10]
+        //     Verify (1) exact deterministic replay with identical seed/counter,
+        //            (2) empirical frequencies match [0.60, 0.30, 0.10] within +-0.03!
+        const int N_TRIALS = 4000;
+        std::fill(h_vals.begin(), h_vals.end(), -1e30f);
+        const int M1 = 8;
+        std::fill(h_ids.begin(), h_ids.end(), -1);
+        std::fill(h_stats.begin(), h_stats.end(), 0.0f);
+        for (int r = 0; r < 4; ++r) {
+            for (int m = 0; m < M1; ++m) h_stats[(r * M1 + m) * 4 + 0] = -1e30f;
+        }
+        const float l0 = std::log(0.60f), l1 = std::log(0.30f), l2 = std::log(0.10f);
+        // Put token 700 on shard 0, token 701 on shard 1, token 702 on shard 2 (row 0, draft = 701)
+        h_vals[(0 * M1 + 0) * 64 + 0] = l0; h_ids[(0 * M1 + 0) * 64 + 0] = 700;
+        h_stats[(0 * M1 + 0) * 4 + 0] = l0; h_stats[(0 * M1 + 0) * 4 + 1] = 1.0f;
+        h_vals[(1 * M1 + 0) * 64 + 0] = l1; h_ids[(1 * M1 + 0) * 64 + 0] = 701;
+        h_stats[(1 * M1 + 0) * 4 + 0] = l1; h_stats[(1 * M1 + 0) * 4 + 1] = 1.0f;
+        h_stats[(1 * M1 + 0) * 4 + 2] = l1; h_stats[(1 * M1 + 0) * 4 + 3] = 1.0f;
+        h_vals[(2 * M1 + 0) * 64 + 0] = l2; h_ids[(2 * M1 + 0) * 64 + 0] = 702;
+        h_stats[(2 * M1 + 0) * 4 + 0] = l2; h_stats[(2 * M1 + 0) * 4 + 1] = 1.0f;
+        // Row 1 (if draft 701 accepted): deterministic token 800
+        h_vals[(3 * M1 + 1) * 64 + 0] = 5.0f; h_ids[(3 * M1 + 1) * 64 + 0] = 800;
+        h_stats[(3 * M1 + 1) * 4 + 0] = 5.0f; h_stats[(3 * M1 + 1) * 4 + 1] = 1.0f;
+
+        h_cands[0] = 1;
+        h_cands[1] = 701;  // draft token at j=0 has p=0.30
+        h_cands[2] = 999;  // j=1 will always reject (800 != 999)
+        (void)hipMemcpy(d_vals, h_vals.data(), h_vals.size() * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_stats, h_stats.data(), h_stats.size() * sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_cands, h_cands.data(), h_cands.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+
+        // Determinism check: run twice from same key/ctr
+        h_sp[0] = {1.0f, 1.0f, 0.0f, -1, 0xCAFEBABEu, 0x12345678u, 42u, 2u | 4u};
+        (void)hipMemcpy(d_sp, h_sp.data(), sizeof(gpu::GpuSamplingParam), hipMemcpyHostToDevice);
+        gpu::test_gpu_verify_sampler_single_gpu(1, 2, d_vals, d_ids, d_stats, d_cands, d_sp, d_al, d_toks, st);
+        (void)hipStreamSynchronize(st);
+        int32_t det_t1 = 0, det_t2 = 0;
+        (void)hipMemcpy(&det_t1, d_toks, sizeof(int32_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(d_sp, h_sp.data(), sizeof(gpu::GpuSamplingParam), hipMemcpyHostToDevice);
+        gpu::test_gpu_verify_sampler_single_gpu(1, 2, d_vals, d_ids, d_stats, d_cands, d_sp, d_al, d_toks, st);
+        (void)hipStreamSynchronize(st);
+        (void)hipMemcpy(&det_t2, d_toks, sizeof(int32_t), hipMemcpyDeviceToHost);
+        assert(det_t1 == det_t2);
+
+        // Distribution check: run N_TRIALS consecutive Philox counter steps
+        int c700 = 0, c701 = 0, c702 = 0;
+        h_sp[0] = {1.0f, 1.0f, 0.0f, -1, 0x13579BDFu, 0x2468ACE0u, 0u, 2u | 4u};
+        (void)hipMemcpy(d_sp, h_sp.data(), sizeof(gpu::GpuSamplingParam), hipMemcpyHostToDevice);
+        for (int t = 0; t < N_TRIALS; ++t) {
+            gpu::test_gpu_verify_sampler_single_gpu(1, 2, d_vals, d_ids, d_stats, d_cands, d_sp, d_al, d_toks, st);
+            int32_t tok0 = -1, al0 = 0;
+            (void)hipMemcpyAsync(&tok0, d_toks, sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void)hipMemcpyAsync(&al0, d_al, sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void)hipStreamSynchronize(st);
+            if (tok0 == 700) { ++c700; assert(al0 == 1); }
+            else if (tok0 == 701) { ++c701; assert(al0 == 2); }
+            else if (tok0 == 702) { ++c702; assert(al0 == 1); }
+            else { assert(false && "unexpected token id"); }
+        }
+        double p0 = static_cast<double>(c700) / N_TRIALS;
+        double p1 = static_cast<double>(c701) / N_TRIALS;
+        double p2 = static_cast<double>(c702) / N_TRIALS;
+        assert(std::abs(p0 - 0.60) < 0.03);
+        assert(std::abs(p1 - 0.30) < 0.03);
+        assert(std::abs(p2 - 0.10) < 0.03);
+
+        (void)hipFree(d_vals); (void)hipFree(d_ids); (void)hipFree(d_stats);
+        (void)hipFree(d_cands); (void)hipFree(d_sp); (void)hipFree(d_al); (void)hipFree(d_toks);
+        (void)hipStreamDestroy(st);
+        std::printf("  [PASS] test_gpu_verify_sampler_and_shadow_scheduler (shadow_cont=%d, GPU Philox probs=[%.3f,%.3f,%.3f] vs [0.60,0.30,0.10]!)\n",
+                    mock.continue_count_, p0, p1, p2);
+    } else {
+        std::printf("  [PASS] test_gpu_verify_sampler_and_shadow_scheduler (shadow_cont=%d, CPU-only mode)\n",
+                    mock.continue_count_);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -638,6 +934,7 @@ int main() {
     test_hybrid_cpu_kv_and_tandem_state_and_swa();
     test_tokenizer_and_media();
     test_http_server_e2e();
+    test_gpu_verify_sampler_and_shadow_scheduler();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

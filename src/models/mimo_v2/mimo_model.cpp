@@ -644,6 +644,22 @@ MiMoV2ModelPackage::~MiMoV2ModelPackage() {
             if (slot.graph[r]) (void)hipGraphDestroy(slot.graph[r]);
         }
     }
+    for (auto& [k, slot] : mega_step_graphs_) {
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            if (slot.exec[r]) (void)hipGraphExecDestroy(slot.exec[r]);
+            if (slot.graph[r]) (void)hipGraphDestroy(slot.graph[r]);
+        }
+    }
+    if (pinned_batch_.prefix_lens) (void)hipHostFree(pinned_batch_.prefix_lens);
+    if (pinned_batch_.cand_tokens) (void)hipHostFree(pinned_batch_.cand_tokens);
+    if (pinned_batch_.sp) (void)hipHostFree(pinned_batch_.sp);
+    if (pinned_batch_.active_b) (void)hipHostFree(pinned_batch_.active_b);
+    if (pinned_batch_.step_zero) (void)hipHostFree(pinned_batch_.step_zero);
+    if (pinned_batch_.slot_stage) (void)hipHostFree(pinned_batch_.slot_stage);
+    if (pinned_batch_.ring_acc_lens) (void)hipHostFree(pinned_batch_.ring_acc_lens);
+    if (pinned_batch_.ring_tokens) (void)hipHostFree(pinned_batch_.ring_tokens);
+    if (pinned_batch_.final_drafts) (void)hipHostFree(pinned_batch_.final_drafts);
     for (int r = 0; r < 4; ++r) {
         (void)hipSetDevice(r);
         auto& g = gpus_[r];
@@ -655,6 +671,7 @@ MiMoV2ModelPackage::~MiMoV2ModelPackage() {
         if (g.ev_mb) (void)hipEventDestroy(g.ev_mb);
         if (g.ev_ar_ma) (void)hipEventDestroy(g.ev_ar_ma);
         if (g.ev_ar_mb) (void)hipEventDestroy(g.ev_ar_mb);
+        if (g.br_done_ev) (void)hipEventDestroy(g.br_done_ev);
         for (void* p : g.allocs) (void)hipFree(p);
     }
 }
@@ -1317,7 +1334,46 @@ void MiMoV2ModelPackage::load_all_48_layers_and_dflash() {
         g.batch_df_pos = g_alloc<int64_t>(512, g.allocs);
         g.batch_df_loc = g_alloc<int64_t>(512, g.allocs);
         g.batch_df_loc_i32 = g_alloc<int32_t>(512, g.allocs);
+        // Persistent GPU-Resident Batched Speculative Engine buffers (bs=1..64)
+        g.br_req_to_token = g_alloc<int32_t>(static_cast<size_t>(64) * max_pos_, g.allocs, true);
+        g.br_prefix_lens = g_alloc<int32_t>(64, g.allocs, true);
+        g.br_cand_tokens = g_alloc<int32_t>(64 * 8, g.allocs, true);
+        g.br_sp = g_alloc<gpu::GpuSamplingParam>(64, g.allocs, true);
+        g.br_active_b = g_alloc<int32_t>(1, g.allocs, true);
+        g.br_step_idx = g_alloc<int32_t>(1, g.allocs, true);
+        g.br_ipc_buf = g_alloc<uint8_t>(gpu::batch_verify_ipc_bytes(), g.allocs, true);
+        br_ipc_ptrs_[r] = g.br_ipc_buf;
+        g.br_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        uint32_t br_one = 1u;
+        (void)hipMemcpyAsync(g.br_ctl, &br_one, 4, hipMemcpyHostToDevice, st);
+        if (r == 0) {
+            g.br_ring_acc_lens = g_alloc<int32_t>(MAX_GPU_BURST * 64, g.allocs, true);
+            g.br_ring_tokens = g_alloc<int32_t>(MAX_GPU_BURST * 64 * 8, g.allocs, true);
+            g.br_final_drafts = g_alloc<int32_t>(64 * 7, g.allocs, true);
+        }
+        (void)hipEventCreateWithFlags(&g.br_done_ev, hipEventDisableTiming);
         (void)hipStreamSynchronize(st);
+    }
+    // Pinned host control & output ring buffers (eliminates ALL pageable hipMemcpyAsync!)
+    {
+        auto alloc_pinned = [](auto*& ptr, size_t count) {
+            void* raw = nullptr;
+            if (hipHostMalloc(&raw, count * sizeof(*ptr), hipHostMallocDefault) != hipSuccess || !raw) {
+                throw std::runtime_error("hipHostMalloc failed for pinned batch staging buffer");
+            }
+            ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(raw);
+            std::memset(ptr, 0, count * sizeof(*ptr));
+        };
+        alloc_pinned(pinned_batch_.prefix_lens, 64);
+        alloc_pinned(pinned_batch_.cand_tokens, 64 * 8);
+        alloc_pinned(pinned_batch_.sp, 64);
+        alloc_pinned(pinned_batch_.active_b, 1);
+        alloc_pinned(pinned_batch_.step_zero, 1);
+        pinned_batch_.slot_stage_cap = static_cast<size_t>(max_pos_) * 4;
+        alloc_pinned(pinned_batch_.slot_stage, pinned_batch_.slot_stage_cap);
+        alloc_pinned(pinned_batch_.ring_acc_lens, static_cast<size_t>(MAX_GPU_BURST) * 64);
+        alloc_pinned(pinned_batch_.ring_tokens, static_cast<size_t>(MAX_GPU_BURST) * 64 * 8);
+        alloc_pinned(pinned_batch_.final_drafts, 64 * 7);
     }
 
     // 2. Parallel 16-thread mmap streaming of ALL 64 MXFP4 expert shards (47 layers x 256 experts -> 4 GPUs!)
@@ -1705,6 +1761,7 @@ void MiMoV2ModelPackage::build_express_aql_program() {
 }
 
 void MiMoV2ModelPackage::reset_general_ipc_state() {
+    invalidate_gpu_resident_batch_state();
     const size_t dh_ipc_b = aql_->draft_head_ipc_bytes();
     const size_t dh_part_b = aql_->draft_head_part_bytes();
     const size_t va_done_u32 = 4 * 16 * (16 + MAX_BS_X_SPLITS * 16);
@@ -3355,8 +3412,841 @@ void MiMoV2ModelPackage::run_dflash_draft_batch(
     }
 }
 
+void MiMoV2ModelPackage::invalidate_gpu_resident_batch_state() {
+    for (int b = 0; b < 64; ++b) {
+        resident_slots_[b].gpu_synced = false;
+    }
+}
+
+bool MiMoV2ModelPackage::supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const {
+    if (!has_dflash_ || reqs.empty() || reqs.size() > 64) return false;
+    for (auto* req : reqs) {
+        if (req->sampling.repetition_penalty != 1.0f ||
+            req->sampling.presence_penalty != 0.0f ||
+            req->sampling.frequency_penalty != 0.0f) {
+            return false;
+        }
+        int pref = req->total_len() - 1;
+        if (pref < 0 || static_cast<int>(req->kv_slot_ids.size()) < pref + 16) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void MiMoV2ModelPackage::sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs) {
+    const int B = static_cast<int>(reqs.size());
+    bool need_meta_upload = (B != resident_active_b_);
+    std::vector<int> slots_to_upload_b;
+    std::vector<int> slots_to_upload_off;
+    std::vector<int> slots_to_upload_len;
+    slots_to_upload_b.reserve(B);
+    slots_to_upload_off.reserve(B);
+    slots_to_upload_len.reserve(B);
+
+    for (int b = 0; b < B; ++b) {
+        auto* req = reqs[b];
+        auto& slot = resident_slots_[b];
+        const int pref = req->total_len() - 1;
+        const int32_t last_tok = req->output_token_ids.back();
+        const int kv_len = std::min(max_pos_, static_cast<int>(req->kv_slot_ids.size()));
+        const bool same_req = (slot.request_id == req->request_id);
+
+        if (!same_req) {
+            slot.request_id = req->request_id;
+            slot.uploaded_kv_slots = 0;
+            slot.gpu_synced = false;
+            uint64_t seed_val = req->sampling.seed.value_or(
+                (0x9E3779B97F4A7C15ULL * (next_rng_stream_id_++)) ^
+                static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+            slot.rng_key0 = static_cast<uint32_t>(seed_val & 0xffffffffu);
+            slot.rng_key1 = static_cast<uint32_t>(seed_val >> 32);
+            slot.rng_ctr = 0u;
+        }
+
+        // Incremental KV page-table upload: ONLY upload newly allocated tail blocks!
+        if (kv_len > slot.uploaded_kv_slots) {
+            slots_to_upload_b.push_back(b);
+            slots_to_upload_off.push_back(slot.uploaded_kv_slots);
+            slots_to_upload_len.push_back(kv_len - slot.uploaded_kv_slots);
+            slot.uploaded_kv_slots = kv_len;
+        }
+
+        // Check whether GPU's resident prefix_lens / cand_tokens / sp already match this step
+        if (!slot.gpu_synced || slot.expected_prefix_len != pref || slot.expected_last_tok != last_tok) {
+            need_meta_upload = true;
+        }
+
+        pinned_batch_.prefix_lens[b] = pref;
+        pinned_batch_.cand_tokens[b * 8 + 0] = last_tok;
+        const bool has_draft = (req->pending_draft_tokens.size() == 7);
+        for (int j = 0; j < 7; ++j) {
+            pinned_batch_.cand_tokens[b * 8 + 1 + j] =
+                has_draft ? req->pending_draft_tokens[j] : static_cast<int32_t>(MASK_TOKEN_ID);
+        }
+        gpu::GpuSamplingParam gp{};
+        gp.inv_temp = req->sampling.is_greedy() ? 1.0f : (1.0f / std::max(req->sampling.temperature, 1e-5f));
+        gp.top_p = req->sampling.top_p;
+        gp.min_p = req->sampling.min_p;
+        gp.top_k = req->sampling.top_k;
+        gp.rng_key0 = slot.rng_key0;
+        gp.rng_key1 = slot.rng_key1;
+        gp.rng_ctr = slot.rng_ctr;
+        gp.flags = (req->sampling.is_greedy() ? 1u : 0u) | (has_draft ? 2u : 0u) | 4u;
+        pinned_batch_.sp[b] = gp;
+    }
+    for (int b = B; b < 64; ++b) {
+        resident_slots_[b].request_id.clear();
+        resident_slots_[b].uploaded_kv_slots = 0;
+        resident_slots_[b].gpu_synced = false;
+    }
+
+    *pinned_batch_.active_b = B;
+    *pinned_batch_.step_zero = 0;
+    resident_active_b_ = B;
+
+    // Upload ONLY newly appended KV page-table slices using pinned host scratch with ZERO intermediate syncs!
+    size_t stage_off = 0;
+    for (size_t idx = 0; idx < slots_to_upload_b.size(); ++idx) {
+        const int b = slots_to_upload_b[idx];
+        const int off = slots_to_upload_off[idx];
+        const int len = slots_to_upload_len[idx];
+        if (stage_off + static_cast<size_t>(len) > pinned_batch_.slot_stage_cap) {
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                (void)hipStreamSynchronize(aql_->stream(r));
+            }
+            stage_off = 0;
+        }
+        int32_t* dst_stage = pinned_batch_.slot_stage + stage_off;
+        std::memcpy(dst_stage, reqs[b]->kv_slot_ids.data() + off, static_cast<size_t>(len) * sizeof(int32_t));
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            (void)hipMemcpyAsync(
+                gpus_[r].br_req_to_token + static_cast<size_t>(b) * max_pos_ + off,
+                dst_stage,
+                static_cast<size_t>(len) * sizeof(int32_t),
+                hipMemcpyHostToDevice, st);
+        }
+        stage_off += static_cast<size_t>(len);
+    }
+    // Upload tiny pinned control arrays (skip prefix/cand/sp completely on steady-state continuation!)
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        hipStream_t st = aql_->stream(r);
+        auto& g = gpus_[r];
+        (void)hipMemcpyAsync(g.br_step_idx, pinned_batch_.step_zero, sizeof(int32_t), hipMemcpyHostToDevice, st);
+        if (need_meta_upload) {
+            (void)hipMemcpyAsync(g.br_active_b, pinned_batch_.active_b, sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.br_prefix_lens, pinned_batch_.prefix_lens, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.br_cand_tokens, pinned_batch_.cand_tokens, static_cast<size_t>(B) * 8 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(g.br_sp, pinned_batch_.sp, static_cast<size_t>(B) * sizeof(gpu::GpuSamplingParam), hipMemcpyHostToDevice, st);
+        }
+    }
+}
+
+void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(int B_pad, int head_mode) {
+    const int M = B_pad * 8;
+    const int n_sel = B_pad * 7;
+    const int key = B_pad * 4 + head_mode;
+    auto& slot = mega_step_graphs_[key];
+
+    auto emit_body = [&](int r_only) {
+        const int r0 = (r_only >= 0) ? r_only : 0;
+        const int r1 = (r_only >= 0) ? (r_only + 1) : 4;
+        const int ns = M * TOPK;
+        const int m_blk = (M <= 256) ? 16 : (M <= 1024 ? 32 : 64);
+        const int max_t = std::min(ns, NUM_EXPERTS + ns / m_blk + 1);
+        const bool use_persistent_b = (M <= 16);
+        const bool use_fp8_hi = (M >= 64);
+        const int pf_ar_wgs = (M <= 128) ? 32 : 64;
+
+        for (int r = r0; r < r1; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            auto& g = gpus_[r];
+
+            // ================================================================
+            // STAGE 0: Build Verify Inputs on GPU from Resident Page Table
+            // ================================================================
+            gpu::batch_build_verify_inputs_gpu(
+                g.br_req_to_token, max_pos_, g.br_prefix_lens, g.br_cand_tokens,
+                g.br_sp, g.br_active_b, B_pad, sliding_window_,
+                g.dyn_tok_ids, g.dyn_pos, g.dyn_loc, g.dyn_loc_i32,
+                g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_swa_slots, g.dyn_swa_offsets,
+                g.dyn_q_offsets,
+                (head_mode == 2) ? g.stoch_inv_t : nullptr,
+                (head_mode == 2) ? g.stoch_draft_toks : nullptr,
+                st);
+
+            // ================================================================
+            // STAGE 1: 48-Layer Target Verify Forward + LM-Head (Greedy/Stoch)
+            // ================================================================
+            gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.resid_a, M, H_DIM, st);
+            bool pend_dense = false, pend_moe = false, pend_moe_down = false;
+            for (int lid = 0; lid < NUM_LAYERS; ++lid) {
+                const bool is_dense = (lid == 0);
+                const bool is_swa = (hybrid_pattern_[lid] == 1);
+                const int nkv = is_swa ? NKV_SWA_TP4 : NKV_FULL_TP4;
+                const bool has_pending_ar = (pend_dense || pend_moe || pend_moe_down);
+                const int prev_aux_slot = (lid > 0) ? aux_slot_for_layer(lid - 1) : -1;
+                const auto& lw = g.layers[lid];
+                uint16_t* kc = is_swa ? g.k_swa[swa_layer_map_[lid]] : g.k_full[full_layer_map_[lid]];
+                uint16_t* vc = is_swa ? g.v_swa[swa_layer_map_[lid]] : g.v_full[full_layer_map_[lid]];
+
+                const bool fuse_swa = (use_persistent_b && is_swa);
+                if (use_fp8_hi) {
+                    if (has_pending_ar) {
+                        rt::PrefillArParams pf{};
+                        for (int q = 0; q < 4; ++q) pf.ipc[q] = pfar_ipc_ptrs_[q];
+                        pf.x = pend_dense ? g.dense_out : g.moe_out_buf;
+                        pf.out = g.norm_buf; pf.resid = g.resid_a; pf.out_resid = g.resid_b; pf.gamma = lw.in_norm;
+                        pf.ctl = g.pfar_ctl; pf.rank = r; pf.tp = 4; pf.numel = M * H_DIM;
+                        pf.mode = 2; pf.grid_wgs = pf_ar_wgs; pf.hidden = H_DIM; pf.eps = EPS; pf.fused_op = 2;
+                        if (aql_->launch_prefill_ar(pf, st) != 0) throw std::runtime_error("mega fp8_hi moear failed");
+                    } else {
+                        (void)hipMemcpyAsync(g.resid_b, g.resid_a, static_cast<size_t>(M) * H_DIM * 2, hipMemcpyDeviceToDevice, st);
+                        gpu::rmsnorm_bf16(g.resid_b, lw.in_norm, g.norm_buf, M, H_DIM, EPS, st);
+                    }
+                    if (prev_aux_slot >= 0) gpu::capture_aux_slot(g.resid_b, g.aux_cat, prev_aux_slot, M, H_DIM, st);
+                    gpu::quant_per_token_fp8_fnuz(g.norm_buf, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M, lw.n_qkv_loc, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                 lw.wq_fp8, lw.wq_fp8_s, g.pf_qkv, st) != 0) {
+                        throw std::runtime_error("mega fp8_hi qkv failed");
+                    }
+                    if (aql_->launch_rope_kv(
+                            g.pf_qkv, g.dyn_pos, is_swa ? g.cs_swa : g.cs_full, g.dyn_loc,
+                            g.q_buf, kc, vc, M, NQ_TP4, nkv, 64,
+                            static_cast<int64_t>(nkv) * HEAD_DIM, static_cast<int64_t>(nkv) * V_HEAD_DIM,
+                            v_scale_, 1, st) != 0) {
+                        throw std::runtime_error("mega fp8_hi rope_kv failed");
+                    }
+                } else {
+                    rt::MoearQkvParams mq{};
+                    for (int p = 0; p < 4; ++p) mq.ipc[p] = mq_ipc_ptrs_[p];
+                    if (has_pending_ar) {
+                        mq.x_partial = pend_dense ? static_cast<const void*>(g.dense_out)
+                                                  : (pend_moe_down ? static_cast<const void*>(g.moe_down_buf)
+                                                                   : static_cast<const void*>(g.moe_out_buf));
+                        mq.moe_ids = pend_moe_down ? static_cast<const void*>(g.moe_ids) : nullptr;
+                        mq.skip_ar = 0;
+                    } else {
+                        mq.skip_ar = 1;
+                    }
+                    mq.resid = g.resid_a; mq.gamma = lw.in_norm; mq.res_out = g.resid_b;
+                    mq.q_act = g.mq_q_act; mq.s_act = g.mq_s_act; mq.ss_buf = g.mq_ss_buf; mq.ch_ready = g.mq_ch_ready;
+                    mq.wq_pack = lw.wq_p; mq.sq = lw.sq; mq.positions = g.dyn_pos;
+                    mq.cos_sin_cache = is_swa ? g.cs_swa : g.cs_full;
+                    mq.locations = g.dyn_loc; mq.q_out = g.q_buf; mq.k_cache = kc; mq.v_cache = vc; mq.ctl = g.mq_ctl;
+                    mq.k_stride0 = nkv * HEAD_DIM; mq.v_stride0 = nkv * V_HEAD_DIM;
+                    mq.rank = r; mq.tp = 4; mq.M = M; mq.num_q_heads = NQ_TP4; mq.num_kv_heads = nkv;
+                    mq.cos_sin_bf16 = 1; mq.eps = EPS; mq.v_scale = v_scale_;
+                    if (fuse_swa) {
+                        mq.swa_out = g.attn_out; mq.swa_qo_indptr = g.dyn_q_offsets;
+                        mq.swa_kv_indptr = g.dyn_swa_offsets; mq.swa_kv_indices = g.dyn_swa_slots;
+                        mq.swa_sinks = lw.sink; mq.swa_bs = B_pad; mq.swa_max_q_len = 8;
+                        mq.swa_window = sliding_window_; mq.swa_sink_bf16 = 1;
+                        mq.swa_append_extend_kv = 0; mq.swa_sm_scale = SM_SCALE_TARGET; mq.swa_mode = 1;
+                    }
+                    if (aql_->launch_moear_qkv(mq, st) != 0) throw std::runtime_error("mega moear_qkv failed");
+                    if (prev_aux_slot >= 0) gpu::capture_aux_slot(g.resid_b, g.aux_cat, prev_aux_slot, M, H_DIM, st);
+                }
+
+                if (!fuse_swa) {
+                    rt::VerifyAttnParams va{};
+                    va.q = g.q_buf; va.k_cache = kc; va.v_cache = vc;
+                    va.qo_indptr = g.dyn_q_offsets;
+                    va.kv_indptr = is_swa ? g.dyn_swa_offsets : g.dyn_kv_offsets;
+                    va.kv_indices = is_swa ? g.dyn_swa_slots : g.dyn_kv_slots;
+                    va.cache_loc = g.dyn_loc_i32;
+                    va.sinks = is_swa ? lw.sink : nullptr;
+                    va.out = g.attn_out;
+                    va.part_o = g.va_part_o; va.part_ml = g.va_part_ml;
+                    va.k_stride0 = nkv * HEAD_DIM; va.v_stride0 = nkv * V_HEAD_DIM;
+                    va.bs = B_pad; va.max_q_len = 8; va.nq = NQ_TP4; va.nkv = nkv;
+                    va.sliding_window = is_swa ? sliding_window_ : -1;
+                    va.num_splits = is_swa ? 1 : (B_pad <= 4 ? 152 : 304);
+                    va.sink_bf16 = 1; va.append_extend_kv = 0; va.d_qk = HEAD_DIM; va.is_causal = 1;
+                    va.sm_scale = SM_SCALE_TARGET; va.k_scale_val = 1.0f; va.v_scale_val = 1.0f;
+                    va.done_cnt = (B_pad <= 4) ? g.va_done_cnt : nullptr;
+                    if (aql_->launch_verify_attn(va, st) != 0) throw std::runtime_error("mega verify_attn failed");
+                }
+
+                if (!is_dense && use_persistent_b) {
+                    rt::PersistentLayerParams pl{};
+                    for (int p = 0; p < 4; ++p) pl.ipc[p] = xo_ipc_ptrs_[p];
+                    pl.attn_out = g.attn_out; pl.wo_pack = lw.wo_p; pl.wo_scale = lw.wo_s;
+                    pl.resid = g.resid_b; pl.gamma = lw.post_norm; pl.res_out = g.resid_a; pl.norm_out = g.norm_buf;
+                    pl.ss_buf = g.xo_ss_buf; pl.ss_tag = g.xo_ss_tag; pl.ctl = g.xo_ctl;
+                    pl.router_part = g.xo_router_part; pl.router_flags = g.xo_router_flags;
+                    pl.router_w = lw.router_w_p; pl.router_bias = lw.router_b;
+                    pl.ids = g.moe_ids; pl.tw = g.moe_tw;
+                    pl.xq_eo = g.moe_xq_v14; pl.xs_eo = g.moe_xs_v14;
+                    pl.w13_p = lw.w13_v14; pl.w2_p = lw.w2_v14;
+                    pl.inter_q = g.moe_inter_q_v14; pl.inter_s = g.moe_inter_s_v14;
+                    pl.down = g.moe_down_buf; pl.grp_exp = g.moe_grp_exp; pl.grp_cnt = g.moe_grp_cnt;
+                    pl.grp_slots = g.moe_grp_slots; pl.num_grps = g.moe_num_grps; pl.pflags = g.pflags;
+                    pl.rank = r; pl.tp = 4; pl.M = M; pl.eps = EPS; pl.router_packed = 1;
+                    if (aql_->launch_persistent_layer(pl, st) != 0) throw std::runtime_error("mega persistent_layer failed");
+                    pend_dense = false; pend_moe = false; pend_moe_down = true;
+                } else {
+                    if (use_fp8_hi) {
+                        gpu::quant_per_token_fp8_fnuz(g.attn_out, g.pf_x_fp8, g.pf_x_fp8_s, M, 2048, st);
+                        if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 2048, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                     lw.wo_fp8, lw.wo_fp8_s, g.pf_o_tmp, st) != 0) {
+                            throw std::runtime_error("mega fp8_hi o_proj failed");
+                        }
+                        rt::PrefillArParams pf{};
+                        for (int q = 0; q < 4; ++q) pf.ipc[q] = pfar_ipc_ptrs_[q];
+                        pf.x = g.pf_o_tmp; pf.out = g.norm_buf; pf.resid = g.resid_b; pf.out_resid = g.resid_a;
+                        pf.gamma = lw.post_norm; pf.ctl = g.pfar_ctl; pf.rank = r; pf.tp = 4; pf.numel = M * H_DIM;
+                        pf.mode = 2; pf.grid_wgs = pf_ar_wgs; pf.hidden = H_DIM; pf.eps = EPS; pf.fused_op = 2;
+                        if (aql_->launch_prefill_ar(pf, st) != 0) throw std::runtime_error("mega fp8_hi o_ar failed");
+                    } else {
+                        rt::XgpuOParams xo{};
+                        for (int p = 0; p < 4; ++p) xo.ipc[p] = xo_ipc_ptrs_[p];
+                        xo.attn_out = g.attn_out; xo.w_pack = lw.wo_p; xo.w_scale = lw.wo_s;
+                        xo.resid = g.resid_b; xo.gamma = lw.post_norm; xo.res_out = g.resid_a; xo.norm_out = g.norm_buf;
+                        xo.ss_buf = g.xo_ss_buf; xo.ss_tag = g.xo_ss_tag; xo.ctl = g.xo_ctl;
+                        xo.rank = r; xo.tp = 4; xo.M = M; xo.eps = EPS;
+                        if (aql_->launch_xgpu_o(xo, st) != 0) throw std::runtime_error("mega xgpu_o failed");
+                    }
+
+                    if (is_dense) {
+                        if (M <= 144) {
+                            rt::DenseMlpParams dm{g.norm_buf, lw.w13_p, lw.s13, lw.w2_p, lw.s2,
+                                                  g.dm_xq, g.dm_xs, g.dm_inter, g.dm_aq, g.dm_as, g.dense_out, M};
+                            if (aql_->launch_dense_mlp(dm, st) != 0) throw std::runtime_error("mega dense_mlp failed");
+                        } else {
+                            gpu::quant_per_token_fp8_fnuz(g.norm_buf, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
+                            if (aql_->gemm_fp8_scaled_nt(r, M, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                         lw.gu_fp8, lw.gu_fp8_s, g.dense_gu_tmp, st) != 0) {
+                                gpu::gemm_bf16_nt(aql_->blas(r), M, 8192, H_DIM, g.norm_buf, lw.gu_bf16, g.dense_gu_tmp);
+                            }
+                            gpu::silu_mul_bf16(g.dense_gu_tmp, g.dense_act_tmp, M, 4096, st);
+                            gpu::quant_per_token_fp8_fnuz(g.dense_act_tmp, g.pf_x_fp8, g.pf_x_fp8_s, M, 4096, st);
+                            if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                         lw.dn_fp8, lw.dn_fp8_s, g.dense_out, st) != 0) {
+                                gpu::gemm_bf16_nt(aql_->blas(r), M, H_DIM, 4096, g.dense_act_tmp, lw.dn_bf16, g.dense_out);
+                            }
+                        }
+                        pend_dense = true; pend_moe = false; pend_moe_down = false;
+                    } else {
+                        rt::V17MoeParams v17{};
+                        v17.x = g.norm_buf; v17.router_w = lw.router_w; v17.router_bias = lw.router_b;
+                        v17.ids = g.moe_ids; v17.tw = g.moe_tw; v17.router_part = g.moe_router_part;
+                        v17.xq_eo = g.moe_xq_v17; v17.xs_eo = g.moe_xs_v17;
+                        v17.w13_p = lw.w13_v14; v17.w2_p = lw.w2_v14;
+                        v17.inter_q = g.moe_inter_q_v17; v17.inter_s = g.moe_inter_s_v17;
+                        v17.down = g.moe_down_buf; v17.out = g.moe_out_buf;
+                        v17.sorted_slots = g.moe_v17_sorted_slots; v17.tile_exp = g.moe_v17_tile_exp;
+                        v17.tile_beg = g.moe_v17_tile_beg; v17.tile_cnt = g.moe_v17_tile_cnt;
+                        v17.exp_cnt = g.moe_v17_exp_cnt; v17.exp_off = g.moe_v17_exp_off; v17.num_tiles = g.moe_v17_num_tiles;
+                        v17.M = M; v17.with_router = 1; v17.v16_pair = 1; v17.max_tiles = max_t;
+                        v17.ep_start = 0; v17.ep_end = NUM_EXPERTS;
+                        if (aql_->launch_moe_v17(v17, st) != 0) throw std::runtime_error("mega moe_v17 failed");
+                        pend_dense = false; pend_moe = true; pend_moe_down = false;
+                    }
+                }
+            }
+            if (pend_moe_down) {
+                gpu::moe_topk8_reduce_bf16(g.moe_down_buf, g.moe_ids, g.moe_out_buf, M, H_DIM, st);
+            }
+            const int ar_wgs = (M <= 16) ? 16 : (M <= 128 ? 32 : 64);
+            rt::PrefillArParams pf{};
+            for (int q = 0; q < 4; ++q) pf.ipc[q] = pfar_ipc_ptrs_[q];
+            pf.x = g.moe_out_buf; pf.out = g.resid_a; pf.resid = g.resid_a; pf.out_resid = g.resid_a;
+            pf.ctl = g.pfar_ctl; pf.rank = r; pf.tp = 4; pf.numel = M * H_DIM;
+            pf.mode = 0; pf.grid_wgs = ar_wgs; pf.hidden = H_DIM; pf.eps = EPS; pf.fused_op = 1;
+            if (aql_->launch_prefill_ar(pf, st) != 0) throw std::runtime_error("mega final prefill_ar failed");
+            const int final_aux = aux_slot_for_layer(NUM_LAYERS - 1);
+            if (final_aux >= 0) gpu::capture_aux_slot(g.resid_a, g.aux_cat, final_aux, M, H_DIM, st);
+            gpu::rmsnorm_bf16(g.resid_a, g.final_norm, g.norm_buf, M, H_DIM, EPS, st);
+            if (head_mode == 1) {
+                if (M <= 64) {
+                    rt::DraftHeadParams vhp{};
+                    for (int p = 0; p < 4; ++p) vhp.ipc[p] = vdh_ipc_ptrs_[p];
+                    vhp.hidden = g.norm_buf; vhp.select_index = nullptr;
+                    vhp.w_pack = g.lm_bf16_pack; vhp.w_scale = nullptr;
+                    vhp.part = g.vdh_part; vhp.topk_index = g.batch_df_next; vhp.ctl = g.vdh_ctl;
+                    vhp.shard_rows = g.shard_rows; vhp.nvb = g.nvb; vhp.nvalid = g.shard_rows;
+                    vhp.rank = r; vhp.tp = 4; vhp.bs = M; vhp.topk = 1;
+                    if (aql_->launch_draft_head(vhp, st) != 0) throw std::runtime_error("mega verify draft_head failed");
+                } else {
+                    gpu::gemm_bf16_nt(aql_->blas(r), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
+                    gpu::shard_argmax_bf16(g.lm_bf16_logits, r * g.shard_rows, g.shard_rows, M,
+                                           g.argmax_vals, g.argmax_ids, st);
+                }
+            } else {
+                gpu::gemm_bf16_nt(aql_->blas(r), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
+                gpu::shard_topk64_lse_bf16(
+                    g.lm_bf16_logits, g.stoch_inv_t, g.stoch_draft_toks,
+                    r * g.shard_rows, g.shard_rows, M,
+                    g.stoch_top_vals, g.stoch_top_ids, g.stoch_stats, st);
+            }
+
+            // ================================================================
+            // STAGE 2: GPU-Side TP4 Verify / Stochastic Rejection Sampling + Advance
+            // ================================================================
+            gpu::tp4_verify_reject_advance_gpu(
+                br_ipc_ptrs_[0], br_ipc_ptrs_[1], br_ipc_ptrs_[2], br_ipc_ptrs_[3],
+                g.br_ctl, r, B_pad, head_mode, g.br_active_b,
+                g.batch_df_next, g.argmax_vals, g.argmax_ids,
+                g.stoch_top_vals, g.stoch_top_ids, g.stoch_stats,
+                g.br_req_to_token, max_pos_, g.br_prefix_lens, g.br_cand_tokens, g.br_sp,
+                g.dyn_pos, g.dyn_loc,
+                g.batch_df_pos, g.batch_df_loc, g.batch_df_loc_i32, g.batch_df_sel_idx,
+                g.br_step_idx, g.br_ring_acc_lens, g.br_ring_tokens, st);
+
+            // ================================================================
+            // STAGE 3: Captured In-Graph Materialize DFlash Context KV (ZERO CPU sync!)
+            // ================================================================
+            if (M <= 16) {
+                rt::XgpuOParams fcp{};
+                for (int p = 0; p < 4; ++p) fcp.ipc[p] = xo_ipc_ptrs_[p];
+                fcp.attn_out = g.aux_cat; fcp.w_pack = g.df_fc_p; fcp.gamma = g.df_hnorm;
+                fcp.norm_out = g.df_ctx_h; fcp.ss_buf = g.xo_ss_buf; fcp.ss_tag = g.xo_ss_tag; fcp.ctl = g.xo_ctl;
+                fcp.rank = r; fcp.tp = 4; fcp.M = M; fcp.eps = EPS;
+                if (aql_->launch_fc5120(fcp, st) != 0) throw std::runtime_error("mega launch_fc5120 failed");
+                if (aql_->launch_draft_linear_k4096(g.df_ctx_h, g.df_flat_kv_p, g.df_flat_kv, M, 2560, st) != 0) {
+                    throw std::runtime_error("mega launch_draft_linear_k4096 failed");
+                }
+            } else {
+                const float alpha = 1.0f, beta = 0.0f;
+                rocblas_gemm_ex(
+                    aql_->blas(r), rocblas_operation_transpose, rocblas_operation_none,
+                    H_DIM, M, 5120, &alpha,
+                    g.df_fc_bf16, rocblas_datatype_bf16_r, 5120,
+                    g.aux_cat + r * 5120, rocblas_datatype_bf16_r, 5 * H_DIM,
+                    &beta,
+                    g.dense_out, rocblas_datatype_bf16_r, H_DIM,
+                    g.dense_out, rocblas_datatype_bf16_r, H_DIM,
+                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+                rt::PrefillArParams par{};
+                for (int q = 0; q < 4; ++q) par.ipc[q] = pfar_ipc_ptrs_[q];
+                par.x = g.dense_out; par.out = g.dense_out;
+                par.ctl = g.pfar_ctl; par.rank = r; par.tp = 4; par.numel = M * H_DIM;
+                par.mode = 0; par.grid_wgs = pf_ar_wgs; par.hidden = H_DIM; par.eps = EPS; par.fused_op = 0;
+                if (aql_->launch_prefill_ar(par, st) != 0) throw std::runtime_error("mega dflash fc ar failed");
+                gpu::rmsnorm_bf16(g.dense_out, g.df_hnorm, g.df_ctx_h, M, H_DIM, EPS, st);
+                gpu::quant_per_token_fp8_fnuz(g.df_ctx_h, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
+                if (aql_->gemm_fp8_scaled_nt(r, M, 2560, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
+                                             g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st) != 0) {
+                    gpu::gemm_bf16_nt(aql_->blas(r), M, 2560, H_DIM, g.df_ctx_h, g.df_flat_kv_bf16, g.df_flat_kv);
+                }
+            }
+            {
+                const uint16_t* kn5[5];
+                uint16_t* kc5[5];
+                uint16_t* vc5[5];
+                for (int i = 0; i < 5; ++i) {
+                    kn5[i] = g.df_layers[i].k_norm;
+                    kc5[i] = g.df_k[i];
+                    vc5[i] = g.df_v[i];
+                }
+                gpu::dflash_ctx_kv_scatter(
+                    g.df_flat_kv, kn5, g.cs_swa, g.dyn_pos, g.dyn_loc, kc5, vc5,
+                    2 * 128, 2 * 128, M, EPS, DFLASH_V_SCALE, st);
+            }
+
+            // ================================================================
+            // STAGE 4: Build DFlash Inputs + 5-Layer DFlash Draft Forward
+            // ================================================================
+            gpu::batch_build_draft_inputs_gpu(
+                g.br_req_to_token, max_pos_, g.br_prefix_lens, g.br_cand_tokens,
+                g.br_active_b, B_pad, MASK_TOKEN_ID,
+                g.dyn_tok_ids, g.dyn_kv_slots, g.dyn_kv_offsets, g.dyn_q_offsets, st);
+
+            gpu::embed_lookup_bf16(g.dyn_tok_ids, g.embed_w, g.df_emb, M, H_DIM, st);
+            gpu::rmsnorm_bf16(g.df_emb, g.df_layers[0].in_norm, g.df_h, M, H_DIM, EPS, st);
+            for (int di = 0; di < 5; ++di) {
+                const auto& dl = g.df_layers[di];
+                if (M <= 16) {
+                    rt::DraftQkvArgs dqkv{};
+                    dqkv.x = g.df_h; dqkv.w_pack = dl.qkv_p; dqkv.q_weight = dl.q_norm; dqkv.k_weight = dl.k_norm;
+                    dqkv.cos_sin_cache = g.cs_swa; dqkv.positions = g.batch_df_pos; dqkv.kv_loc = g.batch_df_loc;
+                    dqkv.q_out = g.df_q; dqkv.k_cache = g.df_k[di]; dqkv.v_cache = g.df_v[di];
+                    dqkv.head_buf = g.xo_qkv_head_buf; dqkv.cnt = g.xo_qkv_cnt;
+                    dqkv.M = M; dqkv.NHQ = 16; dqkv.NHK = 2; dqkv.rotary_dim = 64; dqkv.eps = EPS;
+                    dqkv.q_stride_tok = 16 * 128; dqkv.q_stride_head = 128;
+                    dqkv.k_stride_tok = 2 * 128; dqkv.k_stride_head = 128;
+                    dqkv.v_stride_tok = 2 * 128; dqkv.v_stride_head = 128;
+                    dqkv.bf16_table = 1; dqkv.pos_i64 = 1; dqkv.loc_i64 = 1;
+                    if (aql_->launch_draft_qkv_rope_kv(dqkv, st) != 0) throw std::runtime_error("mega draft_qkv failed");
+                } else {
+                    gpu::quant_per_token_fp8_fnuz(g.df_h, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M, 2560, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                 dl.qkv_fp8, dl.qkv_fp8_s, g.df_qkv_tmp, st) != 0) {
+                        throw std::runtime_error("mega dflash qkv fp8 failed");
+                    }
+                    gpu::dflash_qkv_norm_rope_kv(
+                        g.df_qkv_tmp, dl.q_norm, dl.k_norm, g.cs_swa,
+                        g.batch_df_pos, g.batch_df_loc, g.df_q, g.df_k[di], g.df_v[di],
+                        M, 16, 2, EPS, 1.0f, st);
+                }
+                rt::VerifyAttnParams dva{};
+                dva.q = g.df_q; dva.k_cache = g.df_k[di]; dva.v_cache = g.df_v[di];
+                dva.qo_indptr = g.dyn_q_offsets; dva.kv_indptr = g.dyn_kv_offsets; dva.kv_indices = g.dyn_kv_slots;
+                dva.cache_loc = g.batch_df_loc_i32; dva.sinks = dl.sink; dva.out = g.df_attn;
+                dva.part_o = g.va_part_o; dva.part_ml = g.va_part_ml;
+                dva.k_stride0 = 2 * 128; dva.v_stride0 = 2 * 128;
+                dva.bs = B_pad; dva.max_q_len = 8; dva.nq = 16; dva.nkv = 2; dva.sliding_window = -1;
+                dva.num_splits = (B_pad == 1) ? 33 : (B_pad <= 4 ? B_pad * 17 : (B_pad <= 8 ? B_pad * 9 : 304));
+                dva.sink_bf16 = 1; dva.append_extend_kv = 1; dva.d_qk = 128; dva.is_causal = 0;
+                dva.sm_scale = SM_SCALE_DFLASH; dva.k_scale_val = 1.0f; dva.v_scale_val = 1.0f;
+                dva.done_cnt = (B_pad <= 4) ? g.va_done_cnt : nullptr;
+                if (aql_->launch_verify_attn(dva, st) != 0) throw std::runtime_error("mega dflash verify_attn failed");
+
+                if (M >= 64) {
+                    gpu::quant_per_token_fp8_fnuz(g.df_attn, g.pf_x_fp8, g.pf_x_fp8_s, M, 2048, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 2048, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                 dl.o_fp8, dl.o_fp8_s, g.pf_o_tmp, st) != 0) {
+                        throw std::runtime_error("mega dflash o_proj fp8 failed");
+                    }
+                    rt::PrefillArParams po{};
+                    for (int q = 0; q < 4; ++q) po.ipc[q] = pfar_ipc_ptrs_[q];
+                    po.x = g.pf_o_tmp; po.out = g.df_h; po.resid = g.df_emb; po.out_resid = g.df_res;
+                    po.gamma = dl.post_norm; po.ctl = g.pfar_ctl; po.rank = r; po.tp = 4; po.numel = M * H_DIM;
+                    po.mode = 2; po.grid_wgs = pf_ar_wgs; po.hidden = H_DIM; po.eps = EPS; po.fused_op = 2;
+                    if (aql_->launch_prefill_ar(po, st) != 0) throw std::runtime_error("mega dflash o_ar failed");
+                } else {
+                    rt::XgpuOParams dxo{};
+                    for (int p = 0; p < 4; ++p) dxo.ipc[p] = xo_ipc_ptrs_[p];
+                    dxo.attn_out = g.df_attn; dxo.w_pack = dl.o_p; dxo.w_scale = dl.o_s;
+                    dxo.resid = g.df_emb; dxo.gamma = dl.post_norm; dxo.res_out = g.df_res; dxo.norm_out = g.df_h;
+                    dxo.ss_buf = g.xo_ss_buf; dxo.ss_tag = g.xo_ss_tag; dxo.ctl = g.xo_ctl;
+                    dxo.rank = r; dxo.tp = 4; dxo.M = M; dxo.eps = EPS;
+                    if (aql_->launch_xgpu_o(dxo, st) != 0) throw std::runtime_error("mega dflash xgpu_o failed");
+                }
+
+                const bool has_next = (di < 4);
+                if (M <= 64) {
+                    rt::DraftMlpFp8Params dfm{};
+                    for (int p = 0; p < 4; ++p) dfm.ipc[p] = xo_ipc_ptrs_[p];
+                    dfm.x = g.df_h; dfm.w13_pack = dl.w13_p; dfm.s13 = dl.s13; dfm.w2_pack = dl.w2_p; dfm.s2 = dl.s2;
+                    dfm.resid = g.df_res; dfm.gamma = has_next ? g.df_layers[di + 1].in_norm : nullptr;
+                    dfm.res_out = g.df_emb; dfm.norm_out = has_next ? g.df_h : nullptr;
+                    dfm.xq = g.dfm_xq; dfm.xs = g.dfm_xs; dfm.inter = g.dfm_inter; dfm.aq = g.dfm_aq; dfm.as_ = g.dfm_as;
+                    dfm.rdy_x = g.dfm_rdy_x; dfm.rdy_inter = g.dfm_rdy_inter; dfm.rdy_a = g.dfm_rdy_a;
+                    dfm.ss_buf = g.xo_ss_buf; dfm.ss_tag = g.xo_ss_tag; dfm.ctl = g.xo_ctl;
+                    dfm.rank = r; dfm.tp = 4; dfm.M = M; dfm.eps = EPS;
+                    if (aql_->launch_draft_mlp_fp8(dfm, st) != 0) throw std::runtime_error("mega draft_mlp_fp8 failed");
+                } else {
+                    gpu::quant_per_token_fp8_fnuz(g.df_h, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                 dl.gu_fp8, dl.gu_fp8_s, g.dense_gu_tmp, st) != 0) {
+                        throw std::runtime_error("mega dflash gu fp8 failed");
+                    }
+                    gpu::silu_mul_bf16(g.dense_gu_tmp, g.dense_act_tmp, M, 4096, st);
+                    gpu::quant_per_token_fp8_fnuz(g.dense_act_tmp, g.pf_x_fp8, g.pf_x_fp8_s, M, 4096, st);
+                    if (aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s,
+                                                 dl.dn_fp8, dl.dn_fp8_s, g.pf_o_tmp, st) != 0) {
+                        throw std::runtime_error("mega dflash dn fp8 failed");
+                    }
+                    rt::PrefillArParams p{};
+                    for (int q = 0; q < 4; ++q) p.ipc[q] = pfar_ipc_ptrs_[q];
+                    p.x = g.pf_o_tmp; p.out = has_next ? g.df_h : g.df_emb;
+                    p.resid = g.df_res; p.out_resid = g.df_emb;
+                    p.gamma = has_next ? g.df_layers[di + 1].in_norm : nullptr;
+                    p.ctl = g.pfar_ctl; p.rank = r; p.tp = 4; p.numel = M * H_DIM;
+                    p.mode = 2; p.grid_wgs = pf_ar_wgs; p.hidden = H_DIM; p.eps = EPS; p.fused_op = has_next ? 2 : 1;
+                    if (aql_->launch_prefill_ar(p, st) != 0) throw std::runtime_error("mega dflash prefill_ar failed");
+                }
+            }
+            gpu::rmsnorm_bf16(g.df_emb, g.df_norm, g.df_h, M, H_DIM, EPS, st);
+            if (n_sel <= 96) {
+                rt::DraftHeadParams dhp{};
+                for (int p = 0; p < 4; ++p) dhp.ipc[p] = dh_ipc_ptrs_[p];
+                dhp.hidden = g.df_h; dhp.select_index = g.batch_df_sel_idx;
+                dhp.w_pack = g.lm_i8_pack; dhp.w_scale = g.lm_i8_scale;
+                dhp.part = g.dh_part; dhp.topk_index = g.batch_df_next; dhp.ctl = g.dh_ctl;
+                dhp.shard_rows = g.shard_rows; dhp.nvb = g.nvb; dhp.nvalid = g.shard_rows;
+                dhp.rank = r; dhp.tp = 4; dhp.bs = n_sel; dhp.topk = 1;
+                if (aql_->launch_draft_head(dhp, st) != 0) throw std::runtime_error("mega draft_head failed");
+            } else {
+                gpu::quant_per_token_fp8_fnuz(g.df_h, g.pf_x_fp8, g.pf_x_fp8_s, M, H_DIM, st);
+                if (aql_->gemm_fp8_scaled_nt(r, M, g.shard_rows, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
+                                             g.lm_fp8, g.lm_fp8_s, g.lm_bf16_logits, st) != 0) {
+                    throw std::runtime_error("mega dflash fp8 lm_head failed");
+                }
+                gpu::shard_argmax_bf16(g.lm_bf16_logits, r * g.shard_rows, g.shard_rows, M,
+                                       g.argmax_vals, g.argmax_ids, st);
+            }
+
+            // ================================================================
+            // STAGE 5: GPU-Side Post-Draft Merge + Advance cand_tokens for step t+1!
+            // ================================================================
+            gpu::tp4_draft_post_advance_gpu(
+                br_ipc_ptrs_[0], br_ipc_ptrs_[1], br_ipc_ptrs_[2], br_ipc_ptrs_[3],
+                g.br_ctl, r, B_pad, (n_sel <= 96), g.br_active_b,
+                g.batch_df_next, g.argmax_vals, g.argmax_ids,
+                g.br_cand_tokens, g.br_sp, g.br_step_idx, g.br_final_drafts, st);
+        }
+    };
+
+    if (!slot.captured) {
+        // Warm up hipBLASLt / rocBLAS heuristic caches on all 4 GPUs before stream capture
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            auto& g = gpus_[r];
+            const auto& l0 = g.layers[0];
+            const auto& l1 = g.layers[1];
+            const auto& dl = g.df_layers[0];
+            if (M >= 64) {
+                (void)aql_->gemm_fp8_scaled_nt(r, M, l0.n_qkv_loc, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, l0.wq_fp8, l0.wq_fp8_s, g.pf_qkv, st);
+                (void)aql_->gemm_fp8_scaled_nt(r, M, l1.n_qkv_loc, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, l1.wq_fp8, l1.wq_fp8_s, g.pf_qkv, st);
+                (void)aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 2048, g.pf_x_fp8, g.pf_x_fp8_s, l0.wo_fp8, l0.wo_fp8_s, g.pf_o_tmp, st);
+            }
+            if (M > 144) {
+                (void)aql_->gemm_fp8_scaled_nt(r, M, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, l0.gu_fp8, l0.gu_fp8_s, g.dense_gu_tmp, st);
+                (void)aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s, l0.dn_fp8, l0.dn_fp8_s, g.dense_out, st);
+            }
+            if (head_mode == 2 || (head_mode == 1 && M > 64)) {
+                gpu::gemm_bf16_nt(aql_->blas(r), M, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_bf16_logits);
+            }
+            if (M > 16) {
+                const float alpha = 1.0f, beta = 0.0f;
+                rocblas_gemm_ex(
+                    aql_->blas(r), rocblas_operation_transpose, rocblas_operation_none,
+                    H_DIM, M, 5120, &alpha,
+                    g.df_fc_bf16, rocblas_datatype_bf16_r, 5120,
+                    g.aux_cat + r * 5120, rocblas_datatype_bf16_r, 5 * H_DIM,
+                    &beta,
+                    g.dense_out, rocblas_datatype_bf16_r, H_DIM,
+                    g.dense_out, rocblas_datatype_bf16_r, H_DIM,
+                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+                (void)aql_->gemm_fp8_scaled_nt(r, M, 2560, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st);
+                (void)aql_->gemm_fp8_scaled_nt(r, M, 2560, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, dl.qkv_fp8, dl.qkv_fp8_s, g.df_qkv_tmp, st);
+            }
+            if (M >= 64) {
+                (void)aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 2048, g.pf_x_fp8, g.pf_x_fp8_s, dl.o_fp8, dl.o_fp8_s, g.pf_o_tmp, st);
+            }
+            if (M > 64) {
+                (void)aql_->gemm_fp8_scaled_nt(r, M, 8192, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, dl.gu_fp8, dl.gu_fp8_s, g.dense_gu_tmp, st);
+                (void)aql_->gemm_fp8_scaled_nt(r, M, H_DIM, 4096, g.pf_x_fp8, g.pf_x_fp8_s, dl.dn_fp8, dl.dn_fp8_s, g.pf_o_tmp, st);
+            }
+            if (n_sel > 96) {
+                (void)aql_->gemm_fp8_scaled_nt(r, M, g.shard_rows, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, g.lm_fp8, g.lm_fp8_s, g.lm_bf16_logits, st);
+            }
+            (void)hipStreamSynchronize(st);
+        }
+        bool ok = true;
+        for (int r = 0; r < 4; ++r) {
+            (void)hipSetDevice(r);
+            hipStream_t st = aql_->stream(r);
+            (void)hipStreamSynchronize(st);
+            if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) { ok = false; break; }
+            emit_body(r);
+            if (hipStreamEndCapture(st, &slot.graph[r]) != hipSuccess || !slot.graph[r] ||
+                hipGraphInstantiate(&slot.exec[r], slot.graph[r], nullptr, nullptr, 0) != hipSuccess) {
+                ok = false; break;
+            }
+        }
+        if (ok) {
+            slot.captured = true;
+        } else {
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                if (slot.exec[r]) { (void)hipGraphExecDestroy(slot.exec[r]); slot.exec[r] = nullptr; }
+                if (slot.graph[r]) { (void)hipGraphDestroy(slot.graph[r]); slot.graph[r] = nullptr; }
+            }
+            emit_body(-1);
+            return;
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipGraphLaunch(slot.exec[r], aql_->stream(r));
+    }
+}
+
+bool MiMoV2ModelPackage::spec_decode_batch_launch_async(
+    const std::vector<GenerationRequest*>& reqs, int burst_steps) {
+    if (inflight_batch_.active) return false;
+    const int B = static_cast<int>(reqs.size());
+    burst_steps = std::clamp(burst_steps, 1, MAX_GPU_BURST);
+    if (!supports_gpu_resident_batch(reqs)) return false;
+    for (auto* req : reqs) {
+        int pref = req->total_len() - 1;
+        if (static_cast<int>(req->kv_slot_ids.size()) < pref + 8 * (burst_steps + 1)) {
+            return false;
+        }
+    }
+    bool all_greedy = true;
+    for (auto* req : reqs) {
+        if (!req->sampling.is_greedy()) { all_greedy = false; break; }
+    }
+    const int head_mode = all_greedy ? 1 : 2;
+    const int B_pad = pick_graph_bucket(B);
+
+    auto t0 = std::chrono::steady_clock::now();
+    sync_gpu_resident_batch_state(reqs);
+
+    // Launch `burst_steps` unbroken Mega-Graphs back-to-back with ZERO CPU sync!
+    for (int s = 0; s < burst_steps; ++s) {
+        capture_or_launch_mega_step_graph(B_pad, head_mode);
+    }
+
+    // Enqueue tiny pinned D2H ring readbacks on Rank 0 right behind the Mega-Graph burst
+    {
+        (void)hipSetDevice(0);
+        hipStream_t st0 = aql_->stream(0);
+        auto& g0 = gpus_[0];
+        (void)hipMemcpyAsync(
+            pinned_batch_.ring_acc_lens, g0.br_ring_acc_lens,
+            static_cast<size_t>(burst_steps) * 64 * sizeof(int32_t),
+            hipMemcpyDeviceToHost, st0);
+        (void)hipMemcpyAsync(
+            pinned_batch_.ring_tokens, g0.br_ring_tokens,
+            static_cast<size_t>(burst_steps) * 64 * 8 * sizeof(int32_t),
+            hipMemcpyDeviceToHost, st0);
+        (void)hipMemcpyAsync(
+            pinned_batch_.final_drafts, g0.br_final_drafts,
+            static_cast<size_t>(B) * 7 * sizeof(int32_t),
+            hipMemcpyDeviceToHost, st0);
+        (void)hipEventRecord(g0.br_done_ev, st0);
+    }
+
+    inflight_batch_.active = true;
+    inflight_batch_.B = B;
+    inflight_batch_.B_pad = B_pad;
+    inflight_batch_.burst_steps = burst_steps;
+    inflight_batch_.head_mode = head_mode;
+    inflight_batch_.t0 = t0;
+    inflight_batch_.req_ids.resize(B);
+    inflight_batch_.start_prefix_lens.resize(B);
+    for (int b = 0; b < B; ++b) {
+        inflight_batch_.req_ids[b] = reqs[b]->request_id;
+        inflight_batch_.start_prefix_lens[b] = reqs[b]->total_len() - 1;
+    }
+    return true;
+}
+
+std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batch_collect_async() {
+    std::unordered_map<std::string, StepOutput> results;
+    if (!inflight_batch_.active) return results;
+
+    // Wait on Rank 0 completion event (all 4 GPUs stayed in lockstep via xGMI inside the Mega-Graph)
+    (void)hipSetDevice(0);
+    (void)hipEventSynchronize(gpus_[0].br_done_ev);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inflight_batch_.t0).count();
+
+    const int B = inflight_batch_.B;
+    const int burst_steps = inflight_batch_.burst_steps;
+    const int head_mode = inflight_batch_.head_mode;
+    const double per_step_ms = ms / static_cast<double>(std::max(1, burst_steps));
+
+    for (int b = 0; b < B; ++b) {
+        StepOutput so;
+        so.used_aql_switch = true;
+        so.spec_steps_executed = burst_steps;
+        so.step_ms = per_step_ms;
+        so.next_token_ids.reserve(static_cast<size_t>(burst_steps) * 8);
+        int total_acc = 0;
+        for (int s = 0; s < burst_steps; ++s) {
+            int al = std::clamp(pinned_batch_.ring_acc_lens[s * 64 + b], 1, 8);
+            total_acc += al;
+            for (int j = 0; j < al; ++j) {
+                so.next_token_ids.push_back(pinned_batch_.ring_tokens[(s * 64 + b) * 8 + j]);
+            }
+        }
+        so.accepted_count = total_acc;
+        so.draft_next_tokens.resize(7);
+        for (int j = 0; j < 7; ++j) {
+            so.draft_next_tokens[j] = pinned_batch_.final_drafts[b * 7 + j];
+        }
+
+        // Update persistent host-side mirror so next steady-state step needs ZERO H2D metadata copy!
+        auto& slot = resident_slots_[b];
+        slot.expected_prefix_len = inflight_batch_.start_prefix_lens[b] + total_acc;
+        slot.expected_last_tok = so.next_token_ids.back();
+        if (head_mode == 2) {
+            slot.rng_ctr += static_cast<uint32_t>(burst_steps);
+        }
+        slot.gpu_synced = true;
+
+        results.emplace(inflight_batch_.req_ids[b], std::move(so));
+    }
+    inflight_batch_.active = false;
+    inflight_batch_.last_B = B;
+    inflight_batch_.last_B_pad = inflight_batch_.B_pad;
+    inflight_batch_.last_head_mode = head_mode;
+    inflight_batch_.last_req_ids = inflight_batch_.req_ids;
+    inflight_batch_.last_end_prefix_lens.resize(B);
+    for (int b = 0; b < B; ++b) {
+        inflight_batch_.last_end_prefix_lens[b] = resident_slots_[b].expected_prefix_len;
+    }
+    return results;
+}
+
+bool MiMoV2ModelPackage::spec_decode_batch_continue_async(int burst_steps) {
+    if (inflight_batch_.active || inflight_batch_.last_B <= 0) return false;
+    const int B = inflight_batch_.last_B;
+    const int B_pad = inflight_batch_.last_B_pad;
+    const int head_mode = inflight_batch_.last_head_mode;
+    burst_steps = std::clamp(burst_steps, 1, MAX_GPU_BURST);
+    for (int b = 0; b < B; ++b) {
+        if (!resident_slots_[b].gpu_synced) return false;
+        if (resident_slots_[b].uploaded_kv_slots < inflight_batch_.last_end_prefix_lens[b] + 8 * (burst_steps + 1)) {
+            return false;
+        }
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    // Zero H2D page-table/metadata copies: only reset step_idx = 0 (4 bytes pinned!) and fire Mega-Graphs!
+    *pinned_batch_.step_zero = 0;
+    for (int r = 0; r < 4; ++r) {
+        (void)hipSetDevice(r);
+        (void)hipMemcpyAsync(gpus_[r].br_step_idx, pinned_batch_.step_zero, sizeof(int32_t), hipMemcpyHostToDevice, aql_->stream(r));
+    }
+    for (int s = 0; s < burst_steps; ++s) {
+        capture_or_launch_mega_step_graph(B_pad, head_mode);
+    }
+    {
+        (void)hipSetDevice(0);
+        hipStream_t st0 = aql_->stream(0);
+        auto& g0 = gpus_[0];
+        (void)hipMemcpyAsync(
+            pinned_batch_.ring_acc_lens, g0.br_ring_acc_lens,
+            static_cast<size_t>(burst_steps) * 64 * sizeof(int32_t),
+            hipMemcpyDeviceToHost, st0);
+        (void)hipMemcpyAsync(
+            pinned_batch_.ring_tokens, g0.br_ring_tokens,
+            static_cast<size_t>(burst_steps) * 64 * 8 * sizeof(int32_t),
+            hipMemcpyDeviceToHost, st0);
+        (void)hipMemcpyAsync(
+            pinned_batch_.final_drafts, g0.br_final_drafts,
+            static_cast<size_t>(B) * 7 * sizeof(int32_t),
+            hipMemcpyDeviceToHost, st0);
+        (void)hipEventRecord(g0.br_done_ev, st0);
+    }
+
+    inflight_batch_.active = true;
+    inflight_batch_.B = B;
+    inflight_batch_.B_pad = B_pad;
+    inflight_batch_.burst_steps = burst_steps;
+    inflight_batch_.head_mode = head_mode;
+    inflight_batch_.t0 = t0;
+    inflight_batch_.req_ids = inflight_batch_.last_req_ids;
+    inflight_batch_.start_prefix_lens = inflight_batch_.last_end_prefix_lens;
+    return true;
+}
+
+std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batch_burst(
+    const std::vector<GenerationRequest*>& reqs, int burst_steps) {
+    if (spec_decode_batch_launch_async(reqs, burst_steps)) {
+        return spec_decode_batch_collect_async();
+    }
+    return spec_decode_batch(reqs);
+}
+
 std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batch(
     const std::vector<GenerationRequest*>& reqs) {
+    if (supports_gpu_resident_batch(reqs)) {
+        return spec_decode_batch_burst(reqs, 1);
+    }
     const int B = static_cast<int>(reqs.size());
     if (!has_dflash_ || B <= 0 || B > 64) return decode_step(reqs);
     for (auto* req : reqs) {
@@ -3794,6 +4684,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
 }
 
 StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burst_steps) {
+    invalidate_gpu_resident_batch_state();
     int cur_len = req.total_len();
     int prefix_len = cur_len - 1;
     int needed_slots = prefix_len + 8 * (burst_steps + 1);
@@ -3886,7 +4777,7 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     StepOutput out;
     out.used_aql_switch = true;
     out.spec_steps_executed = steps_done;
-    out.step_ms = elapsed_ms;
+    out.step_ms = (steps_done > 0) ? (elapsed_ms / static_cast<double>(steps_done)) : elapsed_ms;
     out.accepted_count = 0;
     for (int s = 0; s < steps_done; ++s) {
         int acc = std::clamp(acc_hist[s], 1, 8);
