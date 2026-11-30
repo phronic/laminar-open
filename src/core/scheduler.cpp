@@ -4,9 +4,10 @@
 #include "laminar/core/sampler.hpp"
 
 #include <algorithm>
-#include <ctime>
+#include <cmath>
 #include <cstdio>
-
+#include <ctime>
+#include <unistd.h>
 namespace laminar {
 
 namespace {
@@ -1167,21 +1168,57 @@ bool LaminarScheduler::step_once() {
     return true;
 }
 
+namespace {
+
+std::string fmt_count(int64_t n) {
+    char b[32];
+    if (n >= 1000000) std::snprintf(b, sizeof(b), "%.2fM", static_cast<double>(n) / 1e6);
+    else if (n >= 1000) std::snprintf(b, sizeof(b), "%.1fk", static_cast<double>(n) / 1e3);
+    else std::snprintf(b, sizeof(b), "%lld", static_cast<long long>(n));
+    return b;
+}
+
+std::string fmt_rate(double r) {
+    char b[32];
+    if (r >= 10000.0) std::snprintf(b, sizeof(b), "%5.1fk", r / 1e3);
+    else if (r >= 100.0) std::snprintf(b, sizeof(b), "%6.0f", r);
+    else std::snprintf(b, sizeof(b), "%6.1f", r);
+    return b;
+}
+
+std::string mini_bar(double pct, int width = 5) {
+    static constexpr const char* kBlocks[] = {" ", "\xE2\x96\x8F", "\xE2\x96\x8E", "\xE2\x96\x8D",
+                                              "\xE2\x96\x8C", "\xE2\x96\x8B", "\xE2\x96\x8A", "\xE2\x96\x89", "\xE2\x96\x88"};
+    double clamped = std::clamp(pct, 0.0, 100.0);
+    double filled = (clamped / 100.0) * static_cast<double>(width);
+    std::string out;
+    out.reserve(static_cast<size_t>(width) * 3);
+    for (int i = 0; i < width; ++i) {
+        double rem = filled - static_cast<double>(i);
+        int idx = (rem <= 0.0) ? 0 : ((rem >= 1.0) ? 8 : static_cast<int>(std::lround(rem * 8.0)));
+        out += kBlocks[std::clamp(idx, 0, 8)];
+    }
+    return out;
+}
+
+}  // namespace
+
 void LaminarScheduler::maybe_log_stats() {
     if (cfg_.log_stats_interval_s <= 0.0) return;
     const auto now = std::chrono::steady_clock::now();
     const double dt = std::chrono::duration<double>(now - last_log_at_).count();
     if (dt < cfg_.log_stats_interval_s) return;
 
-    int running = 0, waiting = 0;
+    int dec_n = 0, pf_n = 0, wait_n = 0;
     int64_t d_prompt = 0, d_cached = 0, d_comp = 0, d_spec_steps = 0, d_spec_acc = 0;
     int64_t total_prompt = 0, total_cached = 0;
     double step_ms = 0.0;
     KVCacheStats kvs;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        running = static_cast<int>(decoding_.size() + prefilling_.size());
-        waiting = static_cast<int>(waiting_.size());
+        dec_n = static_cast<int>(decoding_.size());
+        pf_n = static_cast<int>(prefilling_.size());
+        wait_n = static_cast<int>(waiting_.size());
         d_prompt = prompt_tokens_total_ - last_log_prompt_tokens_;
         d_cached = cached_prompt_tokens_total_ - last_log_cached_prompt_tokens_;
         d_comp = completion_tokens_total_ - last_log_completion_tokens_;
@@ -1200,7 +1237,8 @@ void LaminarScheduler::maybe_log_stats() {
         kvs = kv_.stats();
     }
 
-    const bool is_idle = (running == 0 && waiting == 0 && d_prompt == 0 && d_comp == 0);
+    const int running = dec_n + pf_n;
+    const bool is_idle = (running == 0 && wait_n == 0 && d_prompt == 0 && d_comp == 0);
     if (is_idle && last_log_was_idle_) return;
     last_log_was_idle_ = is_idle;
 
@@ -1209,9 +1247,6 @@ void LaminarScheduler::maybe_log_stats() {
     const double gpu_kv_pct = (kvs.total_slots > 0)
         ? (100.0 * static_cast<double>(kvs.total_slots - kvs.free_slots) / static_cast<double>(kvs.total_slots))
         : 0.0;
-    const double gpu_active_pct = (kvs.total_slots > 0)
-        ? (100.0 * static_cast<double>(kvs.active_slots) / static_cast<double>(kvs.total_slots))
-        : 0.0;
     const double hit_pct = (d_prompt > 0)
         ? (100.0 * static_cast<double>(d_cached) / static_cast<double>(d_prompt))
         : (total_prompt > 0 ? (100.0 * static_cast<double>(total_cached) / static_cast<double>(total_prompt)) : 0.0);
@@ -1219,41 +1254,69 @@ void LaminarScheduler::maybe_log_stats() {
     std::time_t tt = std::time(nullptr);
     std::tm tm_now{};
     localtime_r(&tt, &tm_now);
-    char ts[32];
-    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+    char ts[16];
+    std::strftime(ts, sizeof(ts), "%H:%M:%S", &tm_now);
 
-    std::string extra;
+    static const bool use_color = (::isatty(STDERR_FILENO) != 0) && (std::getenv("NO_COLOR") == nullptr);
+    const char* C_RST  = use_color ? "\x1b[0m"    : "";
+    const char* C_DIM  = use_color ? "\x1b[2m"    : "";
+    const char* C_CYN  = use_color ? "\x1b[1;36m" : "";
+    const char* C_GRN  = use_color ? "\x1b[1;32m" : "";
+    const char* C_YLW  = use_color ? "\x1b[33m"   : "";
+    const char* C_BLU  = use_color ? "\x1b[34m"   : "";
+    const char* C_MAG  = use_color ? "\x1b[35m"   : "";
+
+    std::string line;
     char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "%s%s%s %s\xE2\x97\x88 LAMINAR%s %s\xE2\x94\x82%s "
+                  "flow %s%s%s\xE2\x86\x93 %s%s%s\xE2\x86\x91 t/s %s\xE2\x94\x82%s "
+                  "q %dd/%dp/%dw",
+                  C_DIM, ts, C_RST, C_CYN, C_RST, C_DIM, C_RST,
+                  C_BLU, fmt_rate(prompt_tps).c_str(), C_RST,
+                  C_GRN, fmt_rate(gen_tps).c_str(), C_RST,
+                  C_DIM, C_RST, dec_n, pf_n, wait_n);
+    line += buf;
+
+    if (d_spec_steps > 0) {
+        const double mean_acc = static_cast<double>(d_spec_acc) / static_cast<double>(d_spec_steps);
+        std::snprintf(buf, sizeof(buf),
+                      " %s\xE2\x94\x82%s spec %s%.2fx%s @ %.2fms",
+                      C_DIM, C_RST, C_MAG, mean_acc, C_RST, step_ms);
+        line += buf;
+    }
+
+    std::snprintf(buf, sizeof(buf),
+                  " %s\xE2\x94\x82%s kv [%s] %4.1f%% %shit %4.1f%%%s",
+                  C_DIM, C_RST, mini_bar(gpu_kv_pct).c_str(), gpu_kv_pct,
+                  (hit_pct >= 50.0 ? C_GRN : C_YLW), hit_pct, C_RST);
+    line += buf;
+
     if (kvs.cpu_cache.enabled && kvs.cpu_cache.total_host_slots > 0) {
         const double cpu_pct = 100.0 * static_cast<double>(kvs.cpu_cache.used_host_slots) /
                                static_cast<double>(kvs.cpu_cache.total_host_slots);
+        const int64_t offloaded = kvs.cpu_cache.write_through_tokens + kvs.cpu_cache.write_back_demoted_tokens;
         std::snprintf(buf, sizeof(buf),
-                      ", CPU KV cache usage: %.1f%% (offload: %lld, reload: %lld)",
-                      cpu_pct,
-                      static_cast<long long>(kvs.cpu_cache.write_through_tokens + kvs.cpu_cache.write_back_demoted_tokens),
-                      static_cast<long long>(kvs.cpu_cache.load_back_tokens));
-        extra += buf;
-    }
-    if (kvs.state_cache.enabled) {
-        std::snprintf(buf, sizeof(buf),
-                      ", State cache: %d/%d GPU (%lld hits), %d CPU (%lld hits)",
-                      kvs.state_cache.gpu_cached_checkpoints,
-                      kvs.state_cache.gpu_total_slots,
-                      static_cast<long long>(kvs.state_cache.gpu_checkpoint_hits),
-                      kvs.state_cache.cpu_cached_checkpoints,
-                      static_cast<long long>(kvs.state_cache.cpu_checkpoint_hits));
-        extra += buf;
-    }
-    if (d_spec_steps > 0) {
-        const double mean_acc = static_cast<double>(d_spec_acc) / static_cast<double>(d_spec_steps);
-        std::snprintf(buf, sizeof(buf), ", Spec accept: %.2f tok/step (%.2f ms/step)", mean_acc, step_ms);
-        extra += buf;
+                      " %s\xE2\x94\x82%s l2 %4.1f%% (%s\xE2\x86\x93/%s\xE2\x86\x91)",
+                      C_DIM, C_RST, cpu_pct,
+                      fmt_count(offloaded).c_str(),
+                      fmt_count(kvs.cpu_cache.load_back_tokens).c_str());
+        line += buf;
     }
 
-    std::fprintf(stderr,
-                 "[%s] [laminar] Engine: Avg prompt throughput: %.1f tokens/s, Avg generation throughput: %.1f tokens/s, "
-                 "Running: %d reqs, Waiting: %d reqs, GPU KV cache usage: %.1f%% (active: %.1f%%), Prefix cache hit rate: %.1f%%%s\n",
-                 ts, prompt_tps, gen_tps, running, waiting, gpu_kv_pct, gpu_active_pct, hit_pct, extra.c_str());
+    if (kvs.state_cache.enabled) {
+        std::snprintf(buf, sizeof(buf),
+                      " %s\xE2\x94\x82%s st %d/%d+%d (%lldh)",
+                      C_DIM, C_RST,
+                      kvs.state_cache.gpu_cached_checkpoints,
+                      kvs.state_cache.gpu_total_slots,
+                      kvs.state_cache.cpu_cached_checkpoints,
+                      static_cast<long long>(kvs.state_cache.gpu_checkpoint_hits + kvs.state_cache.cpu_checkpoint_hits));
+        line += buf;
+    }
+
+    line += '\n';
+    std::fputs(line.c_str(), stderr);
     std::fflush(stderr);
 }
 

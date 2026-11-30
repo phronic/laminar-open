@@ -81,8 +81,8 @@ void print_usage() {
         "  --cache-dir <DIR>             Alias for --lam-cache-dir\n"
         "  --no-lam-direct               Disable O_DIRECT for .lam reads/writes (use OS page cache)\n"
         "  --lam-read-only               Load from .lam cache on hit, do not write on cache miss\n"
-        "  --log-stats-interval <SEC>    Periodic vLLM-style engine stats log interval in seconds (default: 10, 0=off)\n"
-        "  --disable-log-stats           Disable periodic engine stats logging\n");
+        "  --log-stats-interval <SEC>    Periodic Laminar engine telemetry log interval in seconds (default: 10, 0=off)\n"
+        "  --disable-log-stats           Disable periodic engine telemetry logging\n");
 }
 
 }  // namespace
