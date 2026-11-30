@@ -2761,21 +2761,269 @@ void test_second_architecture_public_contract_and_conformance() {
     std::printf("  [PASS] test_second_architecture_public_contract_and_conformance (MTP-4 MoE + recurrent state + custom Elastic-W + shadow streaming + GpuRuntime autoprofile + conformance suite)\n");
 }
 
+void test_grammar_engine_and_schema_validation() {
+    assert(LaminarConfig{}.max_seq_len == 131072);
+
+    auto expect_invalid = [](auto&& fn) {
+        bool threw = false;
+        try { fn(); } catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+    };
+
+    // 1. Strict JSON Schema validator checks (valid + every invalid rejection class)
+    GrammarEngine::validate_json_schema(Json::parse(R"({"type":"object","properties":{"a":{"type":"integer","minimum":0,"maximum":10},"b":{"type":"string","minLength":1,"maxLength":5,"pattern":"^[a-z]+$"},"c":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":3},"d":{"enum":["x","y"]}},"required":["a"]})"));
+    GrammarEngine::validate_json_schema(Json::parse(R"({"type":["string","null"]})"));
+    GrammarEngine::validate_json_schema(Json(true));
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"bogus"})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":[]})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":["string","nope"]})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"string","enum":[]})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"string","pattern":123})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"object","required":[123]})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"array","minItems":5,"maxItems":2})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"string","minLength":4,"maxLength":1})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"type":"number","minimum":10,"maximum":2})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"anyOf":[]})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"oneOf":[]})")); });
+    expect_invalid([] { GrammarEngine::validate_json_schema(Json::parse(R"({"allOf":[]})")); });
+    {
+        std::string deep;
+        for (int i = 0; i < 135; ++i) deep += "{\"items\":";
+        deep += "{\"type\":\"integer\"}";
+        for (int i = 0; i < 135; ++i) deep += "}";
+        expect_invalid([&] { GrammarEngine::validate_json_schema(Json::parse(deep)); });
+    }
+
+    // 2. tool_choice constraint builder: none, auto, required (XML & Hermes JSON, parallel & single), named, invalid
+    Json tools = Json::parse(R"([
+        {"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},
+        {"type":"function","function":{"name":"echo","parameters":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}}}
+    ])");
+    assert(!GrammarEngine::build_tool_choice_constraint(tools, Json("none"), "mimo_xml", true, false).active());
+    assert(!GrammarEngine::build_tool_choice_constraint(tools, Json("auto"), "mimo_xml", true, false).active());
+    auto tc_req_xml = GrammarEngine::build_tool_choice_constraint(tools, Json("required"), "mimo_xml", true, true);
+    assert(tc_req_xml.active() && tc_req_xml.kind == GrammarConstraintSpec::Kind::StructuralTag);
+    assert(tc_req_xml.payload.find("qwen_xml") != std::string::npos);
+    assert(tc_req_xml.payload.find("<think>") != std::string::npos);
+    assert(tc_req_xml.payload.find("\"star\"") != std::string::npos);
+    auto tc_req_single = GrammarEngine::build_tool_choice_constraint(tools, Json("required"), "mimo_xml", false, false);
+    assert(tc_req_single.active() && tc_req_single.payload.find("\"star\"") == std::string::npos);
+    auto tc_hermes = GrammarEngine::build_tool_choice_constraint(tools, Json("required"), "hermes_json", false, false);
+    assert(tc_hermes.active() && tc_hermes.payload.find("arguments") != std::string::npos &&
+           tc_hermes.payload.find("qwen_xml") == std::string::npos);
+    auto tc_named = GrammarEngine::build_tool_choice_constraint(
+        tools, Json::parse(R"({"type":"function","function":{"name":"echo"}})"), "mimo_xml", true, false);
+    assert(tc_named.active() && tc_named.payload.find("<function=echo>") != std::string::npos &&
+           tc_named.payload.find("<function=calc>") == std::string::npos);
+    expect_invalid([&] {
+        (void)GrammarEngine::build_tool_choice_constraint(
+            tools, Json::parse(R"({"type":"function","function":{"name":"unknown_fn"}})"), "mimo_xml", true, false);
+    });
+    expect_invalid([&] { (void)GrammarEngine::build_tool_choice_constraint(tools, Json("bogus_mode"), "mimo_xml", true, false); });
+    expect_invalid([&] { (void)GrammarEngine::build_tool_choice_constraint(tools, Json::object(), "mimo_xml", true, false); });
+
+    // 3. XGrammar native compilation, masking, accept_token, rollback, and termination
+    assert(GrammarEngine::available());
+    std::vector<std::string> vocab = {
+        "<|im_end|>", "{", "}", "[", "]", "\"", ":", ",", " ", "\n",
+        "a", "b", "0", "1", "2", "true", "false", "null", "ok",
+        "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<function=calc>", "</function>", "<parameter=a>", "</parameter>",
+        "name", "arguments", "calc"
+    };
+    GrammarEngine eng(vocab, GrammarEngine::VocabEncoding::Raw, static_cast<int>(vocab.size()), {0}, false, 4);
+    auto id_of = [&](const std::string& s) -> int32_t {
+        for (size_t i = 0; i < vocab.size(); ++i) if (vocab[i] == s) return static_cast<int32_t>(i);
+        assert(false);
+        return -1;
+    };
+
+    // 3a. Rollback + bitmask verification on regex "[0-2]{2}"
+    {
+        GrammarConstraintSpec sp;
+        sp.kind = GrammarConstraintSpec::Kind::Regex;
+        sp.payload = "[0-2]{2}";
+        auto m = eng.compile_matcher(sp);
+        assert(m && !m->is_terminated());
+        std::vector<int32_t> bm;
+        assert(m->fill_next_token_bitmask(bm));
+        auto bit = [&](int32_t id) { return ((static_cast<uint32_t>(bm[id >> 5]) >> (id & 31)) & 1u) != 0u; };
+        assert(bit(id_of("0")) && bit(id_of("1")) && bit(id_of("2")));
+        assert(!bit(id_of("a")) && !bit(id_of("<|im_end|>")));
+        assert(m->accept_token(id_of("1")));
+        assert(m->accept_token(id_of("2")));
+        assert(m->fill_next_token_bitmask(bm));
+        assert(bit(id_of("<|im_end|>")) && !bit(id_of("0")));
+        m->rollback(1);
+        assert(!m->is_terminated());
+        assert(m->fill_next_token_bitmask(bm));
+        assert(bit(id_of("0")) && !bit(id_of("<|im_end|>")));
+        assert(m->accept_token(id_of("0")));
+        assert(m->accept_token(id_of("<|im_end|>")));
+        assert(m->is_terminated());
+    }
+
+    // 3b. EBNF compilation + thinking-prefix wrapping + invalid EBNF/regex/ref rejection
+    {
+        GrammarConstraintSpec eb;
+        eb.kind = GrammarConstraintSpec::Kind::Ebnf;
+        eb.payload = "root ::= \"a\" \"b\"";
+        eb.allow_thinking_prefix = true;
+        auto m = eng.compile_matcher(eb);
+        assert(m->accept_token(id_of("<think>")));
+        assert(m->accept_token(id_of("ok")));
+        assert(m->accept_token(id_of("</think>")));
+        assert(m->accept_token(id_of("\n")));
+        assert(m->accept_token(id_of("a")));
+        assert(m->accept_token(id_of("b")));
+        assert(m->accept_token(id_of("<|im_end|>")));
+        assert(m->is_terminated());
+    }
+    expect_invalid([&] {
+        GrammarConstraintSpec bad; bad.kind = GrammarConstraintSpec::Kind::Regex; bad.payload = "[unclosed";
+        (void)eng.compile_matcher(bad);
+    });
+    expect_invalid([&] {
+        GrammarConstraintSpec bad; bad.kind = GrammarConstraintSpec::Kind::Ebnf; bad.payload = "not valid ebnf ===";
+        (void)eng.compile_matcher(bad);
+    });
+    expect_invalid([&] {
+        GrammarConstraintSpec bad; bad.kind = GrammarConstraintSpec::Kind::Choice;
+        (void)eng.compile_matcher(bad);
+    });
+    expect_invalid([&] {
+        GrammarConstraintSpec bad; bad.kind = GrammarConstraintSpec::Kind::JsonSchema;
+        bad.payload = R"({"type":"object","properties":{"x":{"$ref":"#/$defs/missing"}},"required":["x"]})";
+        (void)eng.compile_matcher(bad);
+    });
+
+    // 3c. Hermes JSON tool-call structural tag acceptance
+    {
+        auto m = eng.compile_matcher(tc_hermes);
+        for (const char* tok : {"<tool_call>", "{", "\"", "name", "\"", ":", " ", "\"", "calc", "\"", ",", " ",
+                                "\"", "arguments", "\"", ":", " ", "{", "\"", "a", "\"", ":", "1", "}", "}", "</tool_call>", "<|im_end|>"}) {
+            assert(m->accept_token(id_of(tok)));
+        }
+        assert(m->is_terminated());
+    }
+
+    std::printf("  [PASS] test_grammar_engine_and_schema_validation (schema validator, XML/Hermes tool_choice, regex/EBNF/think prefix, rollback, 400 error cases)\n");
+}
+
+void test_sampler_logprobs_bias_min_tokens_and_spec_grammar() {
+    // 1. Exact log-softmax math for `compute_token_logprob` (including -inf masked tokens and top_logprobs ordering)
+    {
+        float logits[5] = {2.0f, 1.0f, 0.0f, -std::numeric_limits<float>::infinity(), -1.0f};
+        double z = std::exp(0.0) + std::exp(-1.0) + std::exp(-2.0) + std::exp(-3.0);
+        double lse = 2.0 + std::log(z);
+        auto lp = compute_token_logprob(logits, 5, /*chosen_id=*/1, /*top_logprobs=*/3);
+        assert(lp.token_id == 1);
+        assert(std::abs(lp.logprob - static_cast<float>(1.0 - lse)) < 1e-4f);
+        assert(lp.top_logprobs.size() == 3);
+        assert(lp.top_logprobs[0].token_id == 0 && lp.top_logprobs[1].token_id == 1 && lp.top_logprobs[2].token_id == 2);
+        assert(std::abs(lp.top_logprobs[0].logprob - static_cast<float>(2.0 - lse)) < 1e-4f);
+        auto lp_all = compute_token_logprob(logits, 5, 0, 10);
+        assert(lp_all.top_logprobs.size() == 4);
+        for (const auto& e : lp_all.top_logprobs) assert(e.token_id != 3);
+    }
+
+    // 2. `logit_bias` + `min_tokens` EOS suppression in `sample_next_token`
+    {
+        std::unordered_set<int32_t> eos = {0};
+        float logits[4] = {10.0f, 1.0f, 2.0f, 0.5f};
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.min_tokens = 3;
+        sp.logprobs = true;
+        sp.top_logprobs = 2;
+        sp.logit_bias = {{3, 5.0f}, {2, -10.0f}};
+
+        std::vector<TokenLogprobInfo> lps;
+        SampleContext ctx{nullptr, &eos, /*generated_so_far=*/1, &lps};
+        int32_t tok = sample_next_token(logits, 4, sp, nullptr, nullptr, &ctx);
+        assert(tok == 3);
+        assert(lps.size() == 1 && lps[0].token_id == 3 && lps[0].top_logprobs.size() == 2);
+        assert(lps[0].top_logprobs[0].token_id == 3 && lps[0].top_logprobs[1].token_id == 1);
+
+        SampleContext ctx_done{nullptr, &eos, /*generated_so_far=*/3, &lps};
+        int32_t tok_eos = sample_next_token(logits, 4, sp, nullptr, nullptr, &ctx_done);
+        assert(tok_eos == 0);
+    }
+
+    // 3. `check_stop_strings` with `include_stop_str = false` vs `true`
+    {
+        auto [s1, t1] = check_stop_strings("hello<END>world", {"<END>"}, false);
+        assert(s1 && t1 == "hello");
+        auto [s2, t2] = check_stop_strings("hello<END>world", {"<END>"}, true);
+        assert(s2 && t2 == "hello<END>");
+    }
+
+    // 4. Multi-token speculative verification (`verify_and_sample_spec_block`) with XGrammar + logprobs (greedy & stochastic)
+    {
+        std::vector<std::string> vocab = {"<|im_end|>", "A", "B", "C", "Z"};
+        GrammarEngine eng(vocab, GrammarEngine::VocabEncoding::Raw, 5, {0}, false, 2);
+        GrammarConstraintSpec gspec;
+        gspec.kind = GrammarConstraintSpec::Kind::Regex;
+        gspec.payload = "ABC";
+
+        auto m_greedy = eng.compile_matcher(gspec);
+        std::vector<float> blk(4 * 5, 0.0f);
+        for (int j = 0; j < 4; ++j) blk[j * 5 + 4] = 9.0f;
+        int32_t drafts[3] = {1, 2, 3};
+        SamplingParams sp_g;
+        sp_g.temperature = 0.0f;
+        sp_g.logprobs = true;
+        sp_g.top_logprobs = 2;
+        std::vector<TokenLogprobInfo> lps_g;
+        SampleContext ctx_g{m_greedy.get(), nullptr, 0, &lps_g};
+        auto acc_g = verify_and_sample_spec_block(blk.data(), 4, 5, drafts, sp_g, nullptr, nullptr, &ctx_g);
+        assert(acc_g.size() == 4);
+        assert(acc_g[0] == 1 && acc_g[1] == 2 && acc_g[2] == 3 && acc_g[3] == 0);
+        assert(m_greedy->is_terminated());
+        assert(lps_g.size() == 4);
+        for (int j = 0; j < 4; ++j) {
+            assert(lps_g[j].token_id == acc_g[j]);
+            assert(std::abs(lps_g[j].logprob) < 1e-4f);
+        }
+
+        auto m_stoch = eng.compile_matcher(gspec);
+        SamplingParams sp_s;
+        sp_s.temperature = 0.8f;
+        sp_s.top_p = 0.95f;
+        sp_s.logprobs = true;
+        sp_s.top_logprobs = 2;
+        std::mt19937_64 rng(99);
+        std::vector<TokenLogprobInfo> lps_s;
+        SampleContext ctx_s{m_stoch.get(), nullptr, 0, &lps_s};
+        auto acc_s = verify_and_sample_spec_block(blk.data(), 4, 5, drafts, sp_s, nullptr, &rng, &ctx_s);
+        assert(acc_s.size() == 4 && acc_s[0] == 1 && acc_s[1] == 2 && acc_s[2] == 3 && acc_s[3] == 0);
+        assert(m_stoch->is_terminated() && lps_s.size() == 4);
+    }
+
+    std::printf("  [PASS] test_sampler_logprobs_bias_min_tokens_and_spec_grammar (exact log-softmax, logit_bias, min_tokens, include_stop_str, greedy+stochastic speculative grammar verify)\n");
+}
+
 void test_structured_outputs_logprobs_n_and_anti_poisoning() {
-    // 1. Live HTTP/SSE E2E test of structured outputs (json_object, json_schema w/ $defs+recursion+arrays,
-    //    invalid regex / empty enum -> HTTP 400, guided_regex, guided_choice, guided_grammar/EBNF,
-    //    tool_choice=required/specific/none), exact logprobs/top_logprobs, n>1, logit_bias, min_tokens,
-    //    echo, stream_options.include_usage=false, /v1/models/<id>, and system_fingerprint!
+    // Full HTTP/SSE + Scheduler E2E test covering EVERY added feature:
+    // - /v1/models & /v1/models/<id> capabilities & 404
+    // - response_format: text, json_object (think=false & think=true), json_schema ($defs/recursive/root-array/string-schema), structural_tag
+    // - 20x HTTP 400 validation checks across all new params & malformed schemas/regex/EBNF
+    // - guided_json, top-level json_schema, guided_regex & regex, guided_choice, guided_grammar & ebnf
+    // - tool_choice: none (strips tools + disables parser), auto, required (parallel=true/false), specific named function
+    // - logprobs + top_logprobs: chat non-stream, chat SSE stream, completions non-stream, completions SSE stream
+    // - n > 1: chat non-stream, chat SSE stream, completions non-stream & SSE stream + echo
+    // - logit_bias, min_tokens, include_stop_str_in_output, stream_options.include_usage (true/false), continue_final_message, add_generation_prompt, reasoning_effort, system_fingerprint
+    // - Anti-poisoning fast/slow decode partitioning (penalties, logprobs, logit_bias, min_tokens)
+    // - Regression test: multi-token speculative block hitting grammar termination + EOS preserves ALL tokens before EOS!
     class LogitGrammarModel final : public ModelPackage {
     public:
         LogitGrammarModel() {
-            // Small clean ASCII vocabulary sufficient for JSON, regex, choice, XML tool calls, and text!
             vocab_ = {
                 "<|im_end|>", "{", "}", "[", "]", "\"", ":", ",", " ", "\n",
                 "a", "b", "c", "x", "y", "0", "1", "2", "3", "4",
                 "true", "false", "null", "yes", "no", "ok", "hi", "val", "next", "root",
                 "<tool_call>", "</tool_call>", "<function=calc>", "</function>", "<parameter=a>", "</parameter>",
-                "<think>", "</think>"
+                "<think>", "</think>", "<function=echo>", "<parameter=msg>", "END"
             };
             eos_.insert(0);
             for (size_t i = 0; i < vocab_.size(); ++i) tok_to_id_[vocab_[i]] = static_cast<int32_t>(i);
@@ -2823,28 +3071,45 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             }
             return s;
         }
-        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override {
+        PreparedInputs prepare_chat_inputs(
+            const Json& messages, const Json& tools, bool enable_thinking, bool add_generation_prompt) const override {
+            last_prepare_tools_empty_ = (!tools.is_array() || tools.empty());
+            last_prepare_enable_thinking_ = enable_thinking;
+            last_prepare_add_gen_prompt_ = add_generation_prompt;
+            last_prepare_msg_count_ = messages.is_array() ? static_cast<int>(messages.size()) : 0;
             PreparedInputs p;
             p.prompt_token_ids = {10, 11, 12};
             return p;
         }
-        std::vector<float> make_logits(int step_idx) const {
+        std::vector<float> make_logits(int step_idx, bool prefer_think, bool emit_stop_seq, bool emit_raw_tool) const {
             std::vector<float> l(vocab_.size(), 0.0f);
-            // Give realistic closing-token ordering: "}" > "," > "\"" > ":" > values > whitespace,
-            // so grammar-constrained greedy decoding produces minimal valid JSON/XML and terminates cleanly!
+            if (emit_stop_seq) {
+                if (step_idx == 0) l[26] = 10.0f;      // "hi"
+                else if (step_idx == 1) l[40] = 10.0f; // "END"
+                else l[25] = 10.0f;                    // "ok"
+                return l;
+            }
+            if (emit_raw_tool) {
+                const int seq[7] = {30, 32, 34, 16, 35, 33, 31};
+                if (step_idx < 7) l[seq[step_idx]] = 10.0f;
+                else l[0] = 10.0f;
+                return l;
+            }
             l[26] = 4.0f;  // "hi"
             l[25] = 3.0f;  // "ok"
             l[23] = 2.5f;  // "yes"
             l[24] = 2.0f;  // "no"
-            l[2]  = 4.9f;  // "}" (highest structural closer so objects close immediately when allowed!)
-            l[7]  = 4.7f;  // "," (separates required properties cleanly!)
-            l[5]  = 4.5f;  // "\"" (closes string keys/values!)
+            l[2]  = 4.9f;  // "}"
+            l[4]  = 4.9f;  // "]"
+            l[7]  = 4.7f;  // ","
+            l[5]  = 4.5f;  // "\""
             l[6]  = 4.6f;  // ":"
-            l[22] = 4.2f;  // "null" (terminates recursive `next` cleanly!)
-            l[35] = 4.8f;  // "</parameter>"
-            l[33] = 4.8f;  // "</function>"
-            l[31] = 4.8f;  // "</tool_call>"
+            l[22] = 4.2f;  // "null"
+            l[35] = 5.2f;  // "</parameter>" (closes string parameters instead of emitting '}')
+            l[33] = 5.2f;  // "</function>"
+            l[31] = 5.2f;  // "</tool_call>"
             l[1]  = 2.8f;  // "{"
+            l[3]  = 2.8f;  // "["
             l[29] = 2.7f;  // "root"
             l[27] = 2.6f;  // "val"
             l[28] = 2.5f;  // "next"
@@ -2852,12 +3117,19 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             l[30] = 2.3f;  // "<tool_call>"
             l[32] = 2.3f;  // "<function=calc>"
             l[34] = 2.3f;  // "<parameter=a>"
-            // EOS wins as soon as grammar permits termination (step >= 2)
-            l[0] = (step_idx >= 2) ? 6.0f : -1.0f;
+            l[38] = 2.2f;  // "<function=echo>"
+            l[39] = 2.2f;  // "<parameter=msg>"
+            if (prefer_think) {
+                if (step_idx == 0) l[36] = 8.0f;      // "<think>"
+                else if (step_idx == 1) l[25] = 8.0f; // "ok"
+                else if (step_idx == 2) l[37] = 8.0f; // "</think>"
+            }
+            l[0] = (step_idx >= (prefer_think ? 4 : 2)) ? 6.0f : -1.0f;
             return l;
         }
         StepOutput sample_one(GenerationRequest& req) {
-            auto logits = make_logits(static_cast<int>(req.output_token_ids.size()));
+            const bool prefer_think = (req.parse_chat && req.sampling.enable_thinking && force_think_prefix_);
+            auto logits = make_logits(static_cast<int>(req.output_token_ids.size()), prefer_think, force_stop_seq_, force_raw_tool_);
             StepOutput out;
             out.step_ms = 0.2;
             SampleContext sctx{};
@@ -2879,6 +3151,7 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             return out;
         }
         StepOutput prefill_chunk(GenerationRequest& req, int, int, bool is_last, bool) override {
+            last_prefill_prompt_ids_ = req.prompt_token_ids;
             if (!is_last) return StepOutput{};
             return sample_one(req);
         }
@@ -2893,7 +3166,6 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
         }
         bool spec_decode_batch_launch_async(
             const std::vector<GenerationRequest*>& reqs, int, const ElasticSpecPlan*, ExecutionLane) override {
-            // Verify anti-poisoning invariant: fast GPU-resident batch NEVER receives a slow-sampling request!
             for (auto* r : reqs) assert(!r->needs_slow_sampling());
             fast_gpu_batch_calls_++;
             inflight_ = reqs;
@@ -2912,6 +3184,32 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
         }
         std::unordered_map<std::string, StepOutput> spec_decode_batch(const std::vector<GenerationRequest*>& reqs) override {
             slow_batch_calls_++;
+            if (multi_token_spec_grammar_) {
+                std::unordered_map<std::string, StepOutput> outs;
+                for (auto* r : reqs) {
+                    StepOutput o;
+                    o.step_ms = 0.2;
+                    o.used_spec_decode = true;
+                    o.spec_steps_executed = 1;
+                    const int W = 4;
+                    std::vector<float> blk(static_cast<size_t>(W) * vocab_.size(), 0.0f);
+                    for (int j = 0; j < W; ++j) {
+                        auto l = make_logits(static_cast<int>(r->output_token_ids.size()) + j, false, false, false);
+                        std::copy(l.begin(), l.end(), blk.begin() + static_cast<size_t>(j) * vocab_.size());
+                    }
+                    int32_t drafts[3] = {15, 16, 17};  // "0", "1", "2"
+                    SampleContext sctx{};
+                    sctx.grammar = r->grammar_matcher.get();
+                    sctx.eos_ids = &eos_;
+                    sctx.generated_so_far = static_cast<int>(r->output_token_ids.size());
+                    if (r->sampling.logprobs || r->sampling.top_logprobs > 0) sctx.out_logprobs = &o.token_logprobs;
+                    o.next_token_ids = verify_and_sample_spec_block(
+                        blk.data(), W, vocab_size(), drafts, r->sampling, nullptr, nullptr, &sctx);
+                    o.accepted_count = static_cast<int>(o.next_token_ids.size());
+                    outs.emplace(r->request_id, std::move(o));
+                }
+                return outs;
+            }
             return decode_step(reqs);
         }
         StepOutput spec_decode_step(GenerationRequest& req, int, ExecutionLane) override {
@@ -2924,6 +3222,15 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
 
         int fast_gpu_batch_calls_ = 0;
         int slow_batch_calls_ = 0;
+        bool force_think_prefix_ = false;
+        bool force_stop_seq_ = false;
+        bool force_raw_tool_ = false;
+        bool multi_token_spec_grammar_ = false;
+        mutable bool last_prepare_tools_empty_ = false;
+        mutable bool last_prepare_enable_thinking_ = true;
+        mutable bool last_prepare_add_gen_prompt_ = true;
+        mutable int last_prepare_msg_count_ = 0;
+        std::vector<int32_t> last_prefill_prompt_ids_;
     private:
         std::vector<std::string> vocab_;
         std::unordered_map<std::string, int32_t> tok_to_id_;
@@ -2944,14 +3251,31 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
     HttpServer srv(cfg, model, sched);
     int port = srv.start_async();
 
-    auto post_json = [&](const std::string& path, const std::string& body) -> std::pair<int, Json> {
+    auto post_raw = [&](const std::string& path, const std::string& body) -> std::pair<int, std::string> {
         std::string raw = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                           std::to_string(body.size()) + "\r\n\r\n" + body;
         std::string resp = http_request(port, raw);
         int status = 0;
         std::sscanf(resp.c_str(), "HTTP/1.1 %d", &status);
+        return {status, resp};
+    };
+    auto post_json = [&](const std::string& path, const std::string& body) -> std::pair<int, Json> {
+        auto [status, resp] = post_raw(path, body);
         size_t pos = resp.find("\r\n\r\n");
         return {status, Json::parse(resp.substr(pos + 4))};
+    };
+    auto parse_sse_events = [](const std::string& resp) -> std::vector<Json> {
+        std::vector<Json> evs;
+        size_t pos = 0;
+        while ((pos = resp.find("data: ", pos)) != std::string::npos) {
+            pos += 6;
+            size_t eol = resp.find('\n', pos);
+            std::string line = (eol == std::string::npos) ? resp.substr(pos) : resp.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == "[DONE]") break;
+            evs.push_back(Json::parse(line));
+        }
+        return evs;
     };
     auto get_json = [&](const std::string& path) -> std::pair<int, Json> {
         std::string raw = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -2967,30 +3291,53 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
         auto [st1, j1] = get_json("/v1/models");
         assert(st1 == 200);
         assert(j1.at("data")[0].at("max_model_len").as_int() == 131072);
-        assert(j1.at("data")[0].at("capabilities").at("structured_outputs").as_bool() == GrammarEngine::available());
-        assert(j1.at("data")[0].at("capabilities").at("logprobs").as_bool() == true);
-        assert(j1.at("data")[0].at("capabilities").at("multi_choice_n").as_bool() == true);
+        const auto& cap = j1.at("data")[0].at("capabilities");
+        assert(cap.at("structured_outputs").as_bool() == GrammarEngine::available());
+        assert(cap.at("json_schema").as_bool() == GrammarEngine::available());
+        assert(cap.at("json_object").as_bool() == GrammarEngine::available());
+        assert(cap.at("regex").as_bool() == GrammarEngine::available());
+        assert(cap.at("logprobs").as_bool() == true);
+        assert(cap.at("multi_choice_n").as_bool() == true);
+        assert(cap.at("logit_bias").as_bool() == true);
         auto [st2, j2] = get_json("/v1/models/parity-test-model");
         assert(st2 == 200 && j2.at("id").as_string() == "parity-test-model");
+        auto [st2b, j2b] = get_json("/v1/models/logit_grammar_test");
+        assert(st2b == 200);
         auto [st3, _] = get_json("/v1/models/nonexistent");
         assert(st3 == 404);
     }
 
-    // B. response_format: json_object -> guaranteed valid JSON object (never "hi"!)
+    // B. response_format: text, json_object (enable_thinking=false & true)
     {
-        auto [st, j] = post_json("/v1/chat/completions", R"({
+        auto [st0, j0] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"plain"}],
+            "temperature":0, "max_tokens":4, "enable_thinking":false,
+            "response_format":{"type":"text"}
+        })");
+        assert(st0 == 200 && j0.contains("system_fingerprint"));
+        const std::string txt0 = j0.at("choices")[0].at("message").at("content").as_string();
+        assert(!txt0.empty() && txt0[0] != '{');
+        auto [st1, j1] = post_json("/v1/chat/completions", R"({
             "messages":[{"role":"user","content":"json"}],
             "temperature":0, "max_tokens":32, "enable_thinking":false,
             "response_format":{"type":"json_object"}
         })");
-        assert(st == 200);
-        assert(j.contains("system_fingerprint"));
-        std::string c = j.at("choices")[0].at("message").at("content").as_string();
-        Json parsed = Json::parse(c);
-        assert(parsed.is_object());
+        assert(st1 == 200 && j1.contains("system_fingerprint"));
+        assert(Json::parse(j1.at("choices")[0].at("message").at("content").as_string()).is_object());
+
+        model.force_think_prefix_ = true;
+        auto [st2, j2] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"think json"}],
+            "temperature":0, "max_tokens":32, "enable_thinking":true,
+            "response_format":{"type":"json_object"}
+        })");
+        model.force_think_prefix_ = false;
+        assert(st2 == 200);
+        assert(j2.at("choices")[0].at("message").at("reasoning_content").as_string() == "ok");
+        assert(Json::parse(j2.at("choices")[0].at("message").at("content").as_string()).is_object());
     }
 
-    // C. response_format: json_schema with $defs & recursion -> valid schema-conforming JSON!
+    // C. response_format: json_schema ($defs + recursion, root array, stringified schema, guided_json, top-level json_schema)
     {
         auto [st, j] = post_json("/v1/chat/completions", R"({
             "messages":[{"role":"user","content":"tree"}],
@@ -3021,40 +3368,74 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             }
         })");
         assert(st == 200);
-        std::string c = j.at("choices")[0].at("message").at("content").as_string();
-        Json parsed = Json::parse(c);
-        assert(parsed.is_object() && parsed.contains("root"));
-        assert(parsed.at("root").is_object() && parsed.at("root").contains("val") && parsed.at("root").contains("next"));
+        Json parsed = Json::parse(j.at("choices")[0].at("message").at("content").as_string());
+        assert(parsed.is_object() && parsed.contains("root") && parsed.at("root").contains("val") && parsed.at("root").contains("next"));
+
+        auto [st_arr, j_arr] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"arr"}],
+            "temperature":0, "max_tokens":24, "enable_thinking":false,
+            "response_format":{"type":"json_schema","json_schema":{"name":"ints","schema":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3}}}
+        })");
+        assert(st_arr == 200);
+        Json parr = Json::parse(j_arr.at("choices")[0].at("message").at("content").as_string());
+        assert(parr.is_array() && parr.size() >= 1 && parr.size() <= 3 && parr.as_array()[0].is_int());
+        auto [st_gj, j_gj] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"gj"}],
+            "temperature":0, "max_tokens":24, "enable_thinking":false,
+            "guided_json":{"type":"object","properties":{"val":{"type":"integer"}},"required":["val"],"additionalProperties":false}
+        })");
+        assert(st_gj == 200);
+        Json pgj = Json::parse(j_gj.at("choices")[0].at("message").at("content").as_string());
+        assert(pgj.is_object() && pgj.contains("val") && pgj.at("val").is_int());
+
+        auto [st_top, j_top] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"top"}],
+            "temperature":0, "max_tokens":24, "enable_thinking":false,
+            "json_schema":"{\"type\":\"object\",\"properties\":{\"val\":{\"type\":\"integer\"}},\"required\":[\"val\"]}"
+        })");
+        assert(st_top == 200);
+        Json ptop = Json::parse(j_top.at("choices")[0].at("message").at("content").as_string());
+        assert(ptop.is_object() && ptop.contains("val"));
     }
 
-    // D. Invalid regex & empty enum in json_schema MUST return HTTP 400!
+    // D. Exhaustive HTTP 400 validation checks across all new request parameters
     {
-        auto [st1, _1] = post_json("/v1/chat/completions", R"({
-            "messages":[{"role":"user","content":"bad"}],
-            "response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"type":"object","properties":{"x":{"type":"string","pattern":"[unclosed"}},"required":["x"]}}}
-        })");
-        assert(st1 == 400);
-        auto [st2, _2] = post_json("/v1/chat/completions", R"({
-            "messages":[{"role":"user","content":"bad2"}],
-            "response_format":{"type":"json_schema","json_schema":{"name":"bad2","schema":{"type":"object","properties":{"x":{"type":"string","enum":[]}},"required":["x"]}}}
-        })");
-        assert(st2 == 400);
-        auto [st3, _3] = post_json("/v1/chat/completions", R"({
-            "messages":[{"role":"user","content":"bad3"}],
-            "guided_regex":"[unclosed"
-        })");
-        assert(st3 == 400);
+        const char* bad_payloads[] = {
+            R"({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"b","schema":{"type":"object","properties":{"x":{"type":"string","pattern":"[unclosed"}},"required":["x"]}}}})",
+            R"({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"b","schema":{"type":"object","properties":{"x":{"type":"string","enum":[]}},"required":["x"]}}}})",
+            R"({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"b","schema":{"type":"array","minItems":4,"maxItems":1}}}})",
+            R"({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"b"}}})",
+            R"({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"xml_bogus"}})",
+            R"({"messages":[{"role":"user","content":"x"}],"guided_regex":"[unclosed"})",
+            R"({"messages":[{"role":"user","content":"x"}],"regex":""})",
+            R"({"messages":[{"role":"user","content":"x"}],"guided_choice":[]})",
+            R"({"messages":[{"role":"user","content":"x"}],"guided_grammar":"bad === ebnf"})",
+            R"({"messages":[{"role":"user","content":"x"}],"n":0})",
+            R"({"messages":[{"role":"user","content":"x"}],"n":65})",
+            R"({"messages":[{"role":"user","content":"x"}],"top_logprobs":21})",
+            R"({"messages":[{"role":"user","content":"x"}],"logprobs":"bad"})",
+            R"({"messages":[{"role":"user","content":"x"}],"logit_bias":{"abc":5.0}})",
+            R"({"messages":[{"role":"user","content":"x"}],"logit_bias":{"1":250.0}})",
+            R"({"messages":[{"role":"user","content":"x"}],"min_tokens":-1})",
+            R"({"messages":[{"role":"user","content":"x"}],"presence_penalty":3.0})",
+            R"({"messages":[{"role":"user","content":"x"}],"frequency_penalty":-3.0})",
+            R"({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"turbo"})",
+            R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"missing"}}})",
+        };
+        for (const char* bp : bad_payloads) {
+            auto [st, _] = post_json("/v1/chat/completions", bp);
+            assert(st == 400);
+        }
     }
 
-    // E. guided_regex + guided_choice
+    // E. guided_choice, guided_regex, regex alias, guided_grammar, ebnf alias, structural_tag + multi-token spec grammar termination regression!
     {
         auto [st1, j1] = post_json("/v1/chat/completions", R"({
             "messages":[{"role":"user","content":"pick"}],
             "temperature":0, "max_tokens":8, "enable_thinking":false,
             "guided_choice":["yes","no"]
         })");
-        assert(st1 == 200);
-        assert(j1.at("choices")[0].at("message").at("content").as_string() == "yes");
+        assert(st1 == 200 && j1.at("choices")[0].at("message").at("content").as_string() == "yes");
 
         auto [st2, j2] = post_json("/v1/completions", R"({
             "prompt":"abc", "temperature":0, "max_tokens":12,
@@ -3064,38 +3445,89 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
         std::string txt = j2.at("choices")[0].at("text").as_string();
         assert(txt.rfind("abc", 0) == 0 && txt.size() == 6);
         for (size_t i = 3; i < 6; ++i) assert(txt[i] >= '0' && txt[i] <= '4');
-    }
 
-    // F. Grammar-enforced tool_choice: "required" & named function -> guaranteed tool_calls!
-    {
-        auto [st, j] = post_json("/v1/chat/completions", R"({
-            "messages":[{"role":"user","content":"compute"}],
-            "temperature":0, "max_tokens":32, "enable_thinking":false,
-            "tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}],
-            "tool_choice":{"type":"function","function":{"name":"calc"}}
+        model.multi_token_spec_grammar_ = true;
+        auto [st3, j3] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"spec_rx"}],
+            "temperature":0, "max_tokens":12, "enable_thinking":false,
+            "regex":"012"
         })");
-        assert(st == 200);
-        assert(j.at("choices")[0].at("finish_reason").as_string() == "tool_calls");
-        assert(j.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").as_string() == "calc");
-        Json args = Json::parse(j.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("arguments").as_string());
-        assert(args.is_object() && args.contains("a") && args.at("a").is_int());
+        model.multi_token_spec_grammar_ = false;
+        assert(st3 == 200);
+        assert(j3.at("choices")[0].at("message").at("content").as_string() == "012");
+        assert(j3.at("choices")[0].at("finish_reason").as_string() == "stop");
+
+        auto [st4, j4] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"ebnf"}],
+            "temperature":0, "max_tokens":12, "enable_thinking":false,
+            "guided_grammar":"root ::= \"a\" \"b\" \"c\""
+        })");
+        assert(st4 == 200 && j4.at("choices")[0].at("message").at("content").as_string() == "abc");
+
+        auto [st5, j5] = post_json("/v1/completions", R"({
+            "prompt":"x", "temperature":0, "max_tokens":12,
+            "ebnf":"root ::= \"ok\" \"1\""
+        })");
+        assert(st5 == 200 && j5.at("choices")[0].at("text").as_string() == "ok1");
+
+        auto [st6, j6] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"stag"}],
+            "temperature":0, "max_tokens":12, "enable_thinking":false,
+            "response_format":{"type":"structural_tag","format":{"type":"const_string","value":"ok"}}
+        })");
+        assert(st6 == 200 && j6.at("choices")[0].at("message").at("content").as_string() == "ok");
     }
 
-    // G. Exact logprobs + top_logprobs + logit_bias + min_tokens + n > 1
+    // F. Tools: none (strips tools & disables parser), auto, required, specific named function
     {
-        // Force token 25 ("ok") via logit_bias=+50, require min_tokens=4, n=3, logprobs=true, top_logprobs=3!
+        const std::string two_tools = R"([
+            {"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},
+            {"type":"function","function":{"name":"echo","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}
+        ])";
+
+        model.force_raw_tool_ = true;
+        auto [st_none, j_none] = post_json("/v1/chat/completions",
+            std::string(R"({"messages":[{"role":"user","content":"no tools"}],"temperature":0,"max_tokens":16,"enable_thinking":false,"tools":)") +
+            two_tools + R"(,"tool_choice":"none"})");
+        model.force_raw_tool_ = false;
+        assert(st_none == 200 && model.last_prepare_tools_empty_);
+        assert(!j_none.at("choices")[0].at("message").contains("tool_calls"));
+        assert(j_none.at("choices")[0].at("finish_reason").as_string() == "stop");
+
+        model.force_raw_tool_ = true;
+        auto [st_auto, j_auto] = post_json("/v1/chat/completions",
+            std::string(R"({"messages":[{"role":"user","content":"auto"}],"temperature":0,"max_tokens":16,"enable_thinking":false,"tools":)") +
+            two_tools + R"(,"tool_choice":"auto"})");
+        model.force_raw_tool_ = false;
+        assert(st_auto == 200 && !model.last_prepare_tools_empty_);
+        assert(j_auto.at("choices")[0].at("finish_reason").as_string() == "tool_calls");
+        assert(j_auto.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").as_string() == "calc");
+
+        auto [st_req, j_req] = post_json("/v1/chat/completions",
+            std::string(R"({"messages":[{"role":"user","content":"req"}],"temperature":0,"max_tokens":32,"enable_thinking":false,"parallel_tool_calls":false,"tools":)") +
+            two_tools + R"(,"tool_choice":"required"})");
+        assert(st_req == 200 && j_req.at("choices")[0].at("finish_reason").as_string() == "tool_calls");
+        assert(j_req.at("choices")[0].at("message").at("tool_calls").size() == 1);
+
+        auto [st_spec, j_spec] = post_json("/v1/chat/completions",
+            std::string(R"({"messages":[{"role":"user","content":"spec"}],"temperature":0,"max_tokens":32,"enable_thinking":false,"tools":)") +
+            two_tools + R"(,"tool_choice":{"type":"function","function":{"name":"echo"}}})");
+        assert(st_spec == 200 && j_spec.at("choices")[0].at("finish_reason").as_string() == "tool_calls");
+        assert(j_spec.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").as_string() == "echo");
+    }
+
+    // G. Exact logprobs + top_logprobs + logit_bias + min_tokens + n > 1 (non-streaming + streaming SSE, chat + completions)
+    {
         auto [st, j] = post_json("/v1/chat/completions", R"({
             "messages":[{"role":"user","content":"say ok"}],
             "temperature":0.8, "max_tokens":5, "min_tokens":4, "n":3, "seed":42,
             "enable_thinking":false, "logprobs":true, "top_logprobs":3,
             "logit_bias":{"25":50.0}
         })");
-        assert(st == 200);
-        assert(j.at("choices").size() == 3);
+        assert(st == 200 && j.at("choices").size() == 3);
         for (size_t ci = 0; ci < 3; ++ci) {
             const auto& ch = j.at("choices")[ci];
             assert(ch.at("index").as_int() == static_cast<int64_t>(ci));
-            assert(ch.at("logprobs").is_object());
             const auto& content_lps = ch.at("logprobs").at("content");
             assert(content_lps.is_array() && content_lps.size() >= 4);
             assert(content_lps[0].at("token").as_string() == "ok");
@@ -3104,37 +3536,124 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             assert(content_lps[0].at("bytes").is_array() && content_lps[0].at("bytes").size() == 2);
         }
         assert(j.at("usage").at("completion_tokens").as_int() >= 12);
+
+        auto [sts, raws] = post_raw("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"stream n"}],
+            "temperature":0.7, "max_tokens":4, "n":3, "seed":7, "stream":true,
+            "enable_thinking":false, "logprobs":true, "top_logprobs":2,
+            "stream_options":{"include_usage":false}
+        })");
+        assert(sts == 200 && raws.find("data: [DONE]") != std::string::npos);
+        auto evs = parse_sse_events(raws);
+        std::unordered_set<int> seen_ci;
+        bool saw_stream_lp = false, saw_usage_chunk = false;
+        for (const auto& ev : evs) {
+            assert(ev.contains("system_fingerprint"));
+            if (ev.at("choices").empty() && !ev.at("usage").is_null()) saw_usage_chunk = true;
+            if (!ev.at("choices").empty()) {
+                seen_ci.insert(static_cast<int>(ev.at("choices")[0].at("index").as_int()));
+                if (ev.at("choices")[0].at("logprobs").is_object()) saw_stream_lp = true;
+            }
+        }
+        assert(seen_ci.size() == 3 && seen_ci.count(0) && seen_ci.count(1) && seen_ci.count(2));
+        assert(saw_stream_lp && !saw_usage_chunk);
+
+        auto [stc, jc] = post_json("/v1/completions", R"({
+            "prompt":[10,11], "temperature":0.7, "max_tokens":4, "n":2, "seed":11,
+            "logprobs":3, "echo":true
+        })");
+        assert(stc == 200 && jc.at("choices").size() == 2 && jc.contains("system_fingerprint"));
+        for (size_t ci = 0; ci < 2; ++ci) {
+            const auto& ch = jc.at("choices")[ci];
+            assert(ch.at("index").as_int() == static_cast<int64_t>(ci));
+            assert(ch.at("text").as_string().rfind("ab", 0) == 0);
+            const auto& lp = ch.at("logprobs");
+            assert(lp.is_object() && lp.at("tokens").size() >= 1 && lp.at("token_logprobs").size() == lp.at("tokens").size());
+            assert(lp.at("text_offset")[0].as_int() == 2);
+            assert(lp.at("top_logprobs")[0].is_object() && lp.at("top_logprobs")[0].size() == 3);
+        }
+
+        auto [stcs, rawcs] = post_raw("/v1/completions", R"({
+            "prompt":"ab", "temperature":0.7, "max_tokens":4, "n":2, "stream":true,
+            "logprobs":2, "echo":true, "stream_options":{"include_usage":false}
+        })");
+        assert(stcs == 200 && rawcs.find("data: [DONE]") != std::string::npos);
+        auto cevs = parse_sse_events(rawcs);
+        std::unordered_set<int> c_seen;
+        bool c_lp = false, c_usage = false;
+        for (const auto& ev : cevs) {
+            if (ev.at("choices").empty() && !ev.at("usage").is_null()) c_usage = true;
+            if (!ev.at("choices").empty()) {
+                c_seen.insert(static_cast<int>(ev.at("choices")[0].at("index").as_int()));
+                if (ev.at("choices")[0].at("logprobs").is_object()) c_lp = true;
+            }
+        }
+        assert(c_seen.size() == 2 && c_lp && !c_usage);
     }
 
-    // H. Anti-poisoning verification: 4 fast greedy requests + 1 frequency_penalty request run concurrently ->
-    //    fast requests stay on fast GPU-resident batch (fast_gpu_batch_calls_ > 0) while penalized request finishes cleanly!
+    // H. Prompt & stop controls: continue_final_message, add_generation_prompt=false, reasoning_effort, include_stop_str_in_output
+    {
+        auto [st_cf, _cf] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"u"},{"role":"assistant","content":"abc"}],
+            "continue_final_message":true, "add_generation_prompt":false,
+            "reasoning_effort":"none", "temperature":0, "max_tokens":4
+        })");
+        assert(st_cf == 200);
+        assert(model.last_prepare_msg_count_ == 1);
+        assert(!model.last_prepare_add_gen_prompt_);
+        assert(!model.last_prepare_enable_thinking_);
+        assert(model.last_prefill_prompt_ids_.size() == 6);
+
+        auto [st_re, _re] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"u"}], "reasoning_effort":"high", "temperature":0, "max_tokens":4
+        })");
+        assert(st_re == 200 && model.last_prepare_enable_thinking_);
+
+        model.force_stop_seq_ = true;
+        auto [st_s0, j_s0] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"s"}], "temperature":0, "max_tokens":6,
+            "enable_thinking":false, "stop":["END"], "include_stop_str_in_output":false
+        })");
+        auto [st_s1, j_s1] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"s"}], "temperature":0, "max_tokens":6,
+            "enable_thinking":false, "stop":["END"], "include_stop_str_in_output":true
+        })");
+        model.force_stop_seq_ = false;
+        assert(st_s0 == 200 && j_s0.at("choices")[0].at("message").at("content").as_string() == "hi");
+        assert(st_s1 == 200 && j_s1.at("choices")[0].at("message").at("content").as_string() == "hiEND");
+    }
+
+    // I. Anti-poisoning verification across ALL slow-sampling causes (penalties, logprobs, logit_bias, min_tokens)
     {
         model.fast_gpu_batch_calls_ = 0;
         model.slow_batch_calls_ = 0;
         std::atomic<int> done_cnt{0};
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 8; ++i) {
             auto req = std::make_shared<GenerationRequest>();
             req->request_id = "mix-" + std::to_string(i);
             req->prompt_token_ids = {10, 11, 12};
             req->sampling.temperature = 0.0f;
             req->sampling.max_tokens = 12;
             req->sampling.ignore_eos = true;
-            if (i == 4) req->sampling.frequency_penalty = 0.8f;  // Single penalized request!
+            if (i == 4) req->sampling.frequency_penalty = 0.8f;
+            else if (i == 5) req->sampling.logprobs = true;
+            else if (i == 6) req->sampling.logit_bias.push_back({25, 1.0f});
+            else if (i == 7) req->sampling.min_tokens = 2;
             req->parse_chat = false;
             req->on_delta = [&](const EngineOutputDelta&, bool done) { if (done) done_cnt.fetch_add(1); };
             sched.submit(req);
         }
-        for (int ms = 0; ms < 4000 && done_cnt.load() < 5; ++ms) {
+        for (int ms = 0; ms < 4000 && done_cnt.load() < 8; ++ms) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        assert(done_cnt.load() == 5);
+        assert(done_cnt.load() == 8);
         assert(model.fast_gpu_batch_calls_ > 0);
         assert(model.slow_batch_calls_ > 0);
     }
 
     srv.stop();
     sched.stop();
-    std::printf("  [PASS] test_structured_outputs_logprobs_n_and_anti_poisoning (json_object, recursive json_schema, 400 validation, regex, choice, tool_choice grammar, logprobs/top_logprobs, n>1, logit_bias, min_tokens, echo, anti-poisoning)\n");
+    std::printf("  [PASS] test_structured_outputs_logprobs_n_and_anti_poisoning (all OpenAI/guided endpoints, streaming+non-stream, 20x HTTP 400 checks, tools none/auto/req/spec, n>1, logprobs, echo, continue_final, reasoning_effort, anti-poisoning)\n");
 }
 
 }  // namespace
@@ -3159,6 +3678,8 @@ int main() {
     test_hf_hub_resolution_and_cache();
     test_cli_parser_and_topology_contract();
     test_second_architecture_public_contract_and_conformance();
+    test_grammar_engine_and_schema_validation();
+    test_sampler_logprobs_bias_min_tokens_and_spec_grammar();
     test_structured_outputs_logprobs_n_and_anti_poisoning();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;

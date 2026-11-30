@@ -256,27 +256,36 @@ GrammarConstraintSpec GrammarEngine::build_tool_choice_constraint(
     Json call_variants = Json::array();
     for (const auto& [fname, params] : matched) {
         if (use_hermes_json) {
-            Json call_schema = Json::object();
-            call_schema["type"] = "object";
-            Json props = Json::object();
-            Json name_prop = Json::object();
-            name_prop["const"] = fname;
-            props["name"] = std::move(name_prop);
-            props["arguments"] = params;
-            call_schema["properties"] = std::move(props);
-            Json req_arr = Json::array();
-            req_arr.push_back("name");
-            req_arr.push_back("arguments");
-            call_schema["required"] = std::move(req_arr);
-            call_schema["additionalProperties"] = false;
+            // Emit explicit sequence `{"name": "fname", "arguments": <params_schema>}` so "name" always
+            // precedes "arguments" (std::map-sorted Json::dump() would otherwise force "arguments" before "name"!).
+            Json ws = Json::object();
+            ws["type"] = "regex";
+            ws["pattern"] = "[ \\t\\r\\n]*";
+            Json open_prefix = Json::object();
+            open_prefix["type"] = "const_string";
+            open_prefix["value"] = "{\"name\": " + Json(fname).dump() + ", \"arguments\": ";
+            Json params_fmt = Json::object();
+            params_fmt["type"] = "json_schema";
+            params_fmt["json_schema"] = params;
+            Json close_brace = Json::object();
+            close_brace["type"] = "const_string";
+            close_brace["value"] = "}";
 
-            Json js_fmt = Json::object();
-            js_fmt["type"] = "json_schema";
-            js_fmt["json_schema"] = std::move(call_schema);
+            Json seq_elems = Json::array();
+            seq_elems.push_back(ws);
+            seq_elems.push_back(std::move(open_prefix));
+            seq_elems.push_back(std::move(params_fmt));
+            seq_elems.push_back(ws);
+            seq_elems.push_back(std::move(close_brace));
+            seq_elems.push_back(std::move(ws));
+            Json seq = Json::object();
+            seq["type"] = "sequence";
+            seq["elements"] = std::move(seq_elems);
+
             Json tag = Json::object();
             tag["type"] = "tag";
             tag["begin"] = "<tool_call>";
-            tag["content"] = std::move(js_fmt);
+            tag["content"] = std::move(seq);
             tag["end"] = "</tool_call>";
             call_variants.push_back(std::move(tag));
         } else {
