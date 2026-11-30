@@ -59,14 +59,14 @@ int aux_slot_for_layer(int lid) {
 }
 
 template <typename T>
-T* g_alloc(size_t count, std::vector<void*>& pool, bool zero = false) {
+T* g_alloc(size_t count, std::vector<void*>& pool, bool zero = false, hipStream_t stream = nullptr) {
     T* p = nullptr;
     size_t bytes = std::max<size_t>(1, count) * sizeof(T);
     hipError_t err = hipMalloc(&p, bytes);
     if (err != hipSuccess) {
         throw std::runtime_error(std::string("hipMalloc failed (") + std::to_string(bytes) + "B): " + hipGetErrorString(err));
     }
-    if (zero) (void)hipMemset(p, 0, bytes);
+    if (zero) (void)hipMemsetAsync(p, 0, bytes, stream);
     pool.push_back(p);
     return p;
 }
@@ -1638,13 +1638,13 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         auto& g = gpus_[r];
         g.rank = r;
 
-        g.mq_ipc_buf = g_alloc<uint8_t>(mq_ipc_b, g.allocs, true);
-        g.xo_ipc_buf = g_alloc<uint8_t>(xo_ipc_b, g.allocs, true);
-        g.dh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true);
-        g.pfar_ipc_buf = g_alloc<uint8_t>(pfar_ipc_b, g.allocs, true);
-        g.pfar_ctl = g_alloc<uint32_t>(64, g.allocs, true);
-        g.bulk_pfar_ipc_buf = g_alloc<uint8_t>(pfar_ipc_b, g.allocs, true);
-        g.bulk_pfar_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.mq_ipc_buf = g_alloc<uint8_t>(mq_ipc_b, g.allocs, true, st);
+        g.xo_ipc_buf = g_alloc<uint8_t>(xo_ipc_b, g.allocs, true, st);
+        g.dh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true, st);
+        g.pfar_ipc_buf = g_alloc<uint8_t>(pfar_ipc_b, g.allocs, true, st);
+        g.pfar_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
+        g.bulk_pfar_ipc_buf = g_alloc<uint8_t>(pfar_ipc_b, g.allocs, true, st);
+        g.bulk_pfar_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         mq_ipc_ptrs_[r] = g.mq_ipc_buf;
         xo_ipc_ptrs_[r] = g.xo_ipc_buf;
         dh_ipc_ptrs_[r] = g.dh_ipc_buf;
@@ -1654,8 +1654,8 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.mq_q_act = g_alloc<uint8_t>(2ULL * 512 * H_DIM, g.allocs);
         g.mq_s_act = g_alloc<float>(2ULL * 512 * 32, g.allocs);
         g.mq_ss_buf = g_alloc<float>(2ULL * 512 * 32 + 2ULL * 40 * 512 * 16, g.allocs);
-        g.mq_ch_ready = g_alloc<uint32_t>(2 * 32 * 32 + 2 * 140 * 32, g.allocs, true);
-        g.mq_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.mq_ch_ready = g_alloc<uint32_t>(2 * 32 * 32 + 2 * 140 * 32, g.allocs, true, st);
+        g.mq_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         uint32_t one = 1;
         (void)hipMemcpyAsync(g.mq_ctl, &one, 4, hipMemcpyHostToDevice, st);
         (void)hipMemcpyAsync(g.pfar_ctl, &one, 4, hipMemcpyHostToDevice, st);
@@ -1669,7 +1669,7 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         // XgpuO workspace
         g.xo_ss_buf = g_alloc<float>(2 * 512 * 32, g.allocs, true);
         g.xo_ss_tag = g_alloc<uint32_t>(2 * 512 * 32, g.allocs, true);
-        g.xo_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.xo_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         (void)hipMemcpyAsync(g.xo_ctl, &one, 4, hipMemcpyHostToDevice, st);
         g.xo_qkv_head_buf = g_alloc<float>(64 * 16 * 128, g.allocs, true);
         g.xo_qkv_cnt = g_alloc<uint32_t>(64 * 32, g.allocs, true);
@@ -1746,12 +1746,12 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.argmax_vals = g_alloc<float>(1024, g.allocs);
         g.argmax_ids = g_alloc<int32_t>(1024, g.allocs);
         g.dh_part = g_alloc<int64_t>(dh_part_b / 8, g.allocs, true);
-        g.dh_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.dh_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         (void)hipMemcpyAsync(g.dh_ctl, &one, 4, hipMemcpyHostToDevice, st);
-        g.vdh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true);
+        g.vdh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true, st);
         vdh_ipc_ptrs_[r] = g.vdh_ipc_buf;
-        g.vdh_part = g_alloc<int64_t>(dh_part_b / 8, g.allocs, true);
-        g.vdh_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.vdh_part = g_alloc<int64_t>(dh_part_b / 8, g.allocs, true, st);
+        g.vdh_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         (void)hipMemcpyAsync(g.vdh_ctl, &one, 4, hipMemcpyHostToDevice, st);
         g.stoch_inv_t = g_alloc<float>(1024, g.allocs);
         g.stoch_draft_toks = g_alloc<int32_t>(1024, g.allocs);
@@ -1770,15 +1770,15 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.tv_meta = g_alloc<uint8_t>(8ULL * 32, g.allocs, true);
         g.tv_part_blk = g_alloc<int32_t>(static_cast<size_t>(8) * (nvb_loc * 2) * 4, g.allocs, true);
         g.tv_tp_out = g_alloc<uint64_t>(16, g.allocs, true);
-        g.tv_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.tv_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         (void)hipMemcpyAsync(g.tv_ctl, &one, 4, hipMemcpyHostToDevice, st);
-        g.dflash_valid_rows = g_alloc<int32_t>(1, g.allocs, true);
+        g.dflash_valid_rows = g_alloc<int32_t>(1, g.allocs, true, st);
         int32_t init_vr = 8;
         (void)hipMemcpyAsync(g.dflash_valid_rows, &init_vr, 4, hipMemcpyHostToDevice, st);
-        g.edh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true);
+        g.edh_ipc_buf = g_alloc<uint8_t>(dh_ipc_b, g.allocs, true, st);
         edh_ipc_ptrs_[r] = g.edh_ipc_buf;
-        g.edh_part = g_alloc<int64_t>(dh_part_b / 8, g.allocs, true);
-        g.edh_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.edh_part = g_alloc<int64_t>(dh_part_b / 8, g.allocs, true, st);
+        g.edh_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         (void)hipMemcpyAsync(g.edh_ctl, &one, 4, hipMemcpyHostToDevice, st);
 
         // RoPE tables
@@ -1824,7 +1824,7 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.df_loc_i32 = g_alloc<int32_t>(16, g.allocs, true);
         g.df_ctx_pos = g_alloc<int64_t>(16, g.allocs, true);
         g.df_ctx_loc = g_alloc<int64_t>(16, g.allocs, true);
-        g.qo_indptr = g_alloc<int32_t>(2, g.allocs, true);
+        g.qo_indptr = g_alloc<int32_t>(2, g.allocs, true, st);
         int32_t qo_init[2] = {0, 8};
         (void)hipMemcpyAsync(g.qo_indptr, qo_init, 8, hipMemcpyHostToDevice, st);
         g.kv_indptr = g_alloc<int32_t>(2, g.allocs, true);
@@ -1842,7 +1842,7 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.df_pos_2 = g_alloc<int64_t>(8, g.allocs, true);
         g.df_loc_2 = g_alloc<int64_t>(8, g.allocs, true);
         g.df_loc_i32_2 = g_alloc<int32_t>(8, g.allocs, true);
-        g.df_qo_indptr = g_alloc<int32_t>(2, g.allocs, true);
+        g.df_qo_indptr = g_alloc<int32_t>(2, g.allocs, true, st);
         int32_t df_qo_init[2] = {0, 8};
         (void)hipMemcpyAsync(g.df_qo_indptr, df_qo_init, 8, hipMemcpyHostToDevice, st);
         g.df_kv_indptr_2 = g_alloc<int32_t>(2, g.allocs, true);
@@ -1962,12 +1962,11 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.br_valid_rows = g_alloc<int32_t>(1, g.allocs, true);
         g.br_swa_ring_bases = g_alloc<int32_t>(64, g.allocs, true);
         g.br_step_idx = g_alloc<int32_t>(1, g.allocs, true);
-        g.br_ipc_buf = g_alloc<uint8_t>(gpu::batch_verify_ipc_bytes(), g.allocs, true);
+        g.br_ipc_buf = g_alloc<uint8_t>(gpu::batch_verify_ipc_bytes(), g.allocs, true, st);
         br_ipc_ptrs_[r] = g.br_ipc_buf;
-        g.br_ctl = g_alloc<uint32_t>(64, g.allocs, true);
+        g.br_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
         uint32_t br_one = 1u;
         (void)hipMemcpyAsync(g.br_ctl, &br_one, 4, hipMemcpyHostToDevice, st);
-        // Allocate ring readback + online MoE expert-affinity buffers on ALL 4 ranks (for DP4+EP4 Mega-Graph!)
         g.br_ring_acc_lens = g_alloc<int32_t>(MAX_GPU_BURST * 64, g.allocs, true);
         g.br_ring_tokens = g_alloc<int32_t>(MAX_GPU_BURST * 64 * 8, g.allocs, true);
         g.br_final_drafts = g_alloc<int32_t>(64 * 7, g.allocs, true);
@@ -1978,6 +1977,7 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.pb_pf_q_offsets = g_alloc<int32_t>(64, g.allocs);
         g.pb_pf_kv_offsets = g_alloc<int32_t>(64, g.allocs);
         (void)hipStreamSynchronize(st);
+        (void)hipStreamSynchronize(nullptr);
     }
     // Pinned host control & output ring buffers (eliminates ALL pageable hipMemcpyAsync!)
     {
@@ -2902,6 +2902,7 @@ void MiMoV2ModelPackage::init_dp4_ep4_runtime_buffers() {
         g.ep4_inter_q = g_alloc<uint32_t>(static_cast<size_t>(EP4_MAX_GLOB_M) * TOPK * (MOE_INTER_EP4 / 4), g.allocs);
         g.ep4_inter_s = g_alloc<float>(static_cast<size_t>(EP4_MAX_GLOB_M) * TOPK * (MOE_INTER_EP4 / 32), g.allocs);
         g.ep4_down = g_alloc<uint16_t>(static_cast<size_t>(1024) * TOPK * H_DIM, g.allocs);
+        (void)hipStreamSynchronize(nullptr);
     }
     (void)hipSetDevice(0);
     dp4_ep4_ready_ = true;

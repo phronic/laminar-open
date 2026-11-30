@@ -824,6 +824,7 @@ extern "C" int ep4_rt_init(int num_gpus) {
         (void)hipMemset(b.disp_flags, 0, 2ULL * 4 * 16 * sizeof(uint32_t));
         (void)hipMemset(b.comb_flags, 0, 2ULL * 4 * 16 * sizeof(uint32_t));
         (void)hipMemset(b.local_bar,  0, 128 * sizeof(uint32_t));
+        (void)hipStreamSynchronize(nullptr);
     }
     return 0;
 }

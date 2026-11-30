@@ -1817,6 +1817,7 @@ extern "C" int full4g_init(
         gf->ka_used[g] = 0;
         gf->n_exp_ops[g] = 0;
         gf->n_blk_ops[g] = 0;
+        (void)hipStreamSynchronize(nullptr);
     }
     return 0;
 }
