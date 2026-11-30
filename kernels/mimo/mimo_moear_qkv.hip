@@ -326,21 +326,24 @@ __device__ __forceinline__ void row_stage_a(const Params& p, unsigned* block_epo
   const unsigned epoch = __builtin_amdgcn_readfirstlane((unsigned)BLD1(rsrc(p.ctl), 0, A_SC1));
   if (tid == 0) *block_epoch = epoch;
   const int par = epoch & 1, col = c * 128 + lane * 2;
-  const auto* rp = reinterpret_cast<const uint32_t*>(p.resid + row * H + col);
+  const auto r_resid = rsrc(p.resid);
   const auto* gp = reinterpret_cast<const uint32_t*>(p.gamma + col);
-  uint32_t xr = *rp, ga = *gp;
+  uint32_t xr = (uint32_t)BLD1(r_resid, (row * H + col) * 2, A_SC1);
+  uint32_t ga = *gp;
   if constexpr (!SKIP) {
     uint32_t self;
     if constexpr (MOE) {
-      const auto* xp = reinterpret_cast<const uint32_t*>(p.x_partial + row * 8 * H + col);
-      const v4i id0 = *reinterpret_cast<const v4i*>(p.moe_ids + row*8);
-      const v4i id1 = *reinterpret_cast<const v4i*>(p.moe_ids + row*8+4);
+      const auto r_xp = rsrc(p.x_partial);
+      const auto r_ids = rsrc(p.moe_ids);
+      const v4i id0 = BLD(r_ids, (row * 8) * 4, A_SC1);
+      const v4i id1 = BLD(r_ids, (row * 8 + 4) * 4, A_SC1);
       if (pruned_ids(id0, id1)) {
         self = 0;
       } else {
         uint32_t a[8];
+        const int xp_base = (row * 8 * H + col) * 2;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) a[e] = xp[e*(H/2)];
+        for (int e = 0; e < 8; ++e) a[e] = (uint32_t)BLD1(r_xp, xp_base + e * H * 2, A_SC1);
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
           if ((unsigned)id0[e] >= 256) a[e] = 0;
@@ -355,7 +358,7 @@ __device__ __forceinline__ void row_stage_a(const Params& p, unsigned* block_epo
         self = f2bf(lo) | (f2bf(hi) << 16);
       }
     } else {
-      self = *reinterpret_cast<const uint32_t*>(p.x_partial + row * H + col);
+      self = (uint32_t)BLD1(rsrc(p.x_partial), (row * H + col) * 2, A_SC1);
     }
     float lo = bf2f(xr & 65535u) + bf2f(self & 65535u);
     float hi = bf2f(xr >> 16) + bf2f(self >> 16);
@@ -416,7 +419,7 @@ __device__ __forceinline__ void row_stage_a(const Params& p, unsigned* block_epo
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   bar();
   if (tid==0) __builtin_amdgcn_raw_buffer_store_b32(epoch,rsrc(p.ch_ready), (par*NCH+c)*128,0,A_SC1);
-  *reinterpret_cast<uint32_t*>(p.res_out+row*H+col)=xr;
+  __builtin_amdgcn_raw_buffer_store_b32(xr, rsrc(p.res_out), (row * H + col) * 2, 0, A_SC1);
 }
 
 // V10 High-Occupancy SK16 Paired Fast-Path (M <= 32, template-specialized on SKIP_AR, HAS_MOE, M_LE_8):
@@ -450,8 +453,19 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
 
   if (b < NCH && (M_LE_8 || p.M <= 16)) {
     row_stage_a<SKIP_AR, HAS_MOE, M_LE_8, false>(p, &s_epoch);
+    if (tid == 0 && inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, s_epoch + 1u);
+    }
   } else if (b < NCH) {
-    if (tid == 0) s_epoch = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+    if (tid == 0) {
+      const unsigned ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+      s_epoch = ep;
+      if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+        store_llc(p.ctl + 16, 0u);
+        store_llc(p.ctl + 0, ep + 1u);
+      }
+    }
     const int c = b;
     const int col8 = lane & 15, gcol = c * 128 + col8 * 8;
     const int sub_row = (wave & 7) * 4 + (lane >> 4);
@@ -680,7 +694,14 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
       *reinterpret_cast<v4i*>(p.res_out + (size_t)sub_row * H + gcol) = out_res;
     }
   } else {
-    if (tid == 0) s_epoch = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+    if (tid == 0) {
+      const unsigned ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+      s_epoch = ep;
+      if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+        store_llc(p.ctl + 16, 0u);
+        store_llc(p.ctl + 0, ep + 1u);
+      }
+    }
 
     const int sb = b - NCH;
     const int q_size = p.num_q_heads * HEAD_DIM, k_size = p.num_kv_heads * HEAD_DIM;
@@ -885,12 +906,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_fast16_kernel(Params p
       if (!M_LE_8 && mt + 1 < n_mt) bar();
     }
   }
-  if (tid == 0) {
-    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
-      store_llc(p.ctl + 16, 0u);
-      store_llc(p.ctl + 0, s_epoch + 1u);
-    }
-  }
 }
 
 // =========================================================================
@@ -913,7 +928,14 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
   constexpr int RDY_STRIDE_U32 = 32;
   constexpr int SWA_CNT_BASE = 2 * NCH * RDY_STRIDE_U32;
 
-  if (tid == 0) *s_epoch_ptr = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+  if (tid == 0) {
+    const unsigned ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+    *s_epoch_ptr = ep;
+    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, ep + 1u);
+    }
+  }
   bar();
   const unsigned epoch = *s_epoch_ptr;
   const int par = (int)(epoch & 1u);
@@ -928,10 +950,13 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
   const int r_qh = swa_id / n_slots;
   const int r_row = swa_id - r_qh * n_slots;
   if constexpr (HAS_MOE) {
-    const int* ids = p.moe_ids + r_row * 8;
-    if (p.swa_bs == 1 && ids[0] == -1 &&
-        pruned_ids(*reinterpret_cast<const v4i*>(ids), *reinterpret_cast<const v4i*>(ids + 4))) {
-      if (tid < 64) reinterpret_cast<uint32_t*>(p.swa_out + (r_row * p.num_q_heads + r_qh) * V_DIM)[tid] = 0;
+    const auto r_ids = rsrc(p.moe_ids);
+    const v4i id0 = BLD(r_ids, (r_row * 8) * 4, A_SC1);
+    const v4i id1 = BLD(r_ids, (r_row * 8 + 4) * 4, A_SC1);
+    if (p.swa_bs == 1 && id0[0] == -1 && pruned_ids(id0, id1)) {
+      if (tid < 64) {
+        __builtin_amdgcn_raw_buffer_store_b32(0, rsrc(p.swa_out), ((r_row * p.num_q_heads + r_qh) * V_DIM + tid * 2) * 2, 0, A_SC1);
+      }
       return;
     }
   }
@@ -1338,7 +1363,7 @@ __device__ __forceinline__ void swa_stage_c_m8(const Params& p, unsigned* s_epoc
       const float deno_all = readlane_f(deno, 0);
       const float inv_d = (deno_all > 0.f) ? fast_rcpf(deno_all) : 0.f;
       const uint32_t pair_bf = f2bf(num0 * inv_d) | (f2bf(num1 * inv_d) << 16);
-      *reinterpret_cast<uint32_t*>(p.swa_out + ((size_t)r_row * p.num_q_heads + r_qh) * V_DIM + lane * 2) = pair_bf;
+      __builtin_amdgcn_raw_buffer_store_b32(pair_bf, rsrc(p.swa_out), (((size_t)r_row * p.num_q_heads + r_qh) * V_DIM + lane * 2) * 2, 0, A_SC1);
     }
     }
   }
@@ -1353,7 +1378,14 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
   constexpr int RDY_STRIDE_U32 = 32;
   constexpr int SWA_CNT_BASE = 2 * NCH * RDY_STRIDE_U32;
 
-  if (tid == 0) *s_epoch_ptr = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+  if (tid == 0) {
+    const unsigned ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+    *s_epoch_ptr = ep;
+    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, ep + 1u);
+    }
+  }
   bar();
   const unsigned epoch = *s_epoch_ptr;
   const int par = (int)(epoch & 1u);
@@ -1785,7 +1817,7 @@ __device__ __forceinline__ void swa_stage_c_m16(const Params& p, unsigned* s_epo
     const float deno_all = readlane_f(deno, 0);
     const float inv_d = (deno_all > 0.f) ? fast_rcpf(deno_all) : 0.f;
     const uint32_t pair_bf = f2bf(num0 * inv_d) | (f2bf(num1 * inv_d) << 16);
-    *reinterpret_cast<uint32_t*>(p.swa_out + ((size_t)r_row * p.num_q_heads + r_qh) * V_DIM + lane * 2) = pair_bf;
+    __builtin_amdgcn_raw_buffer_store_b32(pair_bf, rsrc(p.swa_out), (((size_t)r_row * p.num_q_heads + r_qh) * V_DIM + lane * 2) * 2, 0, A_SC1);
   }
   // ctl[0] advanced by zero-wbl2 LLC last-WG barrier in mimo_moear_qkv_swa_kernel
 }
@@ -1816,6 +1848,10 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
 
   if (b < NCH) {
     row_stage_a<SKIP_AR, HAS_MOE, M_LE_8, true>(p, &s_epoch);
+    if (threadIdx.x == 0 && inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, s_epoch + 1u);
+    }
   } else if (b >= NCH + stage_b_wgs) {
     if constexpr (M_LE_8) {
       swa_stage_c_m8<SKIP_AR, HAS_MOE, PRELOAD_KV, KV_FP8>(p, &s_epoch, sm.swa.ml[0], sm.swa.o[0], q_size, k_wgs, v_wgs, stage_b_wgs);
@@ -1831,7 +1867,14 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
   constexpr int CH_STRIDE = HALF_STRIDE * 2;
   constexpr int SWA_CNT_BASE = 2 * NCH * RDY_STRIDE_U32;
 
-  if (tid == 0) s_epoch = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+  if (tid == 0) {
+    const unsigned ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
+    s_epoch = ep;
+    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, ep + 1u);
+    }
+  }
   const int sb = b - NCH;
   int kind, head_idx, sub, n16_tile, is_rot = 0;
   if (sb < k_wgs) {
@@ -2030,12 +2073,6 @@ __global__ void __launch_bounds__(1024, 1) mimo_moear_qkv_swa_kernel(Params p) {
       if (tid == 0) __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rsrc(sb_rdy), sb * 128, 0, A_SC1);
     }
   }
-  }
-  if (threadIdx.x == 0) {
-    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)gridDim.x) {
-      store_llc(p.ctl + 16, 0u);
-      store_llc(p.ctl + 0, s_epoch + 1u);
-    }
   }
 }
 

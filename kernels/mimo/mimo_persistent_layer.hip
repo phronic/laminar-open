@@ -527,7 +527,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
   const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, b = blockIdx.x;
   const int lane16 = lane & 15, kg = lane >> 4;
   // Row zero owns group publication, even when the logical row count is zero.
-  const int rows = b < NTILE + p.M && p.valid_rows ? max(1, min(p.M, p.valid_rows[0])) : p.M;
+  const int rows = b < NTILE + p.M && p.valid_rows ? max(1, min(p.M, (int)BLD1(rsrc(p.valid_rows), 0, A_SC1))) : p.M;
 
   unsigned epoch;
   int par;
@@ -560,7 +560,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
 #pragma unroll
       for (int rb = 0; rb < 8; rb += 4) {
         const int rr = rb + r_in4 < rows ? rb + r_in4 : 0;
-        sm.prod.a_m8[wave][rb + r_in4][col8] = BLD(rx, (rr * KO + kb0 * 128 + col8 * 8) * 2, 0);
+        sm.prod.a_m8[wave][rb + r_in4][col8] = BLD(rx, (rr * KO + kb0 * 128 + col8 * 8) * 2, A_SC1);
       }
       asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
       const v4i a0 = sm.prod.a_m8[wave][row_c][kg + 0];
@@ -571,7 +571,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
 #pragma unroll
       for (int rb = 0; rb < 8; rb += 4) {
         const int rr = rb + r_in4 < rows ? rb + r_in4 : 0;
-        sm.prod.a_m8[wave][rb + r_in4][col8] = BLD(rx, (rr * KO + (kb0 + 1) * 128 + col8 * 8) * 2, 0);
+        sm.prod.a_m8[wave][rb + r_in4][col8] = BLD(rx, (rr * KO + (kb0 + 1) * 128 + col8 * 8) * 2, A_SC1);
       }
       v4f pd0 = {0.f, 0.f, 0.f, 0.f};
       pd0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(s01(a0), unpack_i8x4_bf16(w00.x), pd0, 0, 0, 0);
@@ -692,10 +692,10 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
     int vr_val = p.M;
     if (row == 0) {
       bias4 = *reinterpret_cast<const v4f*>(p.router_bias + lane * 4);
-      if (p.valid_rows) vr_val = p.valid_rows[0];
+      if (p.valid_rows) vr_val = (int)BLD1(rsrc(p.valid_rows), 0, A_SC1);
     }
     const int gcol = tid * 8;
-    const v4i res_pk = *reinterpret_cast<const v4i*>(p.resid + (size_t)row * H + gcol);
+    const v4i res_pk = BLD(rsrc(p.resid), (uint32_t)(((size_t)row * H + gcol) * 2), A_SC1);
     const v4i gam_pk = *reinterpret_cast<const v4i*>(p.gamma + gcol);
     bar();
 
@@ -746,7 +746,7 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
       BST1((int)epoch, rsrc(p.router_flags + (96 + par * 64 + wave * 8) * 16), (uint32_t)(row * 64), A_SC1);
     }
     // Deferred res_out + blk128 FP8-eo quant (SC1, hidden behind router GEMM!)
-    *reinterpret_cast<v4i*>(p.res_out + (size_t)row * H + gcol) = out_res;
+    __builtin_amdgcn_raw_buffer_store_b128(out_res, rsrc(p.res_out), (uint32_t)(((size_t)row * H + gcol) * 2), 0, A_SC1);
     {
       const int c_blk = tid >> 4, col8 = tid & 15;
       am = fmaxf(am, __shfl_xor(am, 1)); am = fmaxf(am, __shfl_xor(am, 2));
@@ -914,9 +914,18 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
   }
 
   // ==========================================================================
-  // PHASE 1 -> PHASE 2 GATE (ALL 608 WGs, 1x CU L1 invalidate!)
+  // PHASE 1 -> PHASE 2 GATE (ALL n_wgs WGs, 1x CU L1 invalidate!)
+  // Count all WGs into ctl[16] here (while waiting on Phase-1 P1_STR anyway,
+  // off the Phase-3 critical path!) so ctl[0] advances once all WGs have read
+  // it with ZERO exit atomic contention after DN!
   // ==========================================================================
   uint32_t* bank = p.pflags + par * PF_BANK_STRIDE;
+  if (tid == 0) {
+    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)n_wgs) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, epoch + 1u);
+    }
+  }
   if (b != NTILE) {
     if (tid == 0) {
       uint32_t* p1ptr = bank + PF_OFF_P1_STR + (b & 31) * 16;
@@ -1402,8 +1411,8 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
           const uint32_t ha = f2bf(accA * rwgt), ha_hi = __builtin_amdgcn_mov_dpp(ha, 0x0b1, 0xf, 0xf, true);
           const uint32_t hb = f2bf(accB * rwgt), hb_hi = __builtin_amdgcn_mov_dpp(hb, 0x0b1, 0xf, 0xf, true);
           if ((lane16 & 1) == 0) {
-            __builtin_amdgcn_raw_buffer_store_b32(ha | (ha_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + lane16) * 2), 0, 2);
-            __builtin_amdgcn_raw_buffer_store_b32(hb | (hb_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + 16 + lane16) * 2), 0, 2);
+            __builtin_amdgcn_raw_buffer_store_b32(ha | (ha_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + lane16) * 2), 0, A_W);
+            __builtin_amdgcn_raw_buffer_store_b32(hb | (hb_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + 16 + lane16) * 2), 0, A_W);
           }
         }
       } else if (cnt == 2) {
@@ -1450,10 +1459,10 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
           const uint32_t ha1 = f2bf(accA1 * rw1), ha1_hi = __builtin_amdgcn_mov_dpp(ha1, 0x0b1, 0xf, 0xf, true);
           const uint32_t hb1 = f2bf(accB1 * rw1), hb1_hi = __builtin_amdgcn_mov_dpp(hb1, 0x0b1, 0xf, 0xf, true);
           if ((lane16 & 1) == 0) {
-            __builtin_amdgcn_raw_buffer_store_b32(ha0 | (ha0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + lane16) * 2), 0, 2);
-            __builtin_amdgcn_raw_buffer_store_b32(hb0 | (hb0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + 16 + lane16) * 2), 0, 2);
-            __builtin_amdgcn_raw_buffer_store_b32(ha1 | (ha1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + lane16) * 2), 0, 2);
-            __builtin_amdgcn_raw_buffer_store_b32(hb1 | (hb1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + 16 + lane16) * 2), 0, 2);
+            __builtin_amdgcn_raw_buffer_store_b32(ha0 | (ha0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + lane16) * 2), 0, A_W);
+            __builtin_amdgcn_raw_buffer_store_b32(hb0 | (hb0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + 16 + lane16) * 2), 0, A_W);
+            __builtin_amdgcn_raw_buffer_store_b32(ha1 | (ha1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + lane16) * 2), 0, A_W);
+            __builtin_amdgcn_raw_buffer_store_b32(hb1 | (hb1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + 16 + lane16) * 2), 0, A_W);
           }
         }
       } else {
@@ -1512,8 +1521,8 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
           const uint32_t p01 = f2bf(acc0[2] * rwgt) | (f2bf(acc0[3] * rwgt) << 16);
           const uint32_t p10 = f2bf(acc1[0] * rwgt) | (f2bf(acc1[1] * rwgt) << 16);
           const uint32_t p11 = f2bf(acc1[2] * rwgt) | (f2bf(acc1[3] * rwgt) << 16);
-          __builtin_amdgcn_raw_buffer_store_b64((v2u){p00, p01}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2) * 16 + kg * 4) * 2), 0, 2);
-          __builtin_amdgcn_raw_buffer_store_b64((v2u){p10, p11}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2 + 1) * 16 + kg * 4) * 2), 0, 2);
+          __builtin_amdgcn_raw_buffer_store_b64((v2u){p00, p01}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2) * 16 + kg * 4) * 2), 0, A_W);
+          __builtin_amdgcn_raw_buffer_store_b64((v2u){p10, p11}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2 + 1) * 16 + kg * 4) * 2), 0, A_W);
         }
       }
       if (didx + n_wgs < total_dn) bar();
@@ -1525,12 +1534,6 @@ mimo_persistent_layer_m8_kernel(Params p, int n_wgs) {
   } else {
     run_dn_phase(std::false_type{});
   }
-  }
-  if (tid == 0) {
-    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)n_wgs) {
-      store_llc(p.ctl + 16, 0u);
-      store_llc(p.ctl + 0, epoch + 1u);
-    }
   }
 }
 
@@ -1576,7 +1579,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
   const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, b = blockIdx.x;
   const int lane16 = lane & 15, kg = lane >> 4;
   // Row zero owns group publication, even when the logical row count is zero.
-  const int rows = b < NTILE + p.M && p.valid_rows ? max(1, min(p.M, p.valid_rows[0])) : p.M;
+  const int rows = b < NTILE + p.M && p.valid_rows ? max(1, min(p.M, (int)BLD1(rsrc(p.valid_rows), 0, A_SC1))) : p.M;
 
   unsigned epoch;
   int par;
@@ -1606,8 +1609,8 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
       auto load64 = [&](int offset, v4i& lo, v4i& hi) {
         const int r0 = lane >> 3, cc = lane & 7;
         const int r1 = r0 + 8 < rows ? r0 + 8 : 0;
-        sm.prod.a[wave][r0][cc] = BLD(rx, ((r0 < rows ? r0 : 0) * KO + kb0 * 128 + offset + cc * 8) * 2, 0);
-        sm.prod.a[wave][r0 + 8][cc] = BLD(rx, (r1 * KO + kb0 * 128 + offset + cc * 8) * 2, 0);
+        sm.prod.a[wave][r0][cc] = BLD(rx, ((r0 < rows ? r0 : 0) * KO + kb0 * 128 + offset + cc * 8) * 2, A_SC1);
+        sm.prod.a[wave][r0 + 8][cc] = BLD(rx, (r1 * KO + kb0 * 128 + offset + cc * 8) * 2, A_SC1);
         __builtin_amdgcn_wave_barrier();
         lo = sm.prod.a[wave][row_c][kg]; hi = sm.prod.a[wave][row_c][kg + 4];
         __builtin_amdgcn_wave_barrier();
@@ -1726,10 +1729,10 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     int vr_val = p.M;
     if (row == 0) {
       bias4 = *reinterpret_cast<const v4f*>(p.router_bias + lane * 4);
-      if (p.valid_rows) vr_val = p.valid_rows[0];
+      if (p.valid_rows) vr_val = (int)BLD1(rsrc(p.valid_rows), 0, A_SC1);
     }
     const int gcol = tid * 8;
-    const v4i res_pk = *reinterpret_cast<const v4i*>(p.resid + (size_t)row * H + gcol);
+    const v4i res_pk = BLD(rsrc(p.resid), (uint32_t)(((size_t)row * H + gcol) * 2), A_SC1);
     const v4i gam_pk = *reinterpret_cast<const v4i*>(p.gamma + gcol);
     bar();
 
@@ -1778,7 +1781,7 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     if (tid == 0) {
       BST1((int)epoch, rsrc(p.router_flags + (96 + par * 16) * 16), (uint32_t)(row * 64), A_SC1);
     }
-    *reinterpret_cast<v4i*>(p.res_out + (size_t)row * H + gcol) = out_res;
+    __builtin_amdgcn_raw_buffer_store_b128(out_res, rsrc(p.res_out), (uint32_t)(((size_t)row * H + gcol) * 2), 0, A_SC1);
     {
       const int c_blk = tid >> 4, col8 = tid & 15;
       am = fmaxf(am, __shfl_xor(am, 1)); am = fmaxf(am, __shfl_xor(am, 2));
@@ -1940,8 +1943,14 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
     }
   }
 
-  // PHASE 1 -> PHASE 2 GATE
+  // PHASE 1 -> PHASE 2 GATE (advance ctl[0] via ctl[16] off the DN exit critical path!)
   uint32_t* bank = p.pflags + par * PF_BANK_STRIDE;
+  if (tid == 0) {
+    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)n_wgs) {
+      store_llc(p.ctl + 16, 0u);
+      store_llc(p.ctl + 0, epoch + 1u);
+    }
+  }
   if (b != NTILE) {
     if (tid == 0) {
       uint32_t* p1ptr = bank + PF_OFF_P1_STR + (b & 31) * 16;
@@ -2187,8 +2196,8 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
         const uint32_t ha = f2bf(accA * rwgt), ha_hi = __builtin_amdgcn_mov_dpp(ha, 0x0b1, 0xf, 0xf, true);
         const uint32_t hb = f2bf(accB * rwgt), hb_hi = __builtin_amdgcn_mov_dpp(hb, 0x0b1, 0xf, 0xf, true);
         if ((lane16 & 1) == 0) {
-          __builtin_amdgcn_raw_buffer_store_b32(ha | (ha_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + lane16) * 2), 0, 2);
-          __builtin_amdgcn_raw_buffer_store_b32(hb | (hb_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + 16 + lane16) * 2), 0, 2);
+          __builtin_amdgcn_raw_buffer_store_b32(ha | (ha_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + lane16) * 2), 0, A_W);
+          __builtin_amdgcn_raw_buffer_store_b32(hb | (hb_hi << 16), rdst, (uint32_t)(((size_t)slot0 * H + n32 * 32 + 16 + lane16) * 2), 0, A_W);
         }
       }
     } else if (cnt == 2) {
@@ -2224,10 +2233,10 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
         const uint32_t ha1 = f2bf(accA1 * rw1), ha1_hi = __builtin_amdgcn_mov_dpp(ha1, 0x0b1, 0xf, 0xf, true);
         const uint32_t hb1 = f2bf(accB1 * rw1), hb1_hi = __builtin_amdgcn_mov_dpp(hb1, 0x0b1, 0xf, 0xf, true);
         if ((lane16 & 1) == 0) {
-          __builtin_amdgcn_raw_buffer_store_b32(ha0 | (ha0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + lane16) * 2), 0, 2);
-          __builtin_amdgcn_raw_buffer_store_b32(hb0 | (hb0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + 16 + lane16) * 2), 0, 2);
-          __builtin_amdgcn_raw_buffer_store_b32(ha1 | (ha1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + lane16) * 2), 0, 2);
-          __builtin_amdgcn_raw_buffer_store_b32(hb1 | (hb1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + 16 + lane16) * 2), 0, 2);
+          __builtin_amdgcn_raw_buffer_store_b32(ha0 | (ha0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + lane16) * 2), 0, A_W);
+          __builtin_amdgcn_raw_buffer_store_b32(hb0 | (hb0_hi << 16), rdst, (uint32_t)(((size_t)sl0 * H + n32 * 32 + 16 + lane16) * 2), 0, A_W);
+          __builtin_amdgcn_raw_buffer_store_b32(ha1 | (ha1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + lane16) * 2), 0, A_W);
+          __builtin_amdgcn_raw_buffer_store_b32(hb1 | (hb1_hi << 16), rdst, (uint32_t)(((size_t)sl1 * H + n32 * 32 + 16 + lane16) * 2), 0, A_W);
         }
       }
     } else {
@@ -2274,18 +2283,12 @@ mimo_persistent_layer_m16_kernel(Params p, int n_wgs) {
         const uint32_t p01 = f2bf(acc0[2] * rwgt) | (f2bf(acc0[3] * rwgt) << 16);
         const uint32_t p10 = f2bf(acc1[0] * rwgt) | (f2bf(acc1[1] * rwgt) << 16);
         const uint32_t p11 = f2bf(acc1[2] * rwgt) | (f2bf(acc1[3] * rwgt) << 16);
-        __builtin_amdgcn_raw_buffer_store_b64((v2u){p00, p01}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2) * 16 + kg * 4) * 2), 0, 2);
-        __builtin_amdgcn_raw_buffer_store_b64((v2u){p10, p11}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2 + 1) * 16 + kg * 4) * 2), 0, 2);
+        __builtin_amdgcn_raw_buffer_store_b64((v2u){p00, p01}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2) * 16 + kg * 4) * 2), 0, A_W);
+        __builtin_amdgcn_raw_buffer_store_b64((v2u){p10, p11}, rdst, (uint32_t)(((size_t)my_slot * H + (n32 * 2 + 1) * 16 + kg * 4) * 2), 0, A_W);
       }
     }
     if (didx + n_wgs < total_dn) bar();
   }
-  }
-  if (tid == 0) {
-    if (inc_ret_llc(p.ctl + 16) + 1u == (unsigned)n_wgs) {
-      store_llc(p.ctl + 16, 0u);
-      store_llc(p.ctl + 0, epoch + 1u);
-    }
   }
 }
 

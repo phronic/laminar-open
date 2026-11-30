@@ -755,6 +755,12 @@ private:
         int32_t* final_drafts = nullptr;     // [4 * 64 * 7]
         float* ep_hist = nullptr;            // [4 * 64 * 4]
         uint64_t* hot_mask = nullptr;        // [4 * 64 * 4]
+        // Pinned host output buffers for Solo Express AQL bursts (zero pageable sync copies!)
+        int32_t* solo_step_cnt = nullptr;    // [1]
+        int32_t* solo_acc_hist = nullptr;    // [128]
+        int64_t* solo_out_hist = nullptr;    // [128 * 16]
+        int64_t* solo_draft_next = nullptr;  // [16]
+        int64_t* solo_draft_next_2 = nullptr;// [8]
     } pinned_batch_;
     // Persistent host-side mirror tracking what is currently resident in GPU slots [0..63]
     struct ResidentSlotMeta {
@@ -778,6 +784,7 @@ private:
     int solo_res_uploaded_slots_ = 0;
     int solo_res_expected_prefix_ = -1;
     int32_t solo_res_expected_last_tok_ = -1;
+    int solo_res_step_base_ = 0;
     bool bulk_phase_a_pending_ = false;
     int bulk_phase_a_lid_ = -1;
 

@@ -456,11 +456,21 @@ bool LaminarScheduler::step_once() {
         active_dec_count = static_cast<int>(decoding_.size());
         if (has_prefill) {
             int short_cnt = 0;
+            int batch_wave_cnt = 0;
             int pb_max_tok = std::clamp(cfg_.piggyback_max_tokens, 64, 2048);
             bool solo_greedy_dec = false;
+            bool fresh_wave_dec = false;
             if (active_dec_count == 1) {
                 auto dit = active_.find(decoding_[0]);
                 if (dit != active_.end() && dit->second.req->sampling.is_greedy()) solo_greedy_dec = true;
+            }
+            if (active_dec_count >= 1) {
+                int fresh_cnt = 0;
+                for (const auto& drid : decoding_) {
+                    auto dit = active_.find(drid);
+                    if (dit != active_.end() && dit->second.req->output_token_ids.size() <= 1) ++fresh_cnt;
+                }
+                fresh_wave_dec = (fresh_cnt == active_dec_count);
             }
             int pb_solo_cap = std::min(pb_max_tok, 512);
             int pb_rem_cap = solo_greedy_dec ? pb_solo_cap : ((active_dec_count >= 2) ? 4096 : std::max(pb_max_tok * 2, 2048));
@@ -472,22 +482,30 @@ bool LaminarScheduler::step_once() {
                 if (pr.prefill_layer_cursor == 0 && !it->second.cache_restore_pending &&
                     pr.multimodal.empty() && rem > 0) {
                     if (rem <= 512) ++short_cnt;
+                    if (rem >= 1024 && rem <= 3584) ++batch_wave_cnt;
                     // Exact same eligibility predicate as pb_items collection below so run_decode never livelocks!
                     if (rem <= pb_rem_cap && (!solo_greedy_dec || pr.prompt_len() <= pb_solo_cap)) {
                         has_piggyback_eligible_prefill = true;
                     }
                 }
             }
-            // Only interrupt decode for pure prefill_batch when piggybacking is disabled, ineligible,
-            // or a large burst (>=32 short prompts) should sweep in one fast prefill_batch into DP4+EP4!
+            // Coalesce simultaneous cold batch waves (e.g., 2..64 prompts of <=2.5K tokens arriving together
+            // before existing streams are established, or >=3 queued prompts) via fast 16K prefill_batch
+            // instead of serial 1-by-1 piggybacking. Established decoders receiving 1-2 arriving prompts
+            // stay on piggybacking / Mode 2 layer-sliced prefill for zero-freeze smoothness.
+            const bool cold_wave_burst =
+                (!has_decode && batch_wave_cnt >= 2) ||
+                (short_cnt >= 32) ||
+                (batch_wave_cnt >= 3) ||
+                (fresh_wave_dec && batch_wave_cnt >= 2);
             bool can_piggyback_now = cfg_.enable_piggyback && model_.supports_piggyback() &&
                                      has_decode && has_piggyback_eligible_prefill &&
-                                     short_cnt < 32 &&
+                                     !cold_wave_burst &&
                                      active_dec_count >= 1 &&
                                      active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64) &&
                                      !model_.is_bulk_slice_running();
             has_batchable_short_prefill = (!can_piggyback_now) &&
-                                          ((short_cnt >= 2) || (!has_decode && short_cnt >= 1));
+                                          (cold_wave_burst || (short_cnt >= 2) || (!has_decode && short_cnt >= 1));
         }
     }
     const bool phase_split_mode = spatial_enabled && dq_ctrl_.mode == DualQueueMode::SpatialPhaseSplit;
@@ -970,9 +988,9 @@ bool LaminarScheduler::step_once() {
     }
     // Run ONE bounded prefill chunk of the oldest prefilling request
     decode_turns_since_prefill_ = 0;
-    // Fast Batched Prefill Path: if 2+ short-prompt requests are waiting in prefilling_ with zero
-    // mid-layer checkpoint and zero pending CPU restore, prefill up to 64 of them (total tokens <= 4096)
-    // in ONE batched GPU forward sweep so concurrent bs=8/16/32/64 traffic enters decoding_ together!
+    // Fast Batched Prefill Path: if 2+ prompt requests (<=4K each, <=16K total) are waiting in
+    // prefilling_ with zero mid-layer checkpoint and zero pending CPU restore, prefill them in ONE
+    // batched 2-MB overlapped GPU forward sweep so concurrent bs=2..64 waves enter decoding_ together!
     {
         std::vector<std::shared_ptr<GenerationRequest>> batch_sp;
         std::vector<GenerationRequest*> batch_raw;
@@ -980,13 +998,17 @@ bool LaminarScheduler::step_once() {
         int sum_toks = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const int pf_batch_rem_cap =
+                (!has_decode || prefilling_.size() >= 3 || (prefilling_.size() >= 2 && has_batchable_short_prefill))
+                    ? 3584
+                    : 512;
             for (const auto& prid : prefilling_) {
                 auto it = active_.find(prid);
                 if (it == active_.end() || it->second.req->aborted.load()) continue;
                 auto& pr = *it->second.req;
                 int rem = pr.prompt_len() - pr.prefill_cursor;
                 if (pr.prefill_layer_cursor != 0 || it->second.cache_restore_pending ||
-                    !pr.multimodal.empty() || rem <= 0 || rem > 512) {
+                    !pr.multimodal.empty() || rem <= 0 || rem > pf_batch_rem_cap) {
                     break;
                 }
                 int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, 256);

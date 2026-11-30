@@ -14,7 +14,7 @@ OBJ      := $(BUILD)/obj
 CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Wno-unused-parameter -pthread -MMD -MP \
             -Iinclude -I/opt/rocm/include -I/usr/include/libpng16 -I/usr/include/x86_64-linux-gnu \
             -D__HIP_PLATFORM_AMD__=1
-HIPFLAGS := -O3 -shared -fPIC -std=c++17 --offload-arch=$(ARCH) \
+HIPFLAGS := -O3 -shared -fPIC -std=c++17 --offload-arch=$(ARCH) -munsafe-fp-atomics \
             -D__HIP_PLATFORM_AMD__=1 -DUSE_ROCM=1 -DHIP_ENABLE_WARP_SYNC_BUILTINS=1 -fno-gpu-rdc
 HIPOBJFLAGS := -O3 -std=c++17 --offload-arch=$(ARCH) -Iinclude -I/opt/rocm/include \
                -D__HIP_PLATFORM_AMD__=1 -DUSE_ROCM=1 -fPIC

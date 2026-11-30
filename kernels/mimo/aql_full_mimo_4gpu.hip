@@ -768,17 +768,18 @@ fluid_verify_advance_kernel(VerifyAdvanceArgs a) {
     }
     out_toks[num] = a.pred[num];
     int al = num + 1;
-    int step = a.step_counter[0];
+    const int step = a.step_counter[0];
+    const int slot = step & 127;
     int64_t old_len = a.prefix_lens[0];
     int64_t new_len = old_len + int64_t(al);
     if (new_len >= a.max_seq - 32) new_len = old_len;
     a.accept_lens[0] = al;
     a.bonus_tokens[0] = out_toks[num];
     a.new_seq_lens[0] = new_len;
-    a.out_accept_hist[step] = al;
+    a.out_accept_hist[slot] = al;
     for (int j = 0; j < al; ++j) {
         a.draft_ids[j] = out_toks[j];
-        a.out_history[step * 16 + j] = out_toks[j];
+        a.out_history[slot * 16 + j] = out_toks[j];
     }
     for (int j = 0; j < M_full; ++j) {
         if (j < al) {
