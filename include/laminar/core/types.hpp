@@ -2,6 +2,7 @@
 #pragma once
 
 #include "laminar/core/execution_contract.hpp"
+#include "laminar/core/grammar.hpp"
 #include "laminar/core/json.hpp"
 
 #include <atomic>
@@ -12,8 +13,8 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
-
 namespace laminar {
 
 enum class FinishReason {
@@ -41,23 +42,48 @@ enum class RequestState {
     Finished,
 };
 
+struct TopLogprobEntry {
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+};
+
+struct TokenLogprobInfo {
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+    std::vector<TopLogprobEntry> top_logprobs;
+};
+
 struct SamplingParams {
     float temperature = 0.7f;
     float top_p = 0.95f;
     int top_k = -1;
     float min_p = 0.0f;
     int max_tokens = 0;  // <= 0: default to remaining context window (max_cap - prompt_len)
+    int min_tokens = 0;  // Minimum generated tokens before EOS is allowed
+    int n = 1;           // Number of independent completion choices to generate
     float repetition_penalty = 1.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    std::vector<std::pair<int32_t, float>> logit_bias;  // Sparse (token_id, bias) additions
     std::vector<std::string> stop;
     std::vector<int32_t> stop_token_ids;
     std::optional<uint64_t> seed;
     bool ignore_eos = false;
     bool skip_special_tokens = true;
     bool enable_thinking = true;
+    bool parallel_tool_calls = true;
+    bool logprobs = false;
+    int top_logprobs = 0;     // 0..20 top alternative logprobs per generated token
+    bool echo = false;        // /v1/completions: echo prompt text in response
+    bool include_stop_str_in_output = false;
 
     bool is_greedy() const { return temperature <= 1e-5f || top_k == 1; }
+    bool has_penalties() const {
+        return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
+    bool has_special_sampling() const {
+        return has_penalties() || !logit_bias.empty() || logprobs || top_logprobs > 0 || min_tokens > 0;
+    }
 };
 
 struct ToolCallDelta {
@@ -120,6 +146,7 @@ struct PreparedInputs {
 struct EngineOutputDelta {
     std::string request_id;
     std::vector<int32_t> new_token_ids;
+    std::vector<TokenLogprobInfo> token_logprobs;
     std::string text;
     std::string reasoning_content;
     std::vector<ToolCallDelta> tool_calls;
@@ -145,14 +172,15 @@ struct EngineOutputDelta {
 ///   `used_spec_decode = true` (or legacy alias `used_aql_switch = true`), set `spec_steps_executed`
 ///   to the number of verify steps executed (`>= 1`), and populate `draft_next_tokens` (length `<= max_spec_block - 1`).
 struct StepOutput {
-    std::vector<int32_t> next_token_ids;    // Model -> Scheduler: newly generated/accepted token IDs
-    std::vector<float> logits;              // Model -> Scheduler (optional): host FP32 logits if host sampling used
-    int accepted_count = 1;                 // Model -> Scheduler: count of accepted tokens (= next_token_ids.size())
-    int spec_steps_executed = 0;            // Model -> Scheduler: verify steps executed (>0 for speculative decode)
-    std::vector<int32_t> draft_next_tokens; // Model -> Scheduler: next step's draft tokens (len <= max_spec_block - 1)
-    double step_ms = 0.0;                   // Model -> Scheduler: per-step GPU latency in ms (drives DualQueueController)
-    bool used_spec_decode = false;          // Model -> Scheduler: true when speculative verify ran (drives spec telemetry)
-    bool used_aql_switch = false;           // Legacy alias for `used_spec_decode` (either flag enables spec telemetry)
+    std::vector<int32_t> next_token_ids;          // Model -> Scheduler: newly generated/accepted token IDs
+    std::vector<TokenLogprobInfo> token_logprobs; // Model -> Scheduler: optional per-token logprobs (parallel to next_token_ids)
+    std::vector<float> logits;                    // Model -> Scheduler (optional): host FP32 logits if host sampling used
+    int accepted_count = 1;                       // Model -> Scheduler: count of accepted tokens (= next_token_ids.size())
+    int spec_steps_executed = 0;                  // Model -> Scheduler: verify steps executed (>0 for speculative decode)
+    std::vector<int32_t> draft_next_tokens;       // Model -> Scheduler: next step's draft tokens (len <= max_spec_block - 1)
+    double step_ms = 0.0;                         // Model -> Scheduler: per-step GPU latency in ms (drives DualQueueController)
+    bool used_spec_decode = false;                // Model -> Scheduler: true when speculative verify ran (drives spec telemetry)
+    bool used_aql_switch = false;                 // Legacy alias for `used_spec_decode` (either flag enables spec telemetry)
 };
 
 using DeltaCallback = std::function<void(const EngineOutputDelta& delta, bool done)>;
@@ -192,9 +220,12 @@ struct GenerationRequest {
     Json tools = Json::array();
     Json tool_choice = Json("auto");
     bool parse_chat = true;
+    std::shared_ptr<RequestGrammarMatcher> grammar_matcher;  // Optional per-request XGrammar matcher
     DeltaCallback on_delta;
 
-    // Runtime state managed across Scheduler & ModelPackage (see ownership contract above)
+    bool needs_slow_sampling() const {
+        return sampling.has_special_sampling() || (grammar_matcher != nullptr);
+    }
     RequestState state = RequestState::Waiting;
     std::vector<int32_t> kv_slot_ids;
     int prefill_cursor = 0;

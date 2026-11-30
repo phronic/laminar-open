@@ -5233,10 +5233,7 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
     if (!is_last_chunk) return {true, out};
 
     int32_t tok = 0;
-    const bool fast_greedy_head = (req.sampling.is_greedy() &&
-                                   req.sampling.repetition_penalty == 1.0f &&
-                                   req.sampling.presence_penalty == 0.0f &&
-                                   req.sampling.frequency_penalty == 0.0f);
+    const bool fast_greedy_head = (req.sampling.is_greedy() && !req.needs_slow_sampling());
     if (fast_greedy_head) {
         solo_res_synced_ = false;
         // 72us exact BF16 MFMA TP argmax head (eliminates ~5ms host logits D2H + rocBLAS!)
@@ -5264,12 +5261,19 @@ std::pair<bool, StepOutput> MiMoV2ModelPackage::prefill_chunk_sliced(
         tok = static_cast<int32_t>(pred64);
     } else {
         auto logits = compute_tp4_logits(1, M - 1, /*from_bulk=*/true, /*stream_sel=*/use_bulk_st ? 1 : 0);
-        tok = sample_next_token(logits.data(), vocab_size_, req.sampling, &req.prompt_token_ids);
+        SampleContext sctx{};
+        sctx.grammar = req.grammar_matcher.get();
+        sctx.eos_ids = &eos_ids_;
+        sctx.generated_so_far = 0;
+        if (req.sampling.logprobs || req.sampling.top_logprobs > 0) sctx.out_logprobs = &out.token_logprobs;
+        std::mt19937_64 seeded_rng;
+        std::mt19937_64* rng_ptr = nullptr;
+        if (req.sampling.seed.has_value()) { seeded_rng.seed(*req.sampling.seed); rng_ptr = &seeded_rng; }
+        tok = sample_next_token(logits.data(), vocab_size_, req.sampling, &req.prompt_token_ids, rng_ptr, &sctx);
         out.logits = std::move(logits);
     }
     out.next_token_ids = {tok};
     out.accepted_count = 1;
-    // Immediately generate initial DFlash draft tokens matching the solo/adaptive block size!
     const int init_blk = select_adaptive_block_size(1, cfg_.adaptive_spec, cfg_.spec_block_size, 0.0, req.sampling.is_greedy(), solo_m16_mode_);
     const int init_need = (init_blk > 8) ? 16 : init_blk;
     if (has_dflash_ && static_cast<int>(req.kv_slot_ids.size()) >= chunk_end + init_need) {
@@ -5378,12 +5382,12 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
 
     bool all_greedy = true;
     for (auto* r : reqs) {
-        if (!r->sampling.is_greedy() || r->sampling.repetition_penalty != 1.0f ||
-            r->sampling.presence_penalty != 0.0f || r->sampling.frequency_penalty != 0.0f) {
+        if (!r->sampling.is_greedy() || r->needs_slow_sampling()) {
             all_greedy = false; break;
         }
     }
     std::vector<int32_t> first_toks(B, 0);
+    std::vector<std::vector<TokenLogprobInfo>> first_lps(B);
     std::vector<int> new_prefs(B, 0);
     if (all_greedy && B <= 64) {
         std::vector<int32_t> h_sel(B);
@@ -5434,9 +5438,18 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
         for (int b = 0; b < B; ++b) new_prefs[b] = reqs[b]->prompt_len();
     } else {
         for (int b = 0; b < B; ++b) {
+            auto* req = reqs[b];
             auto logits = compute_tp4_logits(1, last_row_idx[b], /*from_bulk=*/true, /*stream_sel=*/0);
-            first_toks[b] = sample_next_token(logits.data(), vocab_size_, reqs[b]->sampling, &reqs[b]->prompt_token_ids);
-            new_prefs[b] = reqs[b]->prompt_len();
+            SampleContext sctx{};
+            sctx.grammar = req->grammar_matcher.get();
+            sctx.eos_ids = &eos_ids_;
+            sctx.generated_so_far = 0;
+            if (req->sampling.logprobs || req->sampling.top_logprobs > 0) sctx.out_logprobs = &first_lps[b];
+            std::mt19937_64 seeded_rng;
+            std::mt19937_64* rng_ptr = nullptr;
+            if (req->sampling.seed.has_value()) { seeded_rng.seed(*req->sampling.seed); rng_ptr = &seeded_rng; }
+            first_toks[b] = sample_next_token(logits.data(), vocab_size_, req->sampling, &req->prompt_token_ids, rng_ptr, &sctx);
+            new_prefs[b] = req->prompt_len();
         }
     }
     std::vector<std::vector<int32_t>> drafts;
@@ -5509,6 +5522,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
     for (int b = 0; b < B; ++b) {
         StepOutput so;
         so.next_token_ids = {first_toks[b]};
+        so.token_logprobs = std::move(first_lps[b]);
         so.accepted_count = 1;
         so.step_ms = ms;
         if (b < static_cast<int>(drafts.size()) && !drafts[b].empty()) {
@@ -6505,9 +6519,7 @@ bool MiMoV2ModelPackage::supports_gpu_resident_batch(const std::vector<Generatio
     if (!use_dp4 && B > 64) return false;
     if (!use_dp4 && choose_batch_block_size(reqs) > 8) return false;
     for (auto* req : reqs) {
-        if (req->sampling.repetition_penalty != 1.0f ||
-            req->sampling.presence_penalty != 0.0f ||
-            req->sampling.frequency_penalty != 0.0f) {
+        if (req->needs_slow_sampling()) {
             return false;
         }
         int pref = req->total_len() - 1;
@@ -8762,14 +8774,11 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     bool all_greedy_no_pen = true;
     bool any_penalties = false;
     for (auto* req : reqs) {
-        const bool has_pen = (req->sampling.repetition_penalty != 1.0f ||
-                              req->sampling.presence_penalty != 0.0f ||
-                              req->sampling.frequency_penalty != 0.0f);
-        if (has_pen) any_penalties = true;
-        if (!req->sampling.is_greedy() || has_pen) all_greedy_no_pen = false;
+        const bool has_slow = req->needs_slow_sampling();
+        if (has_slow) any_penalties = true;
+        if (!req->sampling.is_greedy() || has_slow) all_greedy_no_pen = false;
     }
     const int head_mode = all_greedy_no_pen ? 1 : (!any_penalties ? 2 : 0);
-
     std::array<std::vector<std::array<int32_t, 7>>, kMaxGpus> rank_draft_cands;
     for (int r = 0; r < tp_size_; ++r) {
         const int Br = static_cast<int>(rank_reqs[r].size());
@@ -8865,18 +8874,19 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     auto t_ver0 = std::chrono::steady_clock::now();
     capture_or_launch_dp4_verify_graph(B_local_pad, head_mode);
     std::array<std::vector<std::vector<int32_t>>, kMaxGpus> rank_accepted;
+    std::array<std::vector<std::vector<TokenLogprobInfo>>, kMaxGpus> rank_logprobs;
     std::array<std::vector<int32_t>, kMaxGpus> rank_bonus;
     std::array<std::vector<int>, kMaxGpus> rank_new_prefs;
     std::array<std::vector<int64_t>, kMaxGpus> rank_ctx_pos, rank_ctx_loc;
     for (int r = 0; r < tp_size_; ++r) {
         const int Br = static_cast<int>(rank_reqs[r].size());
         rank_accepted[r].resize(Br);
+        rank_logprobs[r].resize(Br);
         rank_bonus[r].assign(Br, 0);
         rank_new_prefs[r].assign(Br, 0);
         rank_ctx_pos[r].assign(M_local, 0);
         rank_ctx_loc[r].assign(M_local, -1);
     }
-
     if (head_mode == 1) {
         std::array<std::vector<int32_t>, kMaxGpus> preds;
         for (int r = 0; r < tp_size_; ++r) {
@@ -9067,10 +9077,15 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
                 std::vector<int32_t> past = req->prompt_token_ids;
                 past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
                 const float* block_logits = logits.data() + static_cast<size_t>(b * 8) * vocab_size_;
+                SampleContext sctx{};
+                sctx.grammar = req->grammar_matcher.get();
+                sctx.eos_ids = &eos_ids_;
+                sctx.generated_so_far = static_cast<int>(req->output_token_ids.size());
+                if (req->sampling.logprobs || req->sampling.top_logprobs > 0) sctx.out_logprobs = &rank_logprobs[r][b];
                 auto acc = verify_and_sample_spec_block(
                     block_logits, 8, vocab_size_,
                     (req->pending_draft_tokens.size() >= 7) ? rank_draft_cands[r][b].data() : nullptr,
-                    req->sampling, &past);
+                    req->sampling, &past, nullptr, &sctx);
                 int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
                 int pref = req->total_len() - 1;
                 rank_bonus[r][b] = acc.back();
@@ -9118,6 +9133,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         for (int b = 0; b < Br; ++b) {
             StepOutput so;
             so.next_token_ids = std::move(rank_accepted[r][b]);
+            so.token_logprobs = std::move(rank_logprobs[r][b]);
             so.accepted_count = static_cast<int>(so.next_token_ids.size());
             so.spec_steps_executed = 1;
             so.draft_next_tokens = std::move(next_drafts[r][b]);
@@ -9147,7 +9163,17 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     if (supports_gpu_resident_batch(reqs)) {
         return spec_decode_batch_burst(reqs, 1);
     }
-    if (B > 64) return decode_step(reqs);
+    if (B > 64) {
+        std::unordered_map<std::string, StepOutput> merged;
+        merged.reserve(static_cast<size_t>(B));
+        for (int b0 = 0; b0 < B; b0 += 64) {
+            int b1 = std::min(B, b0 + 64);
+            std::vector<GenerationRequest*> sub(reqs.begin() + b0, reqs.begin() + b1);
+            auto part = spec_decode_batch(sub);
+            for (auto& [k, v] : part) merged.emplace(k, std::move(v));
+        }
+        return merged;
+    }
     sync_bulk_slice();
     ensure_kv_on_tp4_batch(reqs);
     ++tp4_batch_steps_total_;
@@ -9240,11 +9266,9 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     bool all_greedy_no_pen = true;
     bool any_penalties = false;
     for (auto* req : reqs) {
-        const bool has_pen = (req->sampling.repetition_penalty != 1.0f ||
-                              req->sampling.presence_penalty != 0.0f ||
-                              req->sampling.frequency_penalty != 0.0f);
-        if (has_pen) any_penalties = true;
-        if (!req->sampling.is_greedy() || has_pen) all_greedy_no_pen = false;
+        const bool has_slow = req->needs_slow_sampling();
+        if (has_slow) any_penalties = true;
+        if (!req->sampling.is_greedy() || has_slow) all_greedy_no_pen = false;
     }
     std::vector<float> h_inv_t;
     std::vector<int32_t> h_dtoks;
@@ -9290,6 +9314,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     const int head_mode = all_greedy_no_pen ? 1 : (!any_penalties ? 2 : 0);
     capture_or_launch_verify_graph(B_pad, W, head_mode);
     std::vector<std::vector<int32_t>> all_accepted(B);
+    std::vector<std::vector<TokenLogprobInfo>> all_logprobs(B);
     std::vector<int32_t> bonus_tokens(B, 0);
     std::vector<int> new_prefix_lens(B, 0);
     std::vector<int64_t> ctx_pos_masked(M, 0);
@@ -9506,10 +9531,15 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
             std::vector<int32_t> past = req->prompt_token_ids;
             past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
             const float* block_logits = logits_all.data() + static_cast<size_t>(b * W) * vocab_size_;
+            SampleContext sctx{};
+            sctx.grammar = req->grammar_matcher.get();
+            sctx.eos_ids = &eos_ids_;
+            sctx.generated_so_far = static_cast<int>(req->output_token_ids.size());
+            if (req->sampling.logprobs || req->sampling.top_logprobs > 0) sctx.out_logprobs = &all_logprobs[b];
             auto acc = verify_and_sample_spec_block(
                 block_logits, W, vocab_size_,
                 (req_has_draft[b] != 0) ? draft_cands[b].data() : nullptr,
-                req->sampling, &past);
+                req->sampling, &past, nullptr, &sctx);
             int al = std::clamp(static_cast<int>(acc.size()), 1, W);
             int pref = req->total_len() - 1;
             bonus_tokens[b] = acc.back();
@@ -9521,7 +9551,6 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
             all_accepted[b] = std::move(acc);
         }
     }
-
     // Update live rolling acceptance EMA per request & batch (alpha = 0.2) for adaptive K(B)
     double step_acc_sum = 0.0;
     for (int b = 0; b < B; ++b) {
@@ -9570,6 +9599,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         reqs[b]->tp4_kv_valid_len = std::max(reqs[b]->tp4_kv_valid_len, new_prefix_lens[b]);
         StepOutput so;
         so.next_token_ids = std::move(all_accepted[b]);
+        so.token_logprobs = std::move(all_logprobs[b]);
         so.accepted_count = static_cast<int>(so.next_token_ids.size());
         so.spec_steps_executed = 1;
         so.draft_next_tokens = std::move(next_drafts[b]);
@@ -9741,11 +9771,9 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
     bool all_greedy_no_pen = true;
     bool any_penalties = false;
     auto check_sampling = [&](GenerationRequest* req) {
-        const bool has_pen = (req->sampling.repetition_penalty != 1.0f ||
-                              req->sampling.presence_penalty != 0.0f ||
-                              req->sampling.frequency_penalty != 0.0f);
-        if (has_pen) any_penalties = true;
-        if (!req->sampling.is_greedy() || has_pen) all_greedy_no_pen = false;
+        const bool has_slow = req->needs_slow_sampling();
+        if (has_slow) any_penalties = true;
+        if (!req->sampling.is_greedy() || has_slow) all_greedy_no_pen = false;
     };
     for (auto* req : decode_reqs) check_sampling(req);
     for (const auto& item : prefill_items) {
@@ -10063,10 +10091,12 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
     const int M_head = M_dec + N_pf_head;
 
     std::vector<std::vector<int32_t>> dec_accepted(B_dec);
+    std::vector<std::vector<TokenLogprobInfo>> dec_logprobs(B_dec);
     std::vector<int32_t> draft_bonus_toks;
     std::vector<int> draft_new_prefs;
     std::vector<GenerationRequest*> draft_reqs;
     std::vector<int32_t> pf_first_tok(B_pf, -1);
+    std::vector<std::vector<TokenLogprobInfo>> pf_first_lps(B_pf);
     std::vector<int64_t> ctx_pos_masked(M_tot, 0);
     std::vector<int64_t> ctx_loc_masked(M_tot, -1);
     // All prefill tokens scatter into DFlash ctx KV!
@@ -10344,10 +10374,15 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
             auto* req = decode_reqs[b];
             std::vector<int32_t> past = req->prompt_token_ids;
             past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
+            SampleContext sctx{};
+            sctx.grammar = req->grammar_matcher.get();
+            sctx.eos_ids = &eos_ids_;
+            sctx.generated_so_far = static_cast<int>(req->output_token_ids.size());
+            if (req->sampling.logprobs || req->sampling.top_logprobs > 0) sctx.out_logprobs = &dec_logprobs[b];
             auto acc = verify_and_sample_spec_block(
                 logits_all.data() + static_cast<size_t>(b * 8) * vocab_size_, 8, vocab_size_,
                 (req->pending_draft_tokens.size() == 7) ? draft_cands[b].data() : nullptr,
-                req->sampling, &past);
+                req->sampling, &past, nullptr, &sctx);
             int al = std::clamp(static_cast<int>(acc.size()), 1, 8);
             int pref = req->total_len() - 1;
             draft_reqs.push_back(req);
@@ -10361,9 +10396,15 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
         }
         for (int k = 0; k < N_pf_head; ++k) {
             int p = pf_last_indices[k];
+            auto* req = prefill_items[p].req;
+            SampleContext sctx{};
+            sctx.grammar = req->grammar_matcher.get();
+            sctx.eos_ids = &eos_ids_;
+            sctx.generated_so_far = 0;
+            if (req->sampling.logprobs || req->sampling.top_logprobs > 0) sctx.out_logprobs = &pf_first_lps[p];
             pf_first_tok[p] = sample_next_token(
                 logits_all.data() + static_cast<size_t>(M_dec + k) * vocab_size_,
-                vocab_size_, prefill_items[p].req->sampling, &prefill_items[p].req->prompt_token_ids);
+                vocab_size_, req->sampling, &req->prompt_token_ids, nullptr, &sctx);
         }
     }
 
@@ -10407,6 +10448,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
             std::max(decode_reqs[b]->tp4_kv_valid_len, decode_reqs[b]->total_len() - 1 + static_cast<int>(dec_accepted[b].size()));
         StepOutput so;
         so.next_token_ids = std::move(dec_accepted[b]);
+        so.token_logprobs = std::move(dec_logprobs[b]);
         so.accepted_count = static_cast<int>(so.next_token_ids.size());
         so.spec_steps_executed = 1;
         if (b < static_cast<int>(next_drafts.size()) && next_drafts[b].size() == 7) {
@@ -10423,6 +10465,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
         so.step_ms = ms;
         if (it.is_last_chunk) {
             so.next_token_ids = {pf_first_tok[p]};
+            so.token_logprobs = std::move(pf_first_lps[p]);
             so.accepted_count = 1;
             int di = pf_draft_idx[p];
             if (di >= 0 && di < static_cast<int>(next_drafts.size()) && next_drafts[di].size() == 7) {
@@ -10435,11 +10478,24 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
 }
 std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
     const std::vector<GenerationRequest*>& reqs) {
+    int B = static_cast<int>(reqs.size());
+    if (B <= 0) return {};
+    // Chunk >64 safely so TP4 fused buffers (sized for B<=64) never overflow under high concurrency!
+    if (B > 64) {
+        std::unordered_map<std::string, StepOutput> merged;
+        merged.reserve(static_cast<size_t>(B));
+        for (int b0 = 0; b0 < B; b0 += 64) {
+            int b1 = std::min(B, b0 + 64);
+            std::vector<GenerationRequest*> sub(reqs.begin() + b0, reqs.begin() + b1);
+            auto part = decode_step(sub);
+            for (auto& [k, v] : part) merged.emplace(k, std::move(v));
+        }
+        return merged;
+    }
     sync_bulk_slice();
     solo_res_synced_ = false;
     ensure_kv_on_tp4_batch(reqs);
     auto t0 = std::chrono::steady_clock::now();
-    int B = static_cast<int>(reqs.size());
 
     std::vector<int64_t> h_tids(B), h_pos(B), h_loc(B), h_swa_loc(B);
     std::vector<int32_t> h_loc32(B), h_swa_loc32(B);
@@ -10505,9 +10561,14 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::decode_step(
         req->tp4_kv_valid_len = std::max(req->tp4_kv_valid_len, req->total_len());
         std::vector<int32_t> past = req->prompt_token_ids;
         past.insert(past.end(), req->output_token_ids.begin(), req->output_token_ids.end());
-        int32_t tok = sample_next_token(logits_all.data() + static_cast<size_t>(i) * vocab_size_,
-                                        vocab_size_, req->sampling, &past);
         StepOutput so;
+        SampleContext sctx{};
+        sctx.grammar = req->grammar_matcher.get();
+        sctx.eos_ids = &eos_ids_;
+        sctx.generated_so_far = static_cast<int>(req->output_token_ids.size());
+        if (req->sampling.logprobs || req->sampling.top_logprobs > 0) sctx.out_logprobs = &so.token_logprobs;
+        int32_t tok = sample_next_token(logits_all.data() + static_cast<size_t>(i) * vocab_size_,
+                                        vocab_size_, req->sampling, &past, nullptr, &sctx);
         so.next_token_ids = {tok};
         so.accepted_count = 1;
         so.step_ms = ms;

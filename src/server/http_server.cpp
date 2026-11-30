@@ -274,6 +274,24 @@ SamplingParams parse_sampling_params(const Json& body) {
         if (mt < 1) throw std::invalid_argument("`max_tokens` must be >= 1");
         sp.max_tokens = static_cast<int>(std::min<int64_t>(mt, 1048576));
     }
+    if (body.contains("min_tokens") && !body.at("min_tokens").is_null()) {
+        if (!body.at("min_tokens").is_number()) {
+            throw std::invalid_argument("`min_tokens` must be an integer");
+        }
+        int64_t mnt = body.at("min_tokens").as_int(0);
+        if (mnt < 0) throw std::invalid_argument("`min_tokens` must be >= 0");
+        sp.min_tokens = static_cast<int>(std::min<int64_t>(mnt, 1048576));
+    }
+    if (body.contains("n") && !body.at("n").is_null()) {
+        if (!body.at("n").is_number()) {
+            throw std::invalid_argument("`n` must be an integer");
+        }
+        int64_t nv = body.at("n").as_int(1);
+        if (nv < 1 || nv > 64) {
+            throw std::invalid_argument("`n` must be in [1, 64]");
+        }
+        sp.n = static_cast<int>(nv);
+    }
     if (body.contains("repetition_penalty") && !body.at("repetition_penalty").is_null()) {
         double rp = body.at("repetition_penalty").as_double(1.0);
         if (!std::isfinite(rp) || rp <= 0.0) {
@@ -282,10 +300,69 @@ SamplingParams parse_sampling_params(const Json& body) {
         sp.repetition_penalty = static_cast<float>(rp);
     }
     if (body.contains("presence_penalty") && !body.at("presence_penalty").is_null()) {
-        sp.presence_penalty = static_cast<float>(body.at("presence_penalty").as_double(0.0));
+        double pp = body.at("presence_penalty").as_double(0.0);
+        if (!std::isfinite(pp) || pp < -2.0 || pp > 2.0) {
+            throw std::invalid_argument("`presence_penalty` must be in [-2, 2]");
+        }
+        sp.presence_penalty = static_cast<float>(pp);
     }
     if (body.contains("frequency_penalty") && !body.at("frequency_penalty").is_null()) {
-        sp.frequency_penalty = static_cast<float>(body.at("frequency_penalty").as_double(0.0));
+        double fp = body.at("frequency_penalty").as_double(0.0);
+        if (!std::isfinite(fp) || fp < -2.0 || fp > 2.0) {
+            throw std::invalid_argument("`frequency_penalty` must be in [-2, 2]");
+        }
+        sp.frequency_penalty = static_cast<float>(fp);
+    }
+    if (body.contains("logit_bias") && !body.at("logit_bias").is_null()) {
+        if (!body.at("logit_bias").is_object()) {
+            throw std::invalid_argument("`logit_bias` must be an object mapping token IDs to biases");
+        }
+        for (const auto& [k, v] : body.at("logit_bias").as_object()) {
+            if (!v.is_number()) throw std::invalid_argument("`logit_bias` values must be numbers");
+            char* endp = nullptr;
+            long long tid = std::strtoll(k.c_str(), &endp, 10);
+            if (k.empty() || endp != k.c_str() + k.size() || tid < 0) {
+                throw std::invalid_argument("`logit_bias` keys must be non-negative integer token IDs");
+            }
+            double bv = v.as_double(0.0);
+            if (!std::isfinite(bv) || bv < -100.0 || bv > 100.0) {
+                throw std::invalid_argument("`logit_bias` values must be in [-100, 100]");
+            }
+            sp.logit_bias.emplace_back(static_cast<int32_t>(tid), static_cast<float>(bv));
+        }
+    }
+    if (body.contains("logprobs") && !body.at("logprobs").is_null()) {
+        const Json& lp = body.at("logprobs");
+        if (lp.is_bool()) {
+            sp.logprobs = lp.as_bool(false);
+        } else if (lp.is_number()) {
+            int64_t lv = lp.as_int(0);
+            if (lv < 0 || lv > 20) throw std::invalid_argument("`logprobs` integer must be in [0, 20]");
+            sp.logprobs = (lv > 0);
+            sp.top_logprobs = static_cast<int>(lv);
+        } else {
+            throw std::invalid_argument("`logprobs` must be a boolean or integer");
+        }
+    }
+    if (body.contains("top_logprobs") && !body.at("top_logprobs").is_null()) {
+        if (!body.at("top_logprobs").is_number()) {
+            throw std::invalid_argument("`top_logprobs` must be an integer");
+        }
+        int64_t tlp = body.at("top_logprobs").as_int(0);
+        if (tlp < 0 || tlp > 20) {
+            throw std::invalid_argument("`top_logprobs` must be in [0, 20]");
+        }
+        sp.top_logprobs = static_cast<int>(tlp);
+        if (tlp > 0) sp.logprobs = true;
+    }
+    if (body.contains("echo") && body.at("echo").is_bool()) {
+        sp.echo = body.at("echo").as_bool(false);
+    }
+    if (body.contains("include_stop_str_in_output") && body.at("include_stop_str_in_output").is_bool()) {
+        sp.include_stop_str_in_output = body.at("include_stop_str_in_output").as_bool(false);
+    }
+    if (body.contains("parallel_tool_calls") && body.at("parallel_tool_calls").is_bool()) {
+        sp.parallel_tool_calls = body.at("parallel_tool_calls").as_bool(true);
     }
     if (body.contains("ignore_eos") && body.at("ignore_eos").is_bool()) {
         sp.ignore_eos = body.at("ignore_eos").as_bool(false);
@@ -318,6 +395,12 @@ SamplingParams parse_sampling_params(const Json& body) {
             sp.stop_token_ids.push_back(static_cast<int32_t>(s.as_int()));
         }
     }
+    if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
+        std::string eff = lower_str(body.at("reasoning_effort").as_string());
+        if (eff == "none" || eff == "off") sp.enable_thinking = false;
+        else if (eff == "low" || eff == "medium" || eff == "high" || eff == "max") sp.enable_thinking = true;
+        else throw std::invalid_argument("Unsupported `reasoning_effort`: '" + eff + "'");
+    }
     if (body.contains("enable_thinking") && body.at("enable_thinking").is_bool()) {
         sp.enable_thinking = body.at("enable_thinking").as_bool(true);
     } else if (body.contains("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()) {
@@ -329,11 +412,208 @@ SamplingParams parse_sampling_params(const Json& body) {
     return sp;
 }
 
+/// Parse OpenAI `response_format`, `guided_json`, `guided_regex`/`regex`, `guided_choice`,
+/// `guided_grammar`/`ebnf`, `structural_tag`, and grammar-enforced `tool_choice` into a
+/// unified `GrammarConstraintSpec`. Throws `std::invalid_argument` on invalid inputs (-> HTTP 400).
+GrammarConstraintSpec parse_grammar_constraint(
+    const Json& body,
+    const Json& tools,
+    const Json& tool_choice,
+    const std::string& tool_parser_name,
+    const SamplingParams& sp,
+    bool is_chat,
+    bool has_reasoning_parser) {
+    GrammarConstraintSpec spec;
+    const bool wrap_think = is_chat && has_reasoning_parser && sp.enable_thinking;
+
+    // 1. OpenAI `response_format`
+    if (body.contains("response_format") && !body.at("response_format").is_null()) {
+        const Json& rf = body.at("response_format");
+        if (!rf.is_object() || !rf.contains("type") || !rf.at("type").is_string()) {
+            throw std::invalid_argument("`response_format` must be an object with string `type`");
+        }
+        const std::string& rtype = rf.at("type").as_string();
+        if (rtype == "text") {
+            // Unconstrained text
+        } else if (rtype == "json_object") {
+            spec.kind = GrammarConstraintSpec::Kind::JsonObject;
+            spec.allow_thinking_prefix = wrap_think;
+        } else if (rtype == "json_schema") {
+            if (!rf.contains("json_schema") || !rf.at("json_schema").is_object()) {
+                throw std::invalid_argument("`response_format.json_schema` must be an object");
+            }
+            const Json& js = rf.at("json_schema");
+            if (!js.contains("schema") || js.at("schema").is_null()) {
+                throw std::invalid_argument("`response_format.json_schema.schema` is required");
+            }
+            const Json& schema_val = js.at("schema");
+            std::string schema_str;
+            if (schema_val.is_string()) {
+                Json parsed = Json::parse(schema_val.as_string());
+                GrammarEngine::validate_json_schema(parsed);
+                schema_str = parsed.dump();
+            } else if (schema_val.is_object() || schema_val.is_bool()) {
+                GrammarEngine::validate_json_schema(schema_val);
+                schema_str = schema_val.dump();
+            } else {
+                throw std::invalid_argument("`response_format.json_schema.schema` must be a JSON object or JSON string");
+            }
+            spec.kind = GrammarConstraintSpec::Kind::JsonSchema;
+            spec.payload = std::move(schema_str);
+            spec.strict_mode = js.contains("strict") && js.at("strict").is_bool() ? js.at("strict").as_bool(true) : true;
+            spec.allow_thinking_prefix = wrap_think;
+        } else if (rtype == "structural_tag") {
+            spec.kind = GrammarConstraintSpec::Kind::StructuralTag;
+            spec.payload = rf.dump();
+        } else {
+            throw std::invalid_argument("Unsupported `response_format.type`: '" + rtype +
+                                        "' (expected text|json_object|json_schema|structural_tag)");
+        }
+    }
+
+    // 2. SGLang / vLLM guided decoding extensions (`guided_json`, `guided_regex`/`regex`, `guided_choice`, `guided_grammar`/`ebnf`)
+    if (!spec.active() && body.contains("guided_json") && !body.at("guided_json").is_null()) {
+        const Json& gj = body.at("guided_json");
+        Json parsed = gj.is_string() ? Json::parse(gj.as_string()) : gj;
+        GrammarEngine::validate_json_schema(parsed);
+        spec.kind = GrammarConstraintSpec::Kind::JsonSchema;
+        spec.payload = parsed.dump();
+        spec.allow_thinking_prefix = wrap_think;
+    }
+    if (!spec.active() && body.contains("json_schema") && !body.at("json_schema").is_null()) {
+        const Json& gj = body.at("json_schema");
+        Json parsed = gj.is_string() ? Json::parse(gj.as_string()) : gj;
+        GrammarEngine::validate_json_schema(parsed);
+        spec.kind = GrammarConstraintSpec::Kind::JsonSchema;
+        spec.payload = parsed.dump();
+        spec.allow_thinking_prefix = wrap_think;
+    }
+    if (!spec.active()) {
+        const char* rx_key = body.contains("guided_regex") ? "guided_regex" : (body.contains("regex") ? "regex" : nullptr);
+        if (rx_key && !body.at(rx_key).is_null()) {
+            if (!body.at(rx_key).is_string() || body.at(rx_key).as_string().empty()) {
+                throw std::invalid_argument(std::string("`") + rx_key + "` must be a non-empty string");
+            }
+            spec.kind = GrammarConstraintSpec::Kind::Regex;
+            spec.payload = body.at(rx_key).as_string();
+            spec.allow_thinking_prefix = wrap_think;
+        }
+    }
+    if (!spec.active() && body.contains("guided_choice") && !body.at("guided_choice").is_null()) {
+        const Json& gc = body.at("guided_choice");
+        if (!gc.is_array() || gc.empty()) {
+            throw std::invalid_argument("`guided_choice` must be a non-empty array of strings");
+        }
+        spec.kind = GrammarConstraintSpec::Kind::Choice;
+        for (const auto& item : gc.as_array()) {
+            if (!item.is_string()) throw std::invalid_argument("`guided_choice` elements must be strings");
+            spec.choices.push_back(item.as_string());
+        }
+        spec.allow_thinking_prefix = wrap_think;
+    }
+    if (!spec.active()) {
+        const char* eb_key = body.contains("guided_grammar") ? "guided_grammar"
+                             : (body.contains("ebnf") ? "ebnf" : nullptr);
+        if (eb_key && !body.at(eb_key).is_null()) {
+            if (!body.at(eb_key).is_string() || body.at(eb_key).as_string().empty()) {
+                throw std::invalid_argument(std::string("`") + eb_key + "` must be a non-empty string");
+            }
+            spec.kind = GrammarConstraintSpec::Kind::Ebnf;
+            spec.payload = body.at(eb_key).as_string();
+            spec.allow_thinking_prefix = wrap_think;
+        }
+    }
+    if (!spec.active() && body.contains("structural_tag") && !body.at("structural_tag").is_null()) {
+        const Json& st = body.at("structural_tag");
+        spec.kind = GrammarConstraintSpec::Kind::StructuralTag;
+        spec.payload = st.is_string() ? st.as_string() : st.dump();
+    }
+
+    // 3. Grammar-enforced `tool_choice` (`"required"` or named function object)
+    if (!spec.active() && is_chat && tools.is_array() && !tools.empty()) {
+        spec = GrammarEngine::build_tool_choice_constraint(
+            tools, tool_choice, tool_parser_name, sp.parallel_tool_calls, wrap_think);
+    }
+    return spec;
+}
+
+Json token_bytes_json_array(const std::string& raw) {
+    Json arr = Json::array();
+    for (unsigned char c : raw) arr.push_back(static_cast<int64_t>(c));
+    return arr;
+}
+
+Json make_chat_logprobs_json(const std::vector<TokenLogprobInfo>& lps, const ModelPackage& model) {
+    Json content = Json::array();
+    for (const auto& lp : lps) {
+        std::string tok_str = model.token_bytes(lp.token_id);
+        Json item = Json::object();
+        item["token"] = tok_str;
+        item["logprob"] = static_cast<double>(lp.logprob);
+        item["bytes"] = token_bytes_json_array(tok_str);
+        Json tops = Json::array();
+        for (const auto& top : lp.top_logprobs) {
+            std::string tstr = model.token_bytes(top.token_id);
+            Json te = Json::object();
+            te["token"] = tstr;
+            te["logprob"] = static_cast<double>(top.logprob);
+            te["bytes"] = token_bytes_json_array(tstr);
+            tops.push_back(std::move(te));
+        }
+        item["top_logprobs"] = std::move(tops);
+        content.push_back(std::move(item));
+    }
+    Json out = Json::object();
+    out["content"] = std::move(content);
+    return out;
+}
+
+Json make_text_completion_logprobs_json(
+    const std::vector<TokenLogprobInfo>& lps, const ModelPackage& model, int start_offset = 0) {
+    Json tokens = Json::array();
+    Json token_logprobs = Json::array();
+    Json top_logprobs = Json::array();
+    Json text_offset = Json::array();
+    int off = start_offset;
+    for (const auto& lp : lps) {
+        std::string tok_str = model.token_bytes(lp.token_id);
+        tokens.push_back(tok_str);
+        token_logprobs.push_back(static_cast<double>(lp.logprob));
+        text_offset.push_back(off);
+        off += static_cast<int>(tok_str.size());
+        if (!lp.top_logprobs.empty()) {
+            Json tm = Json::object();
+            for (const auto& top : lp.top_logprobs) {
+                tm[model.token_bytes(top.token_id)] = static_cast<double>(top.logprob);
+            }
+            top_logprobs.push_back(std::move(tm));
+        } else {
+            top_logprobs.push_back(nullptr);
+        }
+    }
+    Json out = Json::object();
+    out["tokens"] = std::move(tokens);
+    out["token_logprobs"] = std::move(token_logprobs);
+    out["top_logprobs"] = std::move(top_logprobs);
+    out["text_offset"] = std::move(text_offset);
+    return out;
+}
+
 std::string resolve_request_model_name(const Json& body, const std::string& fallback) {
     if (body.contains("model") && body.at("model").is_string() && !body.at("model").as_string().empty()) {
         return body.at("model").as_string();
     }
     return fallback;
+}
+
+bool parse_stream_include_usage(const Json& body) {
+    if (body.contains("stream_options") && body.at("stream_options").is_object()) {
+        const Json& so = body.at("stream_options");
+        if (so.contains("include_usage") && so.at("include_usage").is_bool()) {
+            return so.at("include_usage").as_bool(true);
+        }
+    }
+    return true;
 }
 
 constexpr auto kMinSseEmitInterval = std::chrono::milliseconds(10);  // 100 events/s max, 0 min
@@ -353,6 +633,9 @@ void merge_output_delta(EngineOutputDelta& dst, EngineOutputDelta&& src) {
     if (dst.request_id.empty()) dst.request_id = std::move(src.request_id);
     if (!src.new_token_ids.empty()) {
         dst.new_token_ids.insert(dst.new_token_ids.end(), src.new_token_ids.begin(), src.new_token_ids.end());
+    }
+    if (!src.token_logprobs.empty()) {
+        dst.token_logprobs.insert(dst.token_logprobs.end(), src.token_logprobs.begin(), src.token_logprobs.end());
     }
     if (!src.text.empty()) dst.text += src.text;
     if (!src.reasoning_content.empty()) dst.reasoning_content += src.reasoning_content;
@@ -454,6 +737,65 @@ struct DeltaChannel {
     }
 };
 
+
+/// Multi-choice (`n >= 1`) thread-safe event channel multiplexing `n` concurrent `GenerationRequest`s
+/// onto one HTTP/SSE response with per-choice index tracking and clean disconnect abort.
+struct MultiChoiceChannel {
+    struct Event {
+        int choice_index = 0;
+        EngineOutputDelta delta;
+        bool done = false;
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Event> q;
+    int remaining = 0;
+
+    explicit MultiChoiceChannel(int n) : remaining(n) {}
+
+    void push(int choice_idx, const EngineOutputDelta& d, bool done) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(Event{choice_idx, d, done});
+            if (done && remaining > 0) --remaining;
+        }
+        cv.notify_one();
+    }
+
+    /// Wait up to `timeout_ms` for at least one event, then drain all currently queued events.
+    /// Returns: 1 = drained >=1 event, 0 = timed out, -1 = all choices done & queue empty.
+    int pop_batch_for(std::vector<Event>& out, int timeout_ms) {
+        out.clear();
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty() || remaining == 0; })) {
+            return 0;
+        }
+        if (q.empty()) return -1;
+        while (!q.empty()) {
+            out.push_back(std::move(q.front()));
+            q.pop_front();
+        }
+        return 1;
+    }
+
+    /// Coalesce additional incoming events until `deadline` or all choices complete (keeps SSE <=100Hz!).
+    void coalesce_until(std::vector<Event>& out, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu);
+        while (true) {
+            while (!q.empty()) {
+                out.push_back(std::move(q.front()));
+                q.pop_front();
+            }
+            if (remaining == 0 || std::chrono::steady_clock::now() >= deadline) break;
+            cv.wait_until(lk, deadline, [&]() { return !q.empty() || remaining == 0; });
+        }
+    }
+
+    bool all_done() {
+        std::lock_guard<std::mutex> lk(mu);
+        return remaining == 0 && q.empty();
+    }
+};
 bool is_client_disconnected(int fd) {
     pollfd pfd{};
     pfd.fd = fd;
@@ -473,9 +815,32 @@ bool is_client_disconnected(int fd) {
 }  // namespace
 
 HttpServer::HttpServer(const LaminarConfig& cfg, ModelPackage& model, LaminarScheduler& scheduler)
-    : cfg_(cfg), model_(model), scheduler_(scheduler) {}
+    : cfg_(cfg), model_(model), scheduler_(scheduler) {
+    system_fingerprint_ = "fp_laminar_" + model_.model_type() + "_tp" + std::to_string(cfg_.tp_size);
+}
 
 HttpServer::~HttpServer() { stop(); }
+
+GrammarEngine* HttpServer::ensure_grammar_engine() {
+    std::lock_guard<std::mutex> lk(grammar_mu_);
+    if (grammar_engine_) return grammar_engine_.get();
+    if (!GrammarEngine::available()) return nullptr;
+    auto vocab = model_.encoded_vocab();
+    const int V = model_.vocab_size();
+    if (vocab.empty() && V > 0) {
+        // Fallback: synthesize decoded vocab table via decode_tokens() for lightweight/mock ModelPackages
+        vocab.resize(static_cast<size_t>(V));
+        for (int i = 0; i < V; ++i) vocab[i] = model_.token_bytes(i);
+    }
+    if (vocab.empty()) return nullptr;
+    if (static_cast<int>(vocab.size()) < V) vocab.resize(static_cast<size_t>(V));
+    std::vector<int32_t> stops(model_.eos_token_ids().begin(), model_.eos_token_ids().end());
+    const auto enc = (!model_.encoded_vocab().empty() && model_.vocab_is_byte_level())
+                         ? GrammarEngine::VocabEncoding::ByteLevel
+                         : GrammarEngine::VocabEncoding::Raw;
+    grammar_engine_ = std::make_unique<GrammarEngine>(vocab, enc, V, stops, /*add_prefix_space=*/false, 8);
+    return grammar_engine_.get();
+}
 
 int HttpServer::start_async() {
     ::signal(SIGPIPE, SIG_IGN);
@@ -829,7 +1194,7 @@ void HttpServer::handle_client(int fd) {
                 if (close_conn) return;
                 continue;
             }
-            if (req.method == "GET" && req.path == "/v1/models") {
+            auto build_model_card = [&]() -> Json {
                 const std::string rp_name =
                     cfg_.reasoning_parser.empty() ? model_.default_reasoning_parser() : cfg_.reasoning_parser;
                 const std::string tp_name =
@@ -839,6 +1204,13 @@ void HttpServer::handle_client(int fd) {
                 cap["completions"] = true;
                 cap["reasoning"] = (!rp_name.empty() && rp_name != "none");
                 cap["tool_calling"] = (!tp_name.empty() && tp_name != "none");
+                cap["structured_outputs"] = GrammarEngine::available();
+                cap["json_schema"] = GrammarEngine::available();
+                cap["json_object"] = GrammarEngine::available();
+                cap["regex"] = GrammarEngine::available();
+                cap["logprobs"] = true;
+                cap["multi_choice_n"] = true;
+                cap["logit_bias"] = true;
                 cap["vision"] = model_.supports_vision();
                 cap["audio"] = model_.supports_audio();
                 cap["video"] = model_.supports_vision();
@@ -854,11 +1226,24 @@ void HttpServer::handle_client(int fd) {
                 card["max_model_len"] = cfg_.max_seq_len;
                 card["capabilities"] = std::move(cap);
                 card["parsers"] = std::move(parsers);
+                return card;
+            };
+            if (req.method == "GET" && req.path == "/v1/models") {
                 Json resp = Json::object();
                 resp["object"] = "list";
                 resp["data"] = Json::array();
-                resp["data"].push_back(std::move(card));
+                resp["data"].push_back(build_model_card());
                 send_json(fd, 200, "OK", resp, close_conn);
+                if (close_conn) return;
+                continue;
+            }
+            if (req.method == "GET" && req.path.rfind("/v1/models/", 0) == 0) {
+                std::string req_id = req.path.substr(11);
+                if (req_id == cfg_.resolved_model_name() || req_id == model_.model_type()) {
+                    send_json(fd, 200, "OK", build_model_card(), close_conn);
+                } else {
+                    send_error(fd, 404, "Not Found", "Model '" + req_id + "' not found", close_conn);
+                }
                 if (close_conn) return;
                 continue;
             }
@@ -997,11 +1382,66 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
         }
         tools = body.at("tools");
     }
+    Json tool_choice = (body.contains("tool_choice") && !body.at("tool_choice").is_null())
+                           ? body.at("tool_choice")
+                           : Json("auto");
     SamplingParams sp = parse_sampling_params(body);
     bool stream = body.contains("stream") && body.at("stream").is_bool() ? body.at("stream").as_bool(false) : false;
+    bool include_usage = parse_stream_include_usage(body);
     std::string model_name = resolve_request_model_name(body, cfg_.resolved_model_name());
 
-    PreparedInputs prep = model_.prepare_chat_inputs(messages, tools, sp.enable_thinking, true);
+    const std::string rp_name =
+        cfg_.reasoning_parser.empty() ? model_.default_reasoning_parser() : cfg_.reasoning_parser;
+    const std::string tp_name =
+        cfg_.tool_call_parser.empty() ? model_.default_tool_call_parser() : cfg_.tool_call_parser;
+    const bool has_reasoning_parser = (!rp_name.empty() && rp_name != "none");
+
+    // Parse & validate grammar constraints (response_format, guided_*, tool_choice) BEFORE prefill -> instant HTTP 400 on bad schema/regex!
+    GrammarConstraintSpec gspec = parse_grammar_constraint(
+        body, tools, tool_choice, tp_name, sp, /*is_chat=*/true, has_reasoning_parser);
+    const int n_choices = std::clamp(sp.n, 1, 64);
+    std::vector<std::shared_ptr<RequestGrammarMatcher>> matchers(static_cast<size_t>(n_choices));
+    if (gspec.active()) {
+        GrammarEngine* ge = ensure_grammar_engine();
+        if (!ge) {
+            send_error(fd, 400, "Bad Request", "Structured outputs / grammar engine is unavailable", close_conn);
+            return;
+        }
+        for (int i = 0; i < n_choices; ++i) {
+            matchers[static_cast<size_t>(i)] = ge->compile_matcher(gspec);
+        }
+    }
+
+    // Support `continue_final_message` and `add_generation_prompt`
+    bool add_gen_prompt = true;
+    if (body.contains("add_generation_prompt") && body.at("add_generation_prompt").is_bool()) {
+        add_gen_prompt = body.at("add_generation_prompt").as_bool(true);
+    }
+    bool continue_final = body.contains("continue_final_message") && body.at("continue_final_message").is_bool()
+                              ? body.at("continue_final_message").as_bool(false)
+                              : false;
+    Json effective_messages = messages;
+    std::string assistant_continue_prefix;
+    if (continue_final && !effective_messages.empty()) {
+        const auto& arr = effective_messages.as_array();
+        const Json& last = arr.back();
+        if (last.is_object() && last.at("role").as_string() == "assistant" &&
+            last.contains("content") && last.at("content").is_string()) {
+            assistant_continue_prefix = last.at("content").as_string();
+            Json trimmed = Json::array();
+            for (size_t i = 0; i + 1 < arr.size(); ++i) trimmed.push_back(arr[i]);
+            effective_messages = std::move(trimmed);
+        }
+    }
+
+    // When `tool_choice == "none"`, pass empty tools to template so model doesn't emit tool syntax
+    const bool tc_is_none = (tool_choice.is_string() && tool_choice.as_string() == "none");
+    Json prompt_tools = tc_is_none ? Json::array() : tools;
+    PreparedInputs prep = model_.prepare_chat_inputs(effective_messages, prompt_tools, sp.enable_thinking, add_gen_prompt);
+    if (!assistant_continue_prefix.empty()) {
+        auto extra = model_.encode_text(assistant_continue_prefix);
+        prep.prompt_token_ids.insert(prep.prompt_token_ids.end(), extra.begin(), extra.end());
+    }
     if (prep.prompt_token_ids.empty()) {
         send_error(fd, 400, "Bad Request", "Rendered prompt produced 0 tokens", close_conn);
         return;
@@ -1015,20 +1455,30 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     const int remaining_ctx = std::max(1, max_cap - static_cast<int>(prep.prompt_token_ids.size()));
     sp.max_tokens = (sp.max_tokens <= 0) ? remaining_ctx : std::min(sp.max_tokens, remaining_ctx);
 
-    auto chan = std::make_shared<DeltaChannel>();
-    auto greq = std::make_shared<GenerationRequest>();
-    greq->request_id = gen_id("lam");
-    greq->prompt_token_ids = std::move(prep.prompt_token_ids);
-    greq->sampling = sp;
-    greq->multimodal = std::move(prep.multimodal);
-    greq->tools = tools;
-    greq->tool_choice = (body.contains("tool_choice") && !body.at("tool_choice").is_null())
-                            ? body.at("tool_choice")
-                            : Json("auto");
-    greq->parse_chat = true;
-    greq->on_delta = [chan](const EngineOutputDelta& d, bool done) { chan->push(d, done); };
-
-    scheduler_.submit(greq);
+    std::vector<std::shared_ptr<GenerationRequest>> greqs;
+    greqs.reserve(static_cast<size_t>(n_choices));
+    auto mchan = std::make_shared<MultiChoiceChannel>(n_choices);
+    const int prompt_len_val = static_cast<int>(prep.prompt_token_ids.size());
+    for (int ci = 0; ci < n_choices; ++ci) {
+        auto greq = std::make_shared<GenerationRequest>();
+        greq->request_id = gen_id("lam");
+        greq->prompt_token_ids = (ci + 1 == n_choices) ? std::move(prep.prompt_token_ids) : prep.prompt_token_ids;
+        greq->sampling = sp;
+        if (sp.seed.has_value() && ci > 0) {
+            greq->sampling.seed = *sp.seed + static_cast<uint64_t>(ci);
+        }
+        if (ci == 0) greq->multimodal = std::move(prep.multimodal);
+        greq->tools = tools;
+        greq->tool_choice = tool_choice;
+        greq->parse_chat = true;
+        greq->grammar_matcher = std::move(matchers[static_cast<size_t>(ci)]);
+        greq->on_delta = [mchan, ci](const EngineOutputDelta& d, bool done) { mchan->push(ci, d, done); };
+        greqs.push_back(std::move(greq));
+    }
+    auto abort_all = [&]() {
+        for (const auto& g : greqs) scheduler_.abort(g->request_id);
+    };
+    for (const auto& g : greqs) scheduler_.submit(g);
 
     std::string cmpl_id = gen_id("chatcmpl");
     int64_t created = static_cast<int64_t>(std::time(nullptr));
@@ -1036,159 +1486,204 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     if (stream) {
         close_conn = true;
         if (!start_sse_response(fd)) {
-            scheduler_.abort(greq->request_id);
+            abort_all();
             return;
         }
-        bool first_chunk = true;
+        std::vector<bool> first_chunk(static_cast<size_t>(n_choices), true);
+        std::vector<int> comp_toks(static_cast<size_t>(n_choices), 0);
         bool has_emitted = false;
         auto last_emit = std::chrono::steady_clock::time_point{};
-        int last_prompt_tokens = greq->prompt_len();
-        int last_completion_tokens = 0;
-        int last_cached_tokens = greq->cached_prefix_len;
-        bool done = false;
-        while (!done) {
-            EngineOutputDelta d;
-            int prc = chan->pop_merged_for(d, done, 250);
+        int last_prompt_tokens = prompt_len_val;
+        int last_cached_tokens = 0;
+        std::vector<MultiChoiceChannel::Event> batch_ev;
+        while (!mchan->all_done()) {
+            int prc = mchan->pop_batch_for(batch_ev, 250);
             if (prc == 0) {
                 if (stop_.load() || is_client_disconnected(fd)) {
-                    scheduler_.abort(greq->request_id);
+                    abort_all();
                     return;
                 }
                 continue;
             }
             if (prc < 0) break;
-            if (has_emitted && !done) {
+            if (has_emitted && !mchan->all_done()) {
                 const auto next_emit = last_emit + kMinSseEmitInterval;
                 if (std::chrono::steady_clock::now() < next_emit) {
-                    chan->coalesce_until(d, done, next_emit);
+                    mchan->coalesce_until(batch_ev, next_emit);
                 }
             }
-            chan->drain_now(d, done);
-            if (d.prompt_tokens > 0) last_prompt_tokens = d.prompt_tokens;
-            if (d.completion_tokens > last_completion_tokens) last_completion_tokens = d.completion_tokens;
-            if (d.cached_tokens > 0) last_cached_tokens = d.cached_tokens;
 
-            const bool has_content = !d.reasoning_content.empty() || !d.text.empty() || !d.tool_calls.empty();
-            const bool has_fin = (d.finish_reason != FinishReason::None);
-            if (has_content || has_fin) {
-                Json delta = Json::object();
-                if (first_chunk) {
-                    delta["role"] = "assistant";
-                    first_chunk = false;
+            // Coalesce events per choice_index within this drain
+            std::vector<EngineOutputDelta> merged(static_cast<size_t>(n_choices));
+            std::vector<uint8_t> touched(static_cast<size_t>(n_choices), 0);
+            for (auto& ev_item : batch_ev) {
+                int ci = ev_item.choice_index;
+                merge_output_delta(merged[static_cast<size_t>(ci)], std::move(ev_item.delta));
+                touched[static_cast<size_t>(ci)] = 1;
+            }
+            for (int ci = 0; ci < n_choices; ++ci) {
+                if (!touched[static_cast<size_t>(ci)]) continue;
+                const auto& d = merged[static_cast<size_t>(ci)];
+                if (d.prompt_tokens > 0) last_prompt_tokens = d.prompt_tokens;
+                if (d.completion_tokens > comp_toks[static_cast<size_t>(ci)]) {
+                    comp_toks[static_cast<size_t>(ci)] = d.completion_tokens;
                 }
-                if (!d.reasoning_content.empty()) delta["reasoning_content"] = d.reasoning_content;
-                if (!d.text.empty()) delta["content"] = d.text;
-                if (!d.tool_calls.empty()) {
-                    Json tcs = Json::array();
-                    for (const auto& tc : d.tool_calls) {
-                        Json fn = Json::object();
-                        fn["name"] = tc.name;
-                        fn["arguments"] = tc.arguments;
-                        Json item = Json::object();
-                        item["index"] = tc.index;
-                        item["id"] = tc.id;
-                        item["type"] = "function";
-                        item["function"] = std::move(fn);
-                        tcs.push_back(std::move(item));
+                if (d.cached_tokens > last_cached_tokens) last_cached_tokens = d.cached_tokens;
+
+                const bool has_content = !d.reasoning_content.empty() || !d.text.empty() || !d.tool_calls.empty();
+                const bool has_fin = (d.finish_reason != FinishReason::None);
+                if (has_content || has_fin) {
+                    Json delta = Json::object();
+                    if (first_chunk[static_cast<size_t>(ci)]) {
+                        delta["role"] = "assistant";
+                        first_chunk[static_cast<size_t>(ci)] = false;
                     }
-                    delta["tool_calls"] = std::move(tcs);
+                    if (!d.reasoning_content.empty()) delta["reasoning_content"] = d.reasoning_content;
+                    if (!d.text.empty()) delta["content"] = d.text;
+                    if (!d.tool_calls.empty()) {
+                        Json tcs = Json::array();
+                        for (const auto& tc : d.tool_calls) {
+                            Json fn = Json::object();
+                            fn["name"] = tc.name;
+                            fn["arguments"] = tc.arguments;
+                            Json item = Json::object();
+                            item["index"] = tc.index;
+                            item["id"] = tc.id;
+                            item["type"] = "function";
+                            item["function"] = std::move(fn);
+                            tcs.push_back(std::move(item));
+                        }
+                        delta["tool_calls"] = std::move(tcs);
+                    }
+                    Json ch = Json::object();
+                    ch["index"] = ci;
+                    ch["delta"] = std::move(delta);
+                    if ((sp.logprobs || sp.top_logprobs > 0) && !d.token_logprobs.empty()) {
+                        ch["logprobs"] = make_chat_logprobs_json(d.token_logprobs, model_);
+                    } else {
+                        ch["logprobs"] = nullptr;
+                    }
+                    ch["finish_reason"] = has_fin ? Json(finish_reason_str(d.finish_reason)) : Json(nullptr);
+                    Json ev = Json::object();
+                    ev["id"] = cmpl_id;
+                    ev["object"] = "chat.completion.chunk";
+                    ev["created"] = created;
+                    ev["model"] = model_name;
+                    ev["system_fingerprint"] = system_fingerprint_;
+                    ev["choices"] = Json::array();
+                    ev["choices"].push_back(std::move(ch));
+                    ev["usage"] = nullptr;
+                    if (!send_sse_data(fd, ev.dump())) {
+                        abort_all();
+                        return;
+                    }
+                    last_emit = std::chrono::steady_clock::now();
+                    has_emitted = true;
                 }
-                Json ch = Json::object();
-                ch["index"] = 0;
-                ch["delta"] = std::move(delta);
-                ch["logprobs"] = nullptr;
-                ch["finish_reason"] = has_fin ? Json(finish_reason_str(d.finish_reason)) : Json(nullptr);
-                Json ev = Json::object();
-                ev["id"] = cmpl_id;
-                ev["object"] = "chat.completion.chunk";
-                ev["created"] = created;
-                ev["model"] = model_name;
-                ev["choices"] = Json::array();
-                ev["choices"].push_back(std::move(ch));
-                ev["usage"] = nullptr;
-                if (!send_sse_data(fd, ev.dump())) {
-                    scheduler_.abort(greq->request_id);
-                    return;
-                }
-                last_emit = std::chrono::steady_clock::now();
-                has_emitted = true;
             }
         }
-        {
+        if (include_usage) {
+            int total_comp = 0;
+            for (int c : comp_toks) total_comp += c;
             Json ev = Json::object();
             ev["id"] = cmpl_id;
             ev["object"] = "chat.completion.chunk";
             ev["created"] = created;
             ev["model"] = model_name;
+            ev["system_fingerprint"] = system_fingerprint_;
             ev["choices"] = Json::array();
-            ev["usage"] = make_usage_json(last_prompt_tokens, last_completion_tokens, last_cached_tokens);
+            ev["usage"] = make_usage_json(last_prompt_tokens, total_comp, last_cached_tokens);
             (void)send_sse_data(fd, ev.dump());
         }
         finish_sse_response(fd);
         return;
     }
 
-    // Non-streaming aggregation
-    std::string content, reasoning;
-    Json tool_calls = Json::array();
-    FinishReason fin = FinishReason::Stop;
-    int p_toks = greq->prompt_len(), c_toks = 0, cached_toks = 0;
-    EngineOutputDelta d;
-    bool done = false;
-    while (true) {
-        int prc = chan->pop_for(d, done, 250);
+    // Non-streaming aggregation across all `n` choices
+    struct ChoiceAgg {
+        std::string content;
+        std::string reasoning;
+        Json tool_calls = Json::array();
+        std::vector<TokenLogprobInfo> logprobs;
+        FinishReason fin = FinishReason::Stop;
+        int comp_toks = 0;
+        int cached_toks = 0;
+    };
+    std::vector<ChoiceAgg> aggs(static_cast<size_t>(n_choices));
+    int p_toks = prompt_len_val;
+    std::vector<MultiChoiceChannel::Event> batch_ev;
+    while (!mchan->all_done()) {
+        int prc = mchan->pop_batch_for(batch_ev, 250);
         if (prc == 0) {
             if (stop_.load() || is_client_disconnected(fd)) {
-                scheduler_.abort(greq->request_id);
+                abort_all();
                 close_conn = true;
                 return;
             }
             continue;
         }
         if (prc < 0) break;
-        content += d.text;
-        reasoning += d.reasoning_content;
-        for (const auto& tc : d.tool_calls) {
-            Json fn = Json::object();
-            fn["name"] = tc.name;
-            fn["arguments"] = tc.arguments;
-            Json item = Json::object();
-            item["id"] = tc.id;
-            item["type"] = "function";
-            item["function"] = std::move(fn);
-            tool_calls.push_back(std::move(item));
+        for (auto& ev_item : batch_ev) {
+            auto& a = aggs[static_cast<size_t>(ev_item.choice_index)];
+            const auto& d = ev_item.delta;
+            a.content += d.text;
+            a.reasoning += d.reasoning_content;
+            if (!d.token_logprobs.empty()) {
+                a.logprobs.insert(a.logprobs.end(), d.token_logprobs.begin(), d.token_logprobs.end());
+            }
+            for (const auto& tc : d.tool_calls) {
+                Json fn = Json::object();
+                fn["name"] = tc.name;
+                fn["arguments"] = tc.arguments;
+                Json item = Json::object();
+                item["id"] = tc.id;
+                item["type"] = "function";
+                item["function"] = std::move(fn);
+                a.tool_calls.push_back(std::move(item));
+            }
+            if (d.finish_reason != FinishReason::None) {
+                a.fin = d.finish_reason;
+                if (d.prompt_tokens > 0) p_toks = d.prompt_tokens;
+                a.comp_toks = d.completion_tokens;
+                a.cached_toks = d.cached_tokens;
+            }
         }
-        if (d.finish_reason != FinishReason::None) {
-            fin = d.finish_reason;
-            p_toks = d.prompt_tokens;
-            c_toks = d.completion_tokens;
-            cached_toks = d.cached_tokens;
-        }
-        if (done) break;
     }
 
-    Json msg = Json::object();
-    msg["role"] = "assistant";
-    if (!content.empty() || tool_calls.empty()) msg["content"] = content;
-    else msg["content"] = nullptr;
-    if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
-    if (!tool_calls.empty()) msg["tool_calls"] = std::move(tool_calls);
+    int total_c_toks = 0;
+    int max_cached_toks = 0;
+    Json choices = Json::array();
+    for (int ci = 0; ci < n_choices; ++ci) {
+        auto& a = aggs[static_cast<size_t>(ci)];
+        total_c_toks += a.comp_toks;
+        max_cached_toks = std::max(max_cached_toks, a.cached_toks);
+        Json msg = Json::object();
+        msg["role"] = "assistant";
+        if (!a.content.empty() || a.tool_calls.empty()) msg["content"] = a.content;
+        else msg["content"] = nullptr;
+        if (!a.reasoning.empty()) msg["reasoning_content"] = a.reasoning;
+        if (!a.tool_calls.empty()) msg["tool_calls"] = std::move(a.tool_calls);
 
-    Json ch = Json::object();
-    ch["index"] = 0;
-    ch["message"] = std::move(msg);
-    ch["logprobs"] = nullptr;
-    ch["finish_reason"] = finish_reason_str(fin);
+        Json ch = Json::object();
+        ch["index"] = ci;
+        ch["message"] = std::move(msg);
+        if (sp.logprobs || sp.top_logprobs > 0) {
+            ch["logprobs"] = make_chat_logprobs_json(a.logprobs, model_);
+        } else {
+            ch["logprobs"] = nullptr;
+        }
+        ch["finish_reason"] = finish_reason_str(a.fin);
+        choices.push_back(std::move(ch));
+    }
 
-    Json usage = make_usage_json(p_toks, c_toks, cached_toks);
     Json resp = Json::object();
     resp["id"] = cmpl_id;
     resp["object"] = "chat.completion";
     resp["created"] = created;
     resp["model"] = model_name;
-    resp["choices"] = Json::array();
-    resp["choices"].push_back(std::move(ch));
-    resp["usage"] = std::move(usage);
+    resp["system_fingerprint"] = system_fingerprint_;
+    resp["choices"] = std::move(choices);
+    resp["usage"] = make_usage_json(p_toks, total_c_toks, max_cached_toks);
     send_json(fd, 200, "OK", resp, close_conn);
 }
 
@@ -1204,16 +1699,19 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     }
     SamplingParams sp = parse_sampling_params(body);
     std::vector<int32_t> prompt_ids;
+    std::string prompt_text_echo;
     const Json& pr = body.at("prompt");
     if (pr.is_string()) {
-        prompt_ids = model_.encode_text(pr.as_string());
+        prompt_text_echo = pr.as_string();
+        prompt_ids = model_.encode_text(prompt_text_echo);
     } else if (pr.is_array()) {
         if (pr.empty()) {
             send_error(fd, 400, "Bad Request", "`prompt` array must not be empty", close_conn);
             return;
         }
         if (pr[0].is_string()) {
-            prompt_ids = model_.encode_text(pr[0].as_string());
+            prompt_text_echo = pr[0].as_string();
+            prompt_ids = model_.encode_text(prompt_text_echo);
         } else {
             for (const auto& v : pr.as_array()) {
                 if (!v.is_number()) {
@@ -1222,6 +1720,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
                 }
                 prompt_ids.push_back(static_cast<int32_t>(v.as_int()));
             }
+            if (sp.echo) prompt_text_echo = model_.decode_tokens(prompt_ids, false);
         }
     } else {
         send_error(fd, 400, "Bad Request", "`prompt` must be a string or array", close_conn);
@@ -1240,16 +1739,46 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     const int remaining_ctx = std::max(1, max_cap - static_cast<int>(prompt_ids.size()));
     sp.max_tokens = (sp.max_tokens <= 0) ? remaining_ctx : std::min(sp.max_tokens, remaining_ctx);
 
+    GrammarConstraintSpec gspec = parse_grammar_constraint(
+        body, Json::array(), Json("none"), "", sp, /*is_chat=*/false, /*has_reasoning_parser=*/false);
+    const int n_choices = std::clamp(sp.n, 1, 64);
+    std::vector<std::shared_ptr<RequestGrammarMatcher>> matchers(static_cast<size_t>(n_choices));
+    if (gspec.active()) {
+        GrammarEngine* ge = ensure_grammar_engine();
+        if (!ge) {
+            send_error(fd, 400, "Bad Request", "Structured outputs / grammar engine is unavailable", close_conn);
+            return;
+        }
+        for (int i = 0; i < n_choices; ++i) {
+            matchers[static_cast<size_t>(i)] = ge->compile_matcher(gspec);
+        }
+    }
+
     bool stream = body.contains("stream") && body.at("stream").is_bool() ? body.at("stream").as_bool(false) : false;
+    bool include_usage = parse_stream_include_usage(body);
     std::string model_name = resolve_request_model_name(body, cfg_.resolved_model_name());
-    auto chan = std::make_shared<DeltaChannel>();
-    auto greq = std::make_shared<GenerationRequest>();
-    greq->request_id = gen_id("lam");
-    greq->prompt_token_ids = std::move(prompt_ids);
-    greq->sampling = sp;
-    greq->parse_chat = false;
-    greq->on_delta = [chan](const EngineOutputDelta& d, bool done) { chan->push(d, done); };
-    scheduler_.submit(greq);
+    const int prompt_len_val = static_cast<int>(prompt_ids.size());
+
+    std::vector<std::shared_ptr<GenerationRequest>> greqs;
+    greqs.reserve(static_cast<size_t>(n_choices));
+    auto mchan = std::make_shared<MultiChoiceChannel>(n_choices);
+    for (int ci = 0; ci < n_choices; ++ci) {
+        auto greq = std::make_shared<GenerationRequest>();
+        greq->request_id = gen_id("lam");
+        greq->prompt_token_ids = (ci + 1 == n_choices) ? std::move(prompt_ids) : prompt_ids;
+        greq->sampling = sp;
+        if (sp.seed.has_value() && ci > 0) {
+            greq->sampling.seed = *sp.seed + static_cast<uint64_t>(ci);
+        }
+        greq->parse_chat = false;
+        greq->grammar_matcher = std::move(matchers[static_cast<size_t>(ci)]);
+        greq->on_delta = [mchan, ci](const EngineOutputDelta& d, bool done) { mchan->push(ci, d, done); };
+        greqs.push_back(std::move(greq));
+    }
+    auto abort_all = [&]() {
+        for (const auto& g : greqs) scheduler_.abort(g->request_id);
+    };
+    for (const auto& g : greqs) scheduler_.submit(g);
 
     std::string cmpl_id = gen_id("cmpl");
     int64_t created = static_cast<int64_t>(std::time(nullptr));
@@ -1257,114 +1786,169 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     if (stream) {
         close_conn = true;
         if (!start_sse_response(fd)) {
-            scheduler_.abort(greq->request_id);
+            abort_all();
             return;
         }
+        std::vector<bool> echoed(static_cast<size_t>(n_choices), !sp.echo);
+        std::vector<int> text_offsets(static_cast<size_t>(n_choices), sp.echo ? static_cast<int>(prompt_text_echo.size()) : 0);
+        std::vector<int> comp_toks(static_cast<size_t>(n_choices), 0);
         bool has_emitted = false;
         auto last_emit = std::chrono::steady_clock::time_point{};
-        int last_prompt_tokens = greq->prompt_len();
-        int last_completion_tokens = 0;
-        int last_cached_tokens = greq->cached_prefix_len;
-        bool done = false;
-        while (!done) {
-            EngineOutputDelta d;
-            int prc = chan->pop_merged_for(d, done, 250);
+        int last_prompt_tokens = prompt_len_val;
+        int last_cached_tokens = 0;
+        std::vector<MultiChoiceChannel::Event> batch_ev;
+        while (!mchan->all_done()) {
+            int prc = mchan->pop_batch_for(batch_ev, 250);
             if (prc == 0) {
                 if (stop_.load() || is_client_disconnected(fd)) {
-                    scheduler_.abort(greq->request_id);
+                    abort_all();
                     return;
                 }
                 continue;
             }
             if (prc < 0) break;
-            if (has_emitted && !done) {
+            if (has_emitted && !mchan->all_done()) {
                 const auto next_emit = last_emit + kMinSseEmitInterval;
                 if (std::chrono::steady_clock::now() < next_emit) {
-                    chan->coalesce_until(d, done, next_emit);
+                    mchan->coalesce_until(batch_ev, next_emit);
                 }
             }
-            chan->drain_now(d, done);
-            if (d.prompt_tokens > 0) last_prompt_tokens = d.prompt_tokens;
-            if (d.completion_tokens > last_completion_tokens) last_completion_tokens = d.completion_tokens;
-            if (d.cached_tokens > 0) last_cached_tokens = d.cached_tokens;
-
-            bool has_fin = (d.finish_reason != FinishReason::None);
-            if (!d.text.empty() || has_fin) {
-                Json ch = Json::object();
-                ch["text"] = d.text;
-                ch["index"] = 0;
-                ch["logprobs"] = nullptr;
-                ch["finish_reason"] = has_fin ? Json(finish_reason_str(d.finish_reason)) : Json(nullptr);
-                Json ev = Json::object();
-                ev["id"] = cmpl_id;
-                ev["object"] = "text_completion";
-                ev["created"] = created;
-                ev["model"] = model_name;
-                ev["choices"] = Json::array();
-                ev["choices"].push_back(std::move(ch));
-                ev["usage"] = nullptr;
-                if (!send_sse_data(fd, ev.dump())) {
-                    scheduler_.abort(greq->request_id);
-                    return;
+            std::vector<EngineOutputDelta> merged(static_cast<size_t>(n_choices));
+            std::vector<uint8_t> touched(static_cast<size_t>(n_choices), 0);
+            for (auto& ev_item : batch_ev) {
+                int ci = ev_item.choice_index;
+                merge_output_delta(merged[static_cast<size_t>(ci)], std::move(ev_item.delta));
+                touched[static_cast<size_t>(ci)] = 1;
+            }
+            for (int ci = 0; ci < n_choices; ++ci) {
+                if (!touched[static_cast<size_t>(ci)]) continue;
+                const auto& d = merged[static_cast<size_t>(ci)];
+                if (d.prompt_tokens > 0) last_prompt_tokens = d.prompt_tokens;
+                if (d.completion_tokens > comp_toks[static_cast<size_t>(ci)]) {
+                    comp_toks[static_cast<size_t>(ci)] = d.completion_tokens;
                 }
-                last_emit = std::chrono::steady_clock::now();
-                has_emitted = true;
+                if (d.cached_tokens > last_cached_tokens) last_cached_tokens = d.cached_tokens;
+
+                std::string chunk_text = d.text;
+                if (!echoed[static_cast<size_t>(ci)]) {
+                    chunk_text = prompt_text_echo + chunk_text;
+                    echoed[static_cast<size_t>(ci)] = true;
+                }
+                bool has_fin = (d.finish_reason != FinishReason::None);
+                if (!chunk_text.empty() || has_fin) {
+                    Json ch = Json::object();
+                    ch["text"] = chunk_text;
+                    ch["index"] = ci;
+                    if ((sp.logprobs || sp.top_logprobs > 0) && !d.token_logprobs.empty()) {
+                        ch["logprobs"] = make_text_completion_logprobs_json(
+                            d.token_logprobs, model_, text_offsets[static_cast<size_t>(ci)]);
+                        text_offsets[static_cast<size_t>(ci)] += static_cast<int>(d.text.size());
+                    } else {
+                        ch["logprobs"] = nullptr;
+                    }
+                    ch["finish_reason"] = has_fin ? Json(finish_reason_str(d.finish_reason)) : Json(nullptr);
+                    Json ev = Json::object();
+                    ev["id"] = cmpl_id;
+                    ev["object"] = "text_completion";
+                    ev["created"] = created;
+                    ev["model"] = model_name;
+                    ev["system_fingerprint"] = system_fingerprint_;
+                    ev["choices"] = Json::array();
+                    ev["choices"].push_back(std::move(ch));
+                    ev["usage"] = nullptr;
+                    if (!send_sse_data(fd, ev.dump())) {
+                        abort_all();
+                        return;
+                    }
+                    last_emit = std::chrono::steady_clock::now();
+                    has_emitted = true;
+                }
             }
         }
-        {
+        if (include_usage) {
+            int total_comp = 0;
+            for (int c : comp_toks) total_comp += c;
             Json ev = Json::object();
             ev["id"] = cmpl_id;
             ev["object"] = "text_completion";
             ev["created"] = created;
             ev["model"] = model_name;
+            ev["system_fingerprint"] = system_fingerprint_;
             ev["choices"] = Json::array();
-            ev["usage"] = make_usage_json(last_prompt_tokens, last_completion_tokens, last_cached_tokens);
+            ev["usage"] = make_usage_json(last_prompt_tokens, total_comp, last_cached_tokens);
             (void)send_sse_data(fd, ev.dump());
         }
         finish_sse_response(fd);
         return;
     }
 
-    std::string text;
-    FinishReason fin = FinishReason::Stop;
-    int p_toks = greq->prompt_len(), c_toks = 0, cached_toks = greq->cached_prefix_len;
-    EngineOutputDelta d;
-    bool done = false;
-    while (true) {
-        int prc = chan->pop_for(d, done, 250);
+    struct TextAgg {
+        std::string text;
+        std::vector<TokenLogprobInfo> logprobs;
+        FinishReason fin = FinishReason::Stop;
+        int comp_toks = 0;
+        int cached_toks = 0;
+    };
+    std::vector<TextAgg> aggs(static_cast<size_t>(n_choices));
+    if (sp.echo) {
+        for (auto& a : aggs) a.text = prompt_text_echo;
+    }
+    int p_toks = prompt_len_val;
+    std::vector<MultiChoiceChannel::Event> batch_ev;
+    while (!mchan->all_done()) {
+        int prc = mchan->pop_batch_for(batch_ev, 250);
         if (prc == 0) {
             if (stop_.load() || is_client_disconnected(fd)) {
-                scheduler_.abort(greq->request_id);
+                abort_all();
                 close_conn = true;
                 return;
             }
             continue;
         }
         if (prc < 0) break;
-        text += d.text;
-        if (d.finish_reason != FinishReason::None) {
-            fin = d.finish_reason;
-            p_toks = d.prompt_tokens;
-            c_toks = d.completion_tokens;
-            cached_toks = d.cached_tokens;
+        for (auto& ev_item : batch_ev) {
+            auto& a = aggs[static_cast<size_t>(ev_item.choice_index)];
+            const auto& d = ev_item.delta;
+            a.text += d.text;
+            if (!d.token_logprobs.empty()) {
+                a.logprobs.insert(a.logprobs.end(), d.token_logprobs.begin(), d.token_logprobs.end());
+            }
+            if (d.finish_reason != FinishReason::None) {
+                a.fin = d.finish_reason;
+                if (d.prompt_tokens > 0) p_toks = d.prompt_tokens;
+                a.comp_toks = d.completion_tokens;
+                a.cached_toks = d.cached_tokens;
+            }
         }
-        if (done) break;
     }
 
-    Json ch = Json::object();
-    ch["text"] = text;
-    ch["index"] = 0;
-    ch["logprobs"] = nullptr;
-    ch["finish_reason"] = finish_reason_str(fin);
-    Json usage = make_usage_json(p_toks, c_toks, cached_toks);
+    int total_c_toks = 0;
+    int max_cached_toks = 0;
+    Json choices = Json::array();
+    for (int ci = 0; ci < n_choices; ++ci) {
+        auto& a = aggs[static_cast<size_t>(ci)];
+        total_c_toks += a.comp_toks;
+        max_cached_toks = std::max(max_cached_toks, a.cached_toks);
+        Json ch = Json::object();
+        ch["text"] = a.text;
+        ch["index"] = ci;
+        if (sp.logprobs || sp.top_logprobs > 0) {
+            ch["logprobs"] = make_text_completion_logprobs_json(
+                a.logprobs, model_, sp.echo ? static_cast<int>(prompt_text_echo.size()) : 0);
+        } else {
+            ch["logprobs"] = nullptr;
+        }
+        ch["finish_reason"] = finish_reason_str(a.fin);
+        choices.push_back(std::move(ch));
+    }
     Json resp = Json::object();
     resp["id"] = cmpl_id;
     resp["object"] = "text_completion";
     resp["created"] = created;
     resp["model"] = model_name;
-    resp["choices"] = Json::array();
-    resp["choices"].push_back(std::move(ch));
-    resp["usage"] = std::move(usage);
+    resp["system_fingerprint"] = system_fingerprint_;
+    resp["choices"] = std::move(choices);
+    resp["usage"] = make_usage_json(p_toks, total_c_toks, max_cached_toks);
     send_json(fd, 200, "OK", resp, close_conn);
 }
 

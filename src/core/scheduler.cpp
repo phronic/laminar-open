@@ -64,11 +64,6 @@ std::string sanitize_utf8(std::string_view s) {
     return out;
 }
 
-bool has_no_penalties(const SamplingParams& sampling) {
-    return sampling.repetition_penalty == 1.0f && sampling.presence_penalty == 0.0f &&
-           sampling.frequency_penalty == 0.0f;
-}
-
 }  // namespace
 
 namespace {
@@ -125,8 +120,10 @@ void LaminarScheduler::submit(std::shared_ptr<GenerationRequest> req) {
             cfg_.tool_call_parser.empty() ? model_.default_tool_call_parser() : cfg_.tool_call_parser;
         auto rp = ReasoningParserRegistry::instance().create(rp_name, req->sampling.enable_thinking);
         auto tp = ToolCallParserRegistry::instance().create(tp_name);
-        bool parse_tools = (req->tools.is_array() && !req->tools.empty()) ||
-                           (req->tool_choice.is_string() && req->tool_choice.as_string() != "none");
+        const bool tc_is_none = (req->tool_choice.is_string() && req->tool_choice.as_string() == "none");
+        bool parse_tools = !tc_is_none &&
+                           ((req->tools.is_array() && !req->tools.empty()) ||
+                            (req->tool_choice.is_string() && req->tool_choice.as_string() != "none"));
         st.parser = std::make_unique<ChatResponseParser>(std::move(rp), std::move(tp), rp != nullptr, parse_tools && tp != nullptr);
     }
     {
@@ -295,6 +292,9 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     const auto& model_eos = model_.eos_token_ids();
     auto is_stop_id = [&](int32_t tid) {
         if (req.sampling.ignore_eos) return false;
+        if (req.sampling.min_tokens > 0 && static_cast<int>(req.output_token_ids.size()) < req.sampling.min_tokens) {
+            return false;
+        }
         if (model_eos.count(tid)) return true;
         for (int32_t s : req.sampling.stop_token_ids) {
             if (s == tid) return true;
@@ -303,20 +303,26 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     };
 
     std::vector<int32_t> accepted;
+    std::vector<TokenLogprobInfo> accepted_lps;
     FinishReason finish = FinishReason::None;
-    for (int32_t tid : out.next_token_ids) {
+    const bool has_lps = (out.token_logprobs.size() == out.next_token_ids.size());
+    for (size_t i = 0; i < out.next_token_ids.size(); ++i) {
+        int32_t tid = out.next_token_ids[i];
         if (is_stop_id(tid)) {
             finish = FinishReason::Stop;
             break;
         }
         accepted.push_back(tid);
+        if (has_lps) accepted_lps.push_back(out.token_logprobs[i]);
         req.output_token_ids.push_back(tid);
         if (static_cast<int>(req.output_token_ids.size()) >= req.sampling.max_tokens) {
             finish = FinishReason::Length;
             break;
         }
     }
-
+    if (finish == FinishReason::None && req.grammar_matcher && req.grammar_matcher->is_terminated()) {
+        finish = FinishReason::Stop;
+    }
     if (!req.first_token_at && (!accepted.empty() || finish != FinishReason::None)) {
         req.first_token_at = std::chrono::steady_clock::now();
     }
@@ -352,7 +358,8 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     }
 
     if (!req.sampling.stop.empty()) {
-        auto [stopped, trimmed] = check_stop_strings(decoded_ptr->substr(0, safe_end), req.sampling.stop);
+        auto [stopped, trimmed] = check_stop_strings(
+            decoded_ptr->substr(0, safe_end), req.sampling.stop, req.sampling.include_stop_str_in_output);
         if (stopped) {
             *decoded_ptr = std::move(trimmed);
             safe_end = decoded_ptr->size();
@@ -364,6 +371,7 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     EngineOutputDelta delta;
     delta.request_id = rid;
     delta.new_token_ids = accepted;
+    delta.token_logprobs = std::move(accepted_lps);
     bool got_tools = false;
     if (parser_ptr && !raw_delta.empty()) {
         auto p = parser_ptr->feed(raw_delta, req.tools);
@@ -374,7 +382,6 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     } else {
         delta.text = std::move(raw_delta);
     }
-
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = active_.find(rid);
@@ -729,12 +736,39 @@ bool LaminarScheduler::step_once() {
             return true;
         }
 
-        // 1) Solo greedy (no penalties) + DFlash -> Zero-CU 4-GPU AQL Packet Switch Multi-Step Burst
-        // 2) Solo non-greedy OR Batched bs=2..64 (greedy & stochastic, no penalties) ->
+        // Anti-Poisoning Decode Partitioning:
+        // Never let 1 penalty / grammar / logprobs / logit_bias request poison a 64..256 fast GPU-resident batch!
+        // When BOTH fast and slow-sampling requests are active in `decoding_`, run the fast GPU-resident batch
+        // at full speed and interleave the isolated slow-sampling sub-batch every few turns (zero starvation!).
+        bool has_deferred_slow = false;
+        {
+            std::vector<GenerationRequest*> fast_reqs, slow_reqs;
+            fast_reqs.reserve(reqs_raw.size());
+            for (auto* r : reqs_raw) {
+                if (r->needs_slow_sampling()) slow_reqs.push_back(r);
+                else fast_reqs.push_back(r);
+            }
+            if (!fast_reqs.empty() && !slow_reqs.empty()) {
+                const int slow_cadence = (fast_reqs.size() >= 16) ? 3 : 2;
+                if (fast_turns_since_slow_decode_ >= slow_cadence) {
+                    fast_turns_since_slow_decode_ = 0;
+                    reqs_raw.swap(slow_reqs);
+                } else {
+                    fast_turns_since_slow_decode_ += 1;
+                    reqs_raw.swap(fast_reqs);
+                    has_deferred_slow = true;
+                }
+            } else {
+                fast_turns_since_slow_decode_ = 0;
+            }
+        }
+
+        // 1) Solo greedy (no penalties/grammar/logprobs) + DFlash -> Zero-CU 4-GPU AQL Packet Switch Multi-Step Burst
+        // 2) Solo non-greedy OR Batched bs=2..max_spec_batch ->
         //    Zero-CPU GPU-Resident Mega-Graph Multi-Step Burst + 1-Step-Ahead Async Shadow Streaming!
         const bool solo_greedy_aql =
             (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
-             has_no_penalties(reqs_raw[0]->sampling) && model_.supports_speculative());
+             !reqs_raw[0]->needs_slow_sampling() && model_.supports_speculative());
         const int dec_n = static_cast<int>(reqs_raw.size());
         const int max_spec_batch = std::max(std::max(1, caps.max_batch_size), caps.dp_ep_max_bs);
         const bool gpu_batch = !solo_greedy_aql && model_.supports_speculative() && dec_n <= max_spec_batch &&
@@ -903,13 +937,13 @@ bool LaminarScheduler::step_once() {
             if (gpu_batch) {
                 int burst = compute_safe_burst(reqs_raw, has_prefill);
                 if (model_.spec_decode_batch_launch_async(reqs_raw, burst, elastic_ptr, dec_lane)) {
-                    constexpr int kMaxShadowRounds = 32;
-                    for (int round = 0; round < kMaxShadowRounds; ++round) {
+                    const int max_shadow_rounds = has_deferred_slow ? 3 : 32;
+                    for (int round = 0; round < max_shadow_rounds; ++round) {
                         auto outputs = model_.spec_decode_batch_collect_async();
 
                         bool can_shadow_continue = false;
                         int next_burst = 1;
-                        if (!bulk_running && !stop_.load() && round + 1 < kMaxShadowRounds) {
+                        if (!bulk_running && !stop_.load() && round + 1 < max_shadow_rounds) {
                             bool has_new_work = false;
                             {
                                 std::lock_guard<std::mutex> lk(mu_);
@@ -1214,8 +1248,8 @@ bool LaminarScheduler::step_once() {
             std::all_of(decoding_.begin(), decoding_.end(), [&](const std::string& id) {
                 const auto it = active_.find(id);
                 if (it == active_.end()) return false;
-                const auto& sampling = it->second.req->sampling;
-                return has_no_penalties(sampling) && (dec_n != 1 || sampling.is_greedy());
+                const auto& r = *it->second.req;
+                return !r.needs_slow_sampling() && (dec_n != 1 || r.sampling.is_greedy());
             });
         if (spatial_eligible) {
             ExecutionLane dec_lane;

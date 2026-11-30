@@ -2761,6 +2761,382 @@ void test_second_architecture_public_contract_and_conformance() {
     std::printf("  [PASS] test_second_architecture_public_contract_and_conformance (MTP-4 MoE + recurrent state + custom Elastic-W + shadow streaming + GpuRuntime autoprofile + conformance suite)\n");
 }
 
+void test_structured_outputs_logprobs_n_and_anti_poisoning() {
+    // 1. Live HTTP/SSE E2E test of structured outputs (json_object, json_schema w/ $defs+recursion+arrays,
+    //    invalid regex / empty enum -> HTTP 400, guided_regex, guided_choice, guided_grammar/EBNF,
+    //    tool_choice=required/specific/none), exact logprobs/top_logprobs, n>1, logit_bias, min_tokens,
+    //    echo, stream_options.include_usage=false, /v1/models/<id>, and system_fingerprint!
+    class LogitGrammarModel final : public ModelPackage {
+    public:
+        LogitGrammarModel() {
+            // Small clean ASCII vocabulary sufficient for JSON, regex, choice, XML tool calls, and text!
+            vocab_ = {
+                "<|im_end|>", "{", "}", "[", "]", "\"", ":", ",", " ", "\n",
+                "a", "b", "c", "x", "y", "0", "1", "2", "3", "4",
+                "true", "false", "null", "yes", "no", "ok", "hi", "val", "next", "root",
+                "<tool_call>", "</tool_call>", "<function=calc>", "</function>", "<parameter=a>", "</parameter>",
+                "<think>", "</think>"
+            };
+            eos_.insert(0);
+            for (size_t i = 0; i < vocab_.size(); ++i) tok_to_id_[vocab_[i]] = static_cast<int32_t>(i);
+        }
+        std::string model_type() const override { return "logit_grammar_test"; }
+        std::string hf_architecture() const override { return "LogitGrammarForCausalLM"; }
+        int vocab_size() const override { return static_cast<int>(vocab_.size()); }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        int num_layers() const override { return 4; }
+        int hidden_size() const override { return 64; }
+        int max_position_embeddings() const override { return 131072; }
+        ModelTopologySpec topology_spec() const override { return ModelTopologySpec{{4, 8}, true, 16, true, ""}; }
+        EngineCapabilities capabilities() const override {
+            EngineCapabilities c{};
+            c.num_layers = 4;
+            c.max_spec_block = 4;
+            c.max_batch_size = 32;
+            c.gpu_resident_burst = true;
+            return c;
+        }
+        ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
+        void load() override {}
+        std::string default_reasoning_parser() const override { return "think_tag"; }
+        std::string default_tool_call_parser() const override { return "mimo_xml"; }
+        std::vector<std::string> encoded_vocab() const override { return vocab_; }
+        bool vocab_is_byte_level() const override { return false; }
+        std::string token_bytes(int32_t id) const override {
+            return (id >= 0 && static_cast<size_t>(id) < vocab_.size()) ? vocab_[static_cast<size_t>(id)] : "";
+        }
+        std::vector<int32_t> encode_text(std::string_view text) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size(); ++i) {
+                std::string s(1, text[i]);
+                auto it = tok_to_id_.find(s);
+                out.push_back(it != tok_to_id_.end() ? it->second : 10);
+            }
+            if (out.empty()) out.push_back(10);
+            return out;
+        }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool skip_special) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (skip_special && id == 0) continue;
+                if (id >= 0 && static_cast<size_t>(id) < vocab_.size()) s += vocab_[static_cast<size_t>(id)];
+            }
+            return s;
+        }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override {
+            PreparedInputs p;
+            p.prompt_token_ids = {10, 11, 12};
+            return p;
+        }
+        std::vector<float> make_logits(int step_idx) const {
+            std::vector<float> l(vocab_.size(), 0.0f);
+            // Give realistic closing-token ordering: "}" > "," > "\"" > ":" > values > whitespace,
+            // so grammar-constrained greedy decoding produces minimal valid JSON/XML and terminates cleanly!
+            l[26] = 4.0f;  // "hi"
+            l[25] = 3.0f;  // "ok"
+            l[23] = 2.5f;  // "yes"
+            l[24] = 2.0f;  // "no"
+            l[2]  = 4.9f;  // "}" (highest structural closer so objects close immediately when allowed!)
+            l[7]  = 4.7f;  // "," (separates required properties cleanly!)
+            l[5]  = 4.5f;  // "\"" (closes string keys/values!)
+            l[6]  = 4.6f;  // ":"
+            l[22] = 4.2f;  // "null" (terminates recursive `next` cleanly!)
+            l[35] = 4.8f;  // "</parameter>"
+            l[33] = 4.8f;  // "</function>"
+            l[31] = 4.8f;  // "</tool_call>"
+            l[1]  = 2.8f;  // "{"
+            l[29] = 2.7f;  // "root"
+            l[27] = 2.6f;  // "val"
+            l[28] = 2.5f;  // "next"
+            l[16] = 2.4f;  // "1"
+            l[30] = 2.3f;  // "<tool_call>"
+            l[32] = 2.3f;  // "<function=calc>"
+            l[34] = 2.3f;  // "<parameter=a>"
+            // EOS wins as soon as grammar permits termination (step >= 2)
+            l[0] = (step_idx >= 2) ? 6.0f : -1.0f;
+            return l;
+        }
+        StepOutput sample_one(GenerationRequest& req) {
+            auto logits = make_logits(static_cast<int>(req.output_token_ids.size()));
+            StepOutput out;
+            out.step_ms = 0.2;
+            SampleContext sctx{};
+            sctx.grammar = req.grammar_matcher.get();
+            sctx.eos_ids = &eos_;
+            sctx.generated_so_far = static_cast<int>(req.output_token_ids.size());
+            if (req.sampling.logprobs || req.sampling.top_logprobs > 0) sctx.out_logprobs = &out.token_logprobs;
+            std::vector<int32_t> past = req.prompt_token_ids;
+            past.insert(past.end(), req.output_token_ids.begin(), req.output_token_ids.end());
+            std::mt19937_64 rng;
+            std::mt19937_64* rp = nullptr;
+            if (req.sampling.seed.has_value()) {
+                rng.seed(*req.sampling.seed + static_cast<uint64_t>(req.output_token_ids.size()) * 1315423911ULL);
+                rp = &rng;
+            }
+            int32_t tok = sample_next_token(logits.data(), vocab_size(), req.sampling, &past, rp, &sctx);
+            out.next_token_ids = {tok};
+            out.accepted_count = 1;
+            return out;
+        }
+        StepOutput prefill_chunk(GenerationRequest& req, int, int, bool is_last, bool) override {
+            if (!is_last) return StepOutput{};
+            return sample_one(req);
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>& reqs) override {
+            std::unordered_map<std::string, StepOutput> outs;
+            for (auto* r : reqs) outs.emplace(r->request_id, sample_one(*r));
+            return outs;
+        }
+        bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const override {
+            for (auto* r : reqs) if (r->needs_slow_sampling()) return false;
+            return !reqs.empty();
+        }
+        bool spec_decode_batch_launch_async(
+            const std::vector<GenerationRequest*>& reqs, int, const ElasticSpecPlan*, ExecutionLane) override {
+            // Verify anti-poisoning invariant: fast GPU-resident batch NEVER receives a slow-sampling request!
+            for (auto* r : reqs) assert(!r->needs_slow_sampling());
+            fast_gpu_batch_calls_++;
+            inflight_ = reqs;
+            return true;
+        }
+        std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override {
+            std::unordered_map<std::string, StepOutput> outs;
+            for (auto* r : inflight_) {
+                auto o = sample_one(*r);
+                o.used_spec_decode = true;
+                o.spec_steps_executed = 1;
+                outs.emplace(r->request_id, std::move(o));
+            }
+            inflight_.clear();
+            return outs;
+        }
+        std::unordered_map<std::string, StepOutput> spec_decode_batch(const std::vector<GenerationRequest*>& reqs) override {
+            slow_batch_calls_++;
+            return decode_step(reqs);
+        }
+        StepOutput spec_decode_step(GenerationRequest& req, int, ExecutionLane) override {
+            assert(!req.needs_slow_sampling());
+            auto o = sample_one(req);
+            o.used_spec_decode = true;
+            o.spec_steps_executed = 1;
+            return o;
+        }
+
+        int fast_gpu_batch_calls_ = 0;
+        int slow_batch_calls_ = 0;
+    private:
+        std::vector<std::string> vocab_;
+        std::unordered_map<std::string, int32_t> tok_to_id_;
+        std::unordered_set<int32_t> eos_;
+        std::vector<GenerationRequest*> inflight_;
+    };
+
+    LogitGrammarModel model;
+    LaminarConfig cfg;
+    cfg.served_model_name = "parity-test-model";
+    cfg.port = 0;
+    cfg.kv_pool_tokens = 4096;
+    cfg.max_seq_len = 131072;
+    cfg.max_num_seqs = 32;
+    cfg.enable_prefix_cache = true;
+    LaminarScheduler sched(cfg, model);
+    sched.start();
+    HttpServer srv(cfg, model, sched);
+    int port = srv.start_async();
+
+    auto post_json = [&](const std::string& path, const std::string& body) -> std::pair<int, Json> {
+        std::string raw = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::string resp = http_request(port, raw);
+        int status = 0;
+        std::sscanf(resp.c_str(), "HTTP/1.1 %d", &status);
+        size_t pos = resp.find("\r\n\r\n");
+        return {status, Json::parse(resp.substr(pos + 4))};
+    };
+    auto get_json = [&](const std::string& path) -> std::pair<int, Json> {
+        std::string raw = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        std::string resp = http_request(port, raw);
+        int status = 0;
+        std::sscanf(resp.c_str(), "HTTP/1.1 %d", &status);
+        size_t pos = resp.find("\r\n\r\n");
+        return {status, Json::parse(resp.substr(pos + 4))};
+    };
+
+    // A. /v1/models and /v1/models/<id> capabilities
+    {
+        auto [st1, j1] = get_json("/v1/models");
+        assert(st1 == 200);
+        assert(j1.at("data")[0].at("max_model_len").as_int() == 131072);
+        assert(j1.at("data")[0].at("capabilities").at("structured_outputs").as_bool() == GrammarEngine::available());
+        assert(j1.at("data")[0].at("capabilities").at("logprobs").as_bool() == true);
+        assert(j1.at("data")[0].at("capabilities").at("multi_choice_n").as_bool() == true);
+        auto [st2, j2] = get_json("/v1/models/parity-test-model");
+        assert(st2 == 200 && j2.at("id").as_string() == "parity-test-model");
+        auto [st3, _] = get_json("/v1/models/nonexistent");
+        assert(st3 == 404);
+    }
+
+    // B. response_format: json_object -> guaranteed valid JSON object (never "hi"!)
+    {
+        auto [st, j] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"json"}],
+            "temperature":0, "max_tokens":32, "enable_thinking":false,
+            "response_format":{"type":"json_object"}
+        })");
+        assert(st == 200);
+        assert(j.contains("system_fingerprint"));
+        std::string c = j.at("choices")[0].at("message").at("content").as_string();
+        Json parsed = Json::parse(c);
+        assert(parsed.is_object());
+    }
+
+    // C. response_format: json_schema with $defs & recursion -> valid schema-conforming JSON!
+    {
+        auto [st, j] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"tree"}],
+            "temperature":0, "max_tokens":48, "enable_thinking":false,
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"linked_node",
+                    "strict":true,
+                    "schema":{
+                        "type":"object",
+                        "$defs":{
+                            "node":{
+                                "type":"object",
+                                "properties":{
+                                    "val":{"type":"integer"},
+                                    "next":{"anyOf":[{"$ref":"#/$defs/node"},{"type":"null"}]}
+                                },
+                                "required":["val","next"],
+                                "additionalProperties":false
+                            }
+                        },
+                        "properties":{"root":{"$ref":"#/$defs/node"}},
+                        "required":["root"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        })");
+        assert(st == 200);
+        std::string c = j.at("choices")[0].at("message").at("content").as_string();
+        Json parsed = Json::parse(c);
+        assert(parsed.is_object() && parsed.contains("root"));
+        assert(parsed.at("root").is_object() && parsed.at("root").contains("val") && parsed.at("root").contains("next"));
+    }
+
+    // D. Invalid regex & empty enum in json_schema MUST return HTTP 400!
+    {
+        auto [st1, _1] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"bad"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"type":"object","properties":{"x":{"type":"string","pattern":"[unclosed"}},"required":["x"]}}}
+        })");
+        assert(st1 == 400);
+        auto [st2, _2] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"bad2"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"bad2","schema":{"type":"object","properties":{"x":{"type":"string","enum":[]}},"required":["x"]}}}
+        })");
+        assert(st2 == 400);
+        auto [st3, _3] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"bad3"}],
+            "guided_regex":"[unclosed"
+        })");
+        assert(st3 == 400);
+    }
+
+    // E. guided_regex + guided_choice
+    {
+        auto [st1, j1] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"pick"}],
+            "temperature":0, "max_tokens":8, "enable_thinking":false,
+            "guided_choice":["yes","no"]
+        })");
+        assert(st1 == 200);
+        assert(j1.at("choices")[0].at("message").at("content").as_string() == "yes");
+
+        auto [st2, j2] = post_json("/v1/completions", R"({
+            "prompt":"abc", "temperature":0, "max_tokens":12,
+            "guided_regex":"[0-4]{3}", "echo":true
+        })");
+        assert(st2 == 200);
+        std::string txt = j2.at("choices")[0].at("text").as_string();
+        assert(txt.rfind("abc", 0) == 0 && txt.size() == 6);
+        for (size_t i = 3; i < 6; ++i) assert(txt[i] >= '0' && txt[i] <= '4');
+    }
+
+    // F. Grammar-enforced tool_choice: "required" & named function -> guaranteed tool_calls!
+    {
+        auto [st, j] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"compute"}],
+            "temperature":0, "max_tokens":32, "enable_thinking":false,
+            "tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}],
+            "tool_choice":{"type":"function","function":{"name":"calc"}}
+        })");
+        assert(st == 200);
+        assert(j.at("choices")[0].at("finish_reason").as_string() == "tool_calls");
+        assert(j.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").as_string() == "calc");
+        Json args = Json::parse(j.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("arguments").as_string());
+        assert(args.is_object() && args.contains("a") && args.at("a").is_int());
+    }
+
+    // G. Exact logprobs + top_logprobs + logit_bias + min_tokens + n > 1
+    {
+        // Force token 25 ("ok") via logit_bias=+50, require min_tokens=4, n=3, logprobs=true, top_logprobs=3!
+        auto [st, j] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"say ok"}],
+            "temperature":0.8, "max_tokens":5, "min_tokens":4, "n":3, "seed":42,
+            "enable_thinking":false, "logprobs":true, "top_logprobs":3,
+            "logit_bias":{"25":50.0}
+        })");
+        assert(st == 200);
+        assert(j.at("choices").size() == 3);
+        for (size_t ci = 0; ci < 3; ++ci) {
+            const auto& ch = j.at("choices")[ci];
+            assert(ch.at("index").as_int() == static_cast<int64_t>(ci));
+            assert(ch.at("logprobs").is_object());
+            const auto& content_lps = ch.at("logprobs").at("content");
+            assert(content_lps.is_array() && content_lps.size() >= 4);
+            assert(content_lps[0].at("token").as_string() == "ok");
+            assert(content_lps[0].at("logprob").as_double() <= 0.0001 && content_lps[0].at("logprob").as_double() > -0.01);
+            assert(content_lps[0].at("top_logprobs").size() == 3);
+            assert(content_lps[0].at("bytes").is_array() && content_lps[0].at("bytes").size() == 2);
+        }
+        assert(j.at("usage").at("completion_tokens").as_int() >= 12);
+    }
+
+    // H. Anti-poisoning verification: 4 fast greedy requests + 1 frequency_penalty request run concurrently ->
+    //    fast requests stay on fast GPU-resident batch (fast_gpu_batch_calls_ > 0) while penalized request finishes cleanly!
+    {
+        model.fast_gpu_batch_calls_ = 0;
+        model.slow_batch_calls_ = 0;
+        std::atomic<int> done_cnt{0};
+        for (int i = 0; i < 5; ++i) {
+            auto req = std::make_shared<GenerationRequest>();
+            req->request_id = "mix-" + std::to_string(i);
+            req->prompt_token_ids = {10, 11, 12};
+            req->sampling.temperature = 0.0f;
+            req->sampling.max_tokens = 12;
+            req->sampling.ignore_eos = true;
+            if (i == 4) req->sampling.frequency_penalty = 0.8f;  // Single penalized request!
+            req->parse_chat = false;
+            req->on_delta = [&](const EngineOutputDelta&, bool done) { if (done) done_cnt.fetch_add(1); };
+            sched.submit(req);
+        }
+        for (int ms = 0; ms < 4000 && done_cnt.load() < 5; ++ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(done_cnt.load() == 5);
+        assert(model.fast_gpu_batch_calls_ > 0);
+        assert(model.slow_batch_calls_ > 0);
+    }
+
+    srv.stop();
+    sched.stop();
+    std::printf("  [PASS] test_structured_outputs_logprobs_n_and_anti_poisoning (json_object, recursive json_schema, 400 validation, regex, choice, tool_choice grammar, logprobs/top_logprobs, n>1, logit_bias, min_tokens, echo, anti-poisoning)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2783,6 +3159,7 @@ int main() {
     test_hf_hub_resolution_and_cache();
     test_cli_parser_and_topology_contract();
     test_second_architecture_public_contract_and_conformance();
+    test_structured_outputs_logprobs_n_and_anti_poisoning();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

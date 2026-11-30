@@ -125,7 +125,7 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
              "Slots per ring in SWA circular buffer (default: 256)", 160, 4096);
 
     cli.section("Scheduler & Speculative Decoding")
-        .i32({"--max-seq-len"}, "<N>", cfg.max_seq_len, "Max sequence length (default: 32768)", 128)
+        .i32({"--max-seq-len"}, "<N>", cfg.max_seq_len, "Max sequence length (default: 131072)", 128)
         .i32({"--max-num-seqs"}, "<N>", cfg.max_num_seqs,
              "Max concurrent sequences (default: 64; up to 256 TP4+DP4 / 512 TP8+DP8)", 1, 1024)
         .i32({"--prefill-chunk-size"}, "<N>", cfg.prefill_chunk_size,

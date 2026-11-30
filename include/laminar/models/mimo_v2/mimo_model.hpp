@@ -93,6 +93,9 @@ public:
 
     std::vector<int32_t> encode_text(std::string_view text) const override;
     std::string decode_tokens(const std::vector<int32_t>& ids, bool skip_special_tokens = true) const override;
+    std::vector<std::string> encoded_vocab() const override { return tokenizer_.encoded_vocab(); }
+    bool vocab_is_byte_level() const override { return true; }
+    std::string token_bytes(int32_t id) const override { return tokenizer_.id_to_raw_bytes(id); }
 
     PreparedInputs prepare_chat_inputs(
         const Json& messages,

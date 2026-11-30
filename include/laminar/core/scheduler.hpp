@@ -79,7 +79,7 @@ private:
     int prefill_turns_since_decode_ = 0;
     int piggyback_turns_since_long_prefill_ = 0;
     int prefill_batch_skips_head_ = 0;
-    // Keep decode on the complementary mask until the in-flight slice finishes.
+    int fast_turns_since_slow_decode_ = 0;
     ExecutionLane active_bulk_lane_ = ExecutionLane::FullChip;
     int active_bulk_tokens_ = 0;
 

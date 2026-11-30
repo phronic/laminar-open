@@ -2,10 +2,13 @@
 #pragma once
 
 #include "laminar/core/config.hpp"
+#include "laminar/core/grammar.hpp"
 #include "laminar/core/scheduler.hpp"
 #include "laminar/models/model_package.hpp"
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -56,16 +59,19 @@ private:
     void handle_client(int fd);
     bool read_http_request(int fd, HttpRequest& req, std::string& carry_buf, bool is_first_req);
     bool check_auth(const HttpRequest& req, int fd, bool close_conn);
+    GrammarEngine* ensure_grammar_engine();
     void handle_chat_completions(const HttpRequest& req, int fd, bool& close_conn);
     void handle_completions(const HttpRequest& req, int fd, bool& close_conn);
     void handle_audio_transcriptions(const HttpRequest& req, int fd, bool& close_conn);
     LaminarConfig cfg_;
     ModelPackage& model_;
     LaminarScheduler& scheduler_;
+    std::mutex grammar_mu_;
+    std::unique_ptr<GrammarEngine> grammar_engine_;
+    std::string system_fingerprint_;
     int listen_fd_ = -1;
     int bound_port_ = 0;
     std::atomic<bool> stop_{false};
     std::thread accept_thread_;
 };
-
 }  // namespace laminar

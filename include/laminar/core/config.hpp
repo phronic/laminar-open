@@ -23,7 +23,7 @@ struct LaminarConfig {
     std::string tool_call_parser;         // Empty = model package default; "none" = disabled; else registered parser name
     int tp_size = 4;
     std::string arch = "gfx942";
-    int max_seq_len = 32768;
+    int max_seq_len = 131072;
     int max_num_seqs = 64;
     int kv_pool_tokens = 65536;
     int kv_page_size = 16;                // Page granularity for shared CPU KV prefix cache

@@ -234,6 +234,14 @@ public:
     virtual std::vector<int32_t> encode_text(std::string_view text) const = 0;
     virtual std::string decode_tokens(const std::vector<int32_t>& ids, bool skip_special_tokens = true) const = 0;
 
+    /// Optional raw vocabulary export for zero-copy structured output (XGrammar) & OpenAI logprobs.
+    /// `encoded_vocab` returns the tokenizer's encoded piece strings (index = token ID);
+    /// `vocab_is_byte_level()` returns true for GPT-2/Qwen2/Llama3/MiMo ByteLevel BPE tokenizers.
+    virtual std::vector<std::string> encoded_vocab() const { return {}; }
+    virtual bool vocab_is_byte_level() const { return true; }
+    virtual std::string token_bytes(int32_t id) const {
+        return decode_tokens({id}, /*skip_special_tokens=*/false);
+    }
     /// Render chat template + preprocess image/video/audio media + expand multimodal placeholder tokens.
     virtual PreparedInputs prepare_chat_inputs(
         const Json& messages,

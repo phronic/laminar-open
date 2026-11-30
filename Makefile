@@ -26,9 +26,21 @@ KDIR     := $(BUILD)/kernels
 MDIR     := $(BUILD)/models
 OBJ      := $(BUILD)/obj
 
+# Auto-detect XGrammar C++ headers & shared runtime (zero Python runtime dependency!)
+XGRAMMAR_DIR ?= $(firstword $(wildcard /root/furnace-test/.venv/lib/python*/site-packages/xgrammar /opt/venv/lib/python*/site-packages/xgrammar))
+TVM_FFI_DIR  ?= $(firstword $(wildcard /root/furnace-test/.venv/lib/python*/site-packages/tvm_ffi/lib /opt/venv/lib/python*/site-packages/tvm_ffi/lib))
+ifneq ($(strip $(XGRAMMAR_DIR)),)
+  XG_CXXFLAGS := -DLAMINAR_USE_XGRAMMAR=1 -I$(XGRAMMAR_DIR)/include
+  XG_LDFLAGS  := $(XGRAMMAR_DIR)/libxgrammar_bindings.so -L$(TVM_FFI_DIR) -Wl,--no-as-needed -ltvm_ffi -Wl,--as-needed \
+                 -Wl,-rpath,$(XGRAMMAR_DIR) -Wl,-rpath,$(TVM_FFI_DIR)
+else
+  XG_CXXFLAGS :=
+  XG_LDFLAGS  :=
+endif
+
 CXXFLAGS := -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -pthread -MMD -MP \
             -Iinclude -I/opt/rocm/include -I/usr/include/libpng16 -I/usr/include/x86_64-linux-gnu \
-            -D__HIP_PLATFORM_AMD__=1
+            -D__HIP_PLATFORM_AMD__=1 $(XG_CXXFLAGS)
 HIPFLAGS := -O3 -shared -fPIC -std=c++17 --offload-arch=$(ARCH) -munsafe-fp-atomics \
             -D__HIP_PLATFORM_AMD__=1 -DUSE_ROCM=1 -DHIP_ENABLE_WARP_SYNC_BUILTINS=1 -fno-gpu-rdc
 HIPOBJFLAGS := -O3 -std=c++17 --offload-arch=$(ARCH) -Iinclude -I/opt/rocm/include \
@@ -36,13 +48,14 @@ HIPOBJFLAGS := -O3 -std=c++17 --offload-arch=$(ARCH) -Iinclude -I/opt/rocm/inclu
 
 LDFLAGS  := -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
             -lamdhip64 -lrocblas -lhipblaslt -lhsa-runtime64 -ldl -pthread \
-            -lpng16 -ljpeg -lz -lavformat -lavcodec -lavutil -lswresample -lswscale
+            -lpng16 -ljpeg -lz -lavformat -lavcodec -lavutil -lswresample -lswscale $(XG_LDFLAGS)
 
 # ---------------------------------------------------------------------------
 # 1. Model-Agnostic Engine Core (ZERO compile or link dependencies on any model!)
 # ---------------------------------------------------------------------------
 CORE_CPP_SRCS := \
     src/core/json.cpp \
+    src/core/grammar.cpp \
     src/core/kv_cache.cpp \
     src/core/sampler.cpp \
     src/core/scheduler.cpp \

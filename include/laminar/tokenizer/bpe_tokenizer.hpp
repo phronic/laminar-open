@@ -35,8 +35,16 @@ public:
     /// Look up token string by ID (empty if out of range).
     std::string id_to_token(int32_t id) const;
 
-    size_t vocab_size() const { return id_to_piece_.size(); }
+    /// Raw encoded piece table (as stored in tokenizer.json, e.g. GPT-2 ByteLevel pieces) for XGrammar.
+    const std::vector<std::string>& encoded_vocab() const { return id_to_piece_; }
 
+    /// Pre-decoded raw UTF-8/bytes per token ID (O(1) lookup for OpenAI logprobs `token`/`bytes`).
+    const std::string& id_to_raw_bytes(int32_t id) const {
+        static const std::string kEmpty;
+        return (id >= 0 && static_cast<size_t>(id) < id_to_raw_bytes_.size()) ? id_to_raw_bytes_[id] : kEmpty;
+    }
+
+    size_t vocab_size() const { return id_to_piece_.size(); }
 private:
     struct AddedToken {
         std::string content;
