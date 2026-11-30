@@ -51,7 +51,7 @@ public:
     virtual SpatialPartitionPlan spatial_plan() const { return SpatialPartitionPlan{}; }
 
     /// Capability flags advertised in `/v1/models` and `/health`.
-    virtual bool supports_dflash() const { return capabilities().max_spec_block > 1; }
+    virtual bool supports_speculative() const { return capabilities().max_spec_block > 1; }
     virtual bool supports_piggyback() const { return capabilities().piggyback_mixed_batch; }
     virtual bool supports_vision() const { return false; }
     virtual bool supports_audio() const { return false; }
@@ -63,7 +63,7 @@ public:
     /// Optional GPU <-> Host state backend for tandem hybrid recurrent/linear state caching.
     virtual std::shared_ptr<StateTransferBackend> state_transfer_backend() const { return nullptr; }
 
-    /// Load kernels, initialize GPUs/AQL switch, stream weights & multimodal encoders onto GPUs.
+    /// Load kernels, initialize GPUs/runtime, stream weights & multimodal encoders onto GPUs.
     virtual void load() = 0;
 
     /// Optional pre-compilation hook (`laminar pack --lam-cache-dir <DIR>`).
@@ -71,11 +71,11 @@ public:
         load();
     }
 
-    /// Instantiate per-request streaming parsers owned by this model package.
-    virtual std::unique_ptr<ReasoningParser> create_reasoning_parser(bool enable_thinking) const = 0;
-    virtual std::unique_ptr<ToolCallParser> create_tool_call_parser() const = 0;
-
-    /// Tokenize & detokenize text.
+    /// Named default parsers advertised by this model package (decoupled via `ReasoningParserRegistry`
+    /// and `ToolCallParserRegistry`). Return `""` or `"none"` if the model does not emit structured
+    /// reasoning or tool calls. Users can override either via `--reasoning-parser` / `--tool-call-parser`.
+    virtual std::string default_reasoning_parser() const = 0;
+    virtual std::string default_tool_call_parser() const = 0;
     virtual std::vector<int32_t> encode_text(std::string_view text) const = 0;
     virtual std::string decode_tokens(const std::vector<int32_t>& ids, bool skip_special_tokens = true) const = 0;
 
@@ -218,9 +218,11 @@ public:
         Json j = Json::object();
         j["model_type"] = model_type();
         j["vocab_size"] = vocab_size();
-        j["supports_dflash"] = supports_dflash();
+        j["supports_speculative"] = supports_speculative();
         j["supports_vision"] = supports_vision();
         j["supports_audio"] = supports_audio();
+        j["default_reasoning_parser"] = default_reasoning_parser();
+        j["default_tool_call_parser"] = default_tool_call_parser();
         return j;
     }
 };

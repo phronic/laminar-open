@@ -13,7 +13,7 @@
 #include "laminar/parsers/parsers.hpp"
 #include "laminar/runtime/lam_cache.hpp"
 #include "laminar/server/http_server.hpp"
-#include "laminar/runtime/aql_runtime.hpp"
+#include "laminar/models/mimo_v2/mimo_runtime.hpp"
 #include "laminar/runtime/gpu_ops.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
@@ -115,12 +115,8 @@ public:
     bool supports_vision() const override { return true; }
     bool supports_audio() const override { return true; }
     void load() override {}
-    std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
-        return std::make_unique<ThinkTagReasoningParser>();
-    }
-    std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
-        return std::make_unique<MiMoToolCallParser>();
-    }
+    std::string default_reasoning_parser() const override { return "think_tag"; }
+    std::string default_tool_call_parser() const override { return "mimo_xml"; }
     std::vector<int32_t> encode_text(std::string_view text) const override {
         std::vector<int32_t> ids;
         for (unsigned char c : text) if (c != 0) ids.push_back(c);
@@ -202,7 +198,10 @@ void test_parsers() {
         R"(<parameter=tags>["rain","wind"]</parameter>)"
         "</function></tool_call>";
 
-    ChatResponseParser cp(std::make_unique<ThinkTagReasoningParser>(), std::make_unique<MiMoToolCallParser>());
+    register_builtin_parsers();
+    ChatResponseParser cp(
+        ReasoningParserRegistry::instance().create("think_tag", true),
+        ToolCallParserRegistry::instance().create("mimo_xml"));
     std::string r_acc, c_acc;
     std::vector<ToolCallDelta> tds;
     for (size_t i = 0; i < raw.size(); i += 2) {
@@ -225,7 +224,32 @@ void test_parsers() {
     assert(args.at("days").as_int() == 3);
     assert(args.at("celsius").as_bool() == true);
     assert(args.at("tags").size() == 2);
-    std::printf("  [PASS] test_parsers (streaming reasoning + typed MiMo XML tools)\n");
+
+    // Verify decoupled parser registries: Hermes JSON parser, DeepSeek-R1 start-in-think, "none", and unknown rejection
+    {
+        assert(ReasoningParserRegistry::instance().has("think_tag"));
+        assert(ReasoningParserRegistry::instance().has("deepseek_r1"));
+        assert(ReasoningParserRegistry::instance().has("none"));
+        assert(!ReasoningParserRegistry::instance().has("nonexistent_parser"));
+        assert(ReasoningParserRegistry::instance().create("none", true) == nullptr);
+
+        auto ds = ReasoningParserRegistry::instance().create("deepseek_r1", true);
+        auto dsr = ds->parse_complete("internal chain</think>\nFinal answer");
+        assert(dsr.reasoning_text == "internal chain");
+        assert(dsr.normal_text == "Final answer");
+
+        assert(ToolCallParserRegistry::instance().has("mimo_xml"));
+        assert(ToolCallParserRegistry::instance().has("hermes"));
+        assert(ToolCallParserRegistry::instance().has("none"));
+        assert(ToolCallParserRegistry::instance().create("none") == nullptr);
+
+        auto hp = ToolCallParserRegistry::instance().create("hermes");
+        auto hr = hp->parse_complete(R"(Hi <tool_call>{"name":"get_weather","arguments":{"city":"Paris","days":2}}</tool_call>)", tools);
+        assert(hr.normal_text == "Hi ");
+        assert(hr.tool_calls.size() == 1 && hr.tool_calls[0].name == "get_weather");
+        assert(Json::parse(hr.tool_calls[0].arguments).at("city").as_string() == "Paris");
+    }
+    std::printf("  [PASS] test_parsers (parser registries + streaming reasoning + XML & Hermes JSON tools)\n");
 }
 
 void test_kv_and_sampler() {
@@ -768,6 +792,38 @@ void test_http_server_e2e() {
         h2.stop();
         s2.stop();
     }
+    // 3c. Per-server --reasoning-parser / --tool-call-parser overrides supersede ModelPackage defaults
+    {
+        LaminarConfig c3;
+        c3.served_model_name = "mimo-override-test";
+        c3.host = "127.0.0.1";
+        c3.port = 0;
+        c3.kv_pool_tokens = 2048;
+        c3.reasoning_parser = "none";
+        c3.tool_call_parser = "hermes";
+        ScriptedModel m3(R"(<think>raw</think> <tool_call>{"name":"get_weather","arguments":{"city":"Rome"}}</tool_call>)");
+        LaminarScheduler s3(c3, m3);
+        s3.start();
+        HttpServer h3(c3, m3, s3);
+        int p3 = h3.start_async();
+        std::string mresp = http_request(p3, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        Json mj = Json::parse(mresp.substr(mresp.find("\r\n\r\n") + 4));
+        assert(mj.at("data")[0].at("parsers").at("reasoning").as_string() == "none");
+        assert(mj.at("data")[0].at("parsers").at("tool_call").as_string() == "hermes");
+        assert(mj.at("data")[0].at("capabilities").at("reasoning").as_bool() == false);
+        assert(mj.at("data")[0].at("capabilities").at("tool_calling").as_bool() == true);
+
+        std::string obody = R"({"model":"mimo-override-test","messages":[{"role":"user","content":"go"}],"stream":false})";
+        std::string oreq = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(obody.size()) + "\r\n\r\n" + obody;
+        std::string oresp = http_request(p3, oreq);
+        Json oj = Json::parse(oresp.substr(oresp.find("\r\n\r\n") + 4));
+        assert(oj.at("choices")[0].at("finish_reason").as_string() == "tool_calls");
+        assert(oj.at("choices")[0].at("message").at("content").as_string() == "<think>raw</think> ");
+        assert(oj.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").as_string() == "get_weather");
+        h3.stop();
+        s3.stop();
+    }
     std::string tbody = R"({"messages":[{"role":"user","content":"hi"}]})";
     std::string treq = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                        std::to_string(tbody.size()) + "\r\n\r\n" + tbody;
@@ -810,12 +866,8 @@ void test_dp4_ep4_config_and_kv_state_invariants() {
         const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
         EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
         void load() override {}
-        std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
-            return std::make_unique<ThinkTagReasoningParser>();
-        }
-        std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
-            return std::make_unique<MiMoToolCallParser>();
-        }
+        std::string default_reasoning_parser() const override { return "think_tag"; }
+        std::string default_tool_call_parser() const override { return "mimo_xml"; }
         std::vector<int32_t> encode_text(std::string_view text) const override {
             std::vector<int32_t> ids;
             for (unsigned char c : text) if (c != 0) ids.push_back(c);
@@ -878,21 +930,21 @@ void test_dp4_ep4_config_and_kv_state_invariants() {
     std::printf("  [PASS] test_dp4_ep4_config_and_kv_state_invariants (config, KV watermarks, on_request_finished sync)\n");
 }
 void test_fused_fp8_ar_and_v17_abi() {
-    // Verify C++ <-> HIP kernel struct ABI sizes and symbol availability for fused FP8-AR & V17 MoE!
-    static_assert(sizeof(rt::PrefillArParams) == 176);
-    static_assert(sizeof(rt::V17MoeParams) == 232);
-    static_assert(offsetof(rt::PrefillArParams, fused_op) == 108);
-    static_assert(offsetof(rt::PrefillArParams, in_is_f16_x4) == 112);
-    static_assert(offsetof(rt::PrefillArParams, out_fp8) == 120);
-    static_assert(offsetof(rt::PrefillArParams, out_fp8_s) == 128);
-    static_assert(offsetof(rt::PrefillArParams, routing_mode) == 136);
-    static_assert(offsetof(rt::PrefillArParams, xcc_peer_map) == 140);
-    static_assert(offsetof(rt::V17MoeParams, skip_quant_x) == 216);
-    static_assert(offsetof(rt::V17MoeParams, force_m_blk) == 220);
-    static_assert(offsetof(rt::V17MoeParams, yield_flag) == 224);
-    static_assert(sizeof(rt::Ep4Params) == 464);
-    static_assert(sizeof(rt::Ep4FusedParams) == 536);
-    static_assert(offsetof(rt::Ep4FusedParams, ep_xq_eo_out) == 464);
+    // Verify C++ <-> HIP kernel struct ABI sizes and symbol availability for MiMo fused FP8-AR & V17 MoE!
+    static_assert(sizeof(mimo::PrefillArParams) == 176);
+    static_assert(sizeof(mimo::V17MoeParams) == 232);
+    static_assert(offsetof(mimo::PrefillArParams, fused_op) == 108);
+    static_assert(offsetof(mimo::PrefillArParams, in_is_f16_x4) == 112);
+    static_assert(offsetof(mimo::PrefillArParams, out_fp8) == 120);
+    static_assert(offsetof(mimo::PrefillArParams, out_fp8_s) == 128);
+    static_assert(offsetof(mimo::PrefillArParams, routing_mode) == 136);
+    static_assert(offsetof(mimo::PrefillArParams, xcc_peer_map) == 140);
+    static_assert(offsetof(mimo::V17MoeParams, skip_quant_x) == 216);
+    static_assert(offsetof(mimo::V17MoeParams, force_m_blk) == 220);
+    static_assert(offsetof(mimo::V17MoeParams, yield_flag) == 224);
+    static_assert(sizeof(mimo::Ep4Params) == 464);
+    static_assert(sizeof(mimo::Ep4FusedParams) == 536);
+    static_assert(offsetof(mimo::Ep4FusedParams, ep_xq_eo_out) == 464);
     namespace fs = std::filesystem;
     fs::path kdir = fs::path("build") / "kernels";
     if (fs::exists(kdir / "liblaminar_prefill_ar.so") && fs::exists(kdir / "liblaminar_tp4_moe.so")) {
@@ -900,14 +952,14 @@ void test_fused_fp8_ar_and_v17_abi() {
         assert(h_ar != nullptr);
         auto fn_ar_sz = reinterpret_cast<int(*)()>(dlsym(h_ar, "mimo_prefill_ar_params_size"));
         assert(fn_ar_sz != nullptr);
-        assert(fn_ar_sz() == static_cast<int>(sizeof(rt::PrefillArParams)));
+        assert(fn_ar_sz() == static_cast<int>(sizeof(mimo::PrefillArParams)));
         dlclose(h_ar);
 
         void* h_moe = dlopen((kdir / "liblaminar_tp4_moe.so").c_str(), RTLD_NOW | RTLD_LOCAL);
         assert(h_moe != nullptr);
         auto fn_moe_sz = reinterpret_cast<int(*)()>(dlsym(h_moe, "mimo_moe_v17_params_size"));
         assert(fn_moe_sz != nullptr);
-        assert(fn_moe_sz() == static_cast<int>(sizeof(rt::V17MoeParams)));
+        assert(fn_moe_sz() == static_cast<int>(sizeof(mimo::V17MoeParams)));
         dlclose(h_moe);
     }
     if (fs::exists(kdir / "liblaminar_xgmi.so")) {
@@ -954,8 +1006,8 @@ void test_lam_binary_cache_format() {
 
     // 2. Write .lam rank file & validate round-trip header + tensor table + O_DIRECT/buffered payload integrity
     const uint64_t model_hash = 0xCAFEBABE12345678ULL;
-    const uint32_t flags = rt::LAM_FLAG_HAS_DFLASH;
-    fs::path lam_path = rt::lam_rank_file_path(tmp_dir.string(), model_hash, 4, 2);
+    const uint32_t flags = rt::LAM_FLAG_HAS_DRAFT;
+    fs::path lam_path = rt::lam_rank_file_path(tmp_dir.string(), "testmodel", model_hash, 4, 2);
     rt::write_lam_file_host(lam_path, model_hash, 4, 2, flags, layout.entries(), src_arena.data(), src_arena.size());
 
     rt::LamFileHeader hdr{};
@@ -1139,15 +1191,11 @@ void test_gpu_verify_sampler_and_shadow_scheduler() {
             c.elastic_ragged_spec = true;
             return c;
         }
-        bool supports_dflash() const override { return true; }
+        bool supports_speculative() const override { return true; }
         bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>&) const override { return true; }
         void load() override {}
-        std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
-            return std::make_unique<ThinkTagReasoningParser>();
-        }
-        std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
-            return std::make_unique<MiMoToolCallParser>();
-        }
+        std::string default_reasoning_parser() const override { return "think_tag"; }
+        std::string default_tool_call_parser() const override { return "mimo_xml"; }
         std::vector<int32_t> encode_text(std::string_view text) const override {
             std::vector<int32_t> ids;
             for (unsigned char c : text) ids.push_back(c);
@@ -1442,15 +1490,11 @@ public:
         c.piggyback_mixed_batch = true;
         return c;
     }
-    bool supports_dflash() const override { return true; }
+    bool supports_speculative() const override { return true; }
     bool supports_piggyback() const override { return true; }
     void load() override {}
-    std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
-        return std::make_unique<ThinkTagReasoningParser>();
-    }
-    std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
-        return std::make_unique<MiMoToolCallParser>();
-    }
+    std::string default_reasoning_parser() const override { return "think_tag"; }
+    std::string default_tool_call_parser() const override { return "mimo_xml"; }
     std::vector<int32_t> encode_text(std::string_view text) const override {
         std::vector<int32_t> ids;
         for (unsigned char c : text) if (c != 0) ids.push_back(c);
@@ -1842,12 +1886,8 @@ void test_laminar3_execution_contract() {
         }
         SpatialPartitionPlan spatial_plan() const override { return sp_; }
         void load() override {}
-        std::unique_ptr<ReasoningParser> create_reasoning_parser(bool) const override {
-            return std::make_unique<ThinkTagReasoningParser>();
-        }
-        std::unique_ptr<ToolCallParser> create_tool_call_parser() const override {
-            return std::make_unique<MiMoToolCallParser>();
-        }
+        std::string default_reasoning_parser() const override { return "think_tag"; }
+        std::string default_tool_call_parser() const override { return "mimo_xml"; }
         std::vector<int32_t> encode_text(std::string_view t) const override {
             std::vector<int32_t> ids;
             for (unsigned char c : t) if (c != 0) ids.push_back(c);

@@ -94,59 +94,18 @@ void paged_attention_fp8_fnuz(
     hipStream_t stream,
     int total_q = -1);
 
-// Exact MiMo MoE router top-8 selection (sigmoid + e_score_correction_bias + normalized topk probs)
-// logits_f32: [M, E], bias_f32: [E] -> out_ids: [M, topk] int32, out_tw: [M, topk] fp32
-void mimo_router_topk(
-    const float* logits_f32, const float* bias_f32,
-    int32_t* out_ids, float* out_tw,
-    int M, int E, int topk, hipStream_t stream);
-
 // Build `[max_pos, rotary_dim]` BF16 `[cos, sin]` table on GPU
 void build_rope_cache_bf16(
     uint16_t* out, int max_pos, int rotary_dim, double theta, hipStream_t stream);
 
-// DFlash context KV scatter (K-RMSNorm + rotary_dim=64 RoPE + V * 0.612 across 5 layers)
-void dflash_ctx_kv_scatter(
-    const uint16_t* flat_kv,             // [M, 5 * 2 * nkv * 128]
-    const uint16_t* const k_norm_w[5],   // 5 x [128] BF16
-    const uint16_t* cos_sin_swa,         // [max_pos, 64] BF16
-    const int64_t* positions,            // [M]
-    const int64_t* kv_locs,              // [M]
-    uint16_t* const k_caches[5],         // 5 x [kv_cap, nkv, 128]
-    uint16_t* const v_caches[5],         // 5 x [kv_cap, nkv, 128]
-    int64_t k_stride_tok, int64_t v_stride_tok,
-    int M, float eps, float v_scale, hipStream_t stream, int nkv = 2);
-// Copy `[M, H]` into slot `slot_idx` of `[M, 5*H]` aux concat buffer
-void capture_aux_slot(
-    const uint16_t* resid, uint16_t* aux_cat, int slot_idx, int M, int H, hipStream_t stream);
-
-// GPU weight packing kernels (fast, zero-CPU-bottleneck weight conversion at model load!)
-// 1. E4M3FN -> E4M3FNUZ + 2x scale
+// Generic FP8 weight conversion helpers
+// 1. E4M3FN -> E4M3FNUZ + scale
 void convert_e4m3fn_to_fnuz(const uint8_t* src, uint8_t* dst, size_t n, hipStream_t stream);
 void scale_f32(const float* src, float* dst, float mult, size_t n, hipStream_t stream);
 // 2. Dequant block-128 FP8 E4M3FNUZ [N, K] + scale [ceil(N/128), ceil(K/128)] -> BF16 [N, K]
 void dequant_fp8_blk128_to_bf16(
     const uint8_t* w_fnuz, const float* s_2x, uint16_t* out_bf16,
     int N, int K, hipStream_t stream);
-// 3. Pack FP8 QKV [N, 4096] -> [N/16, 32, 2, 4, 16, 16]
-void pack_fp8_qkv_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
-// 4. Pack FP8 Dense Linear [N, K] -> [N/16, K/128, 2, 4, 16, 2, 2, 4]
-void pack_fp8_dense_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
-// 5. Pack BF16 MFMA [N, K] -> [N/16, K/64, 2, 4, 16, 8]
-void pack_bf16_mfma_gpu(const uint16_t* src, uint16_t* dst, int N, int K, hipStream_t stream);
-// 6. Quantize & pack BF16 o_proj [N, K] -> blk128 INT8 w_pack + bf16 s_pack
-void pack_o_proj_w8a16_gpu(const uint16_t* w_bf16, int8_t* w_pack, uint16_t* s_pack, int N, int K, hipStream_t stream);
-// 7. Quantize & pack DFlash gate_up [2*I, 4096] -> interleaved blk128 INT8 + packed u32 scales
-void pack_draft_gu_w128_gpu(const uint16_t* w13_bf16, int8_t* w_pack, uint32_t* s_pack, int I_loc, hipStream_t stream);
-// 8. Quantize & pack DFlash down [4096, I] -> blk128 INT8 + bf16 scales
-void pack_draft_down_w128_gpu(const uint16_t* w2_bf16, int8_t* w_pack, uint16_t* s_pack, int I_loc, hipStream_t stream);
-// 9. Quantize & pack LM-head shard [nvalid, 4096] -> shared INT8 pack + f32 scale + VocabMeta16 [n_pad, 4]
-void pack_lm_head_i8_meta_gpu(
-    const uint16_t* w_bf16, uint8_t* w_pack, float* w_scale, float* tv_meta,
-    int nvalid, int nvb, hipStream_t stream);
-// 10. Pack BF16 LM-head shard [nvalid, 4096] -> [nvb, 4, 128(NK32), 2, 64, 16B] for exact BF16 MFMA LM-head (~72 us!)
-void pack_lm_head_bf16_gpu(const uint16_t* w_bf16, uint16_t* w_pack, int nvalid, int nvb, hipStream_t stream);
-// 11. Per-row FP8 E4M3FNUZ dynamic quantization: x_bf16[M, K] -> x_fp8[M, K] + scale_f32[M]
 void quant_per_token_fp8_fnuz(
     const uint16_t* x_bf16, uint8_t* x_fp8, float* scale_f32,
     int M, int K, hipStream_t stream);
@@ -166,18 +125,6 @@ void silu_mul_to_fp8_fnuz(
 void requant_fp8_blk128_to_per_row(
     const uint8_t* w_blk, const float* s_blk, uint8_t* w_row, float* s_row,
     int N, int K, hipStream_t stream);
-// 13. Batched DFlash QK-RMSNorm + RoPE(rotary_dim=64) + KV cache scatter for arbitrary M (bs=1..64 -> M=8..512!)
-void dflash_qkv_norm_rope_kv(
-    const uint16_t* qkv,          // [M, (nq + 2*nkv) * 128] BF16
-    const uint16_t* q_norm_w,     // [128]
-    const uint16_t* k_norm_w,     // [128]
-    const uint16_t* cos_sin_swa,  // [max_pos, 64]
-    const int64_t* positions,     // [M]
-    const int64_t* kv_locs,       // [M]
-    uint16_t* q_out,              // [M, nq * 128]
-    uint16_t* k_cache,            // [kv_cap, nkv, 128]
-    uint16_t* v_cache,            // [kv_cap, nkv, 128]
-    int M, int nq, int nkv, float eps, float v_scale, hipStream_t stream);
 // 14. Fast GPU-side greedy verify chain walk for batched DFlash (B requests x 8 slots)
 void batch_greedy_verify_advance_gpu(
     const int64_t* pred_ids, const int32_t* draft_cands, const uint8_t* has_draft,
@@ -285,8 +232,8 @@ void batch_build_verify_inputs_gpu(
     float* stoch_inv_t,              // [B_pad * W]
     int32_t* stoch_draft_toks,       // [B_pad * W]
     hipStream_t stream,
-    int32_t* out_valid_rows = nullptr);  // optional [1] int32 active compacted row count M_active for V17 MoE
-// Cross-GPU TP4 Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + DFlash Context Prep (single launch!).
+    int32_t* out_valid_rows = nullptr,  // optional [1] int32 active compacted row count M_active
+    int64_t pad_token_id = 0);          // safe token ID for inactive padded rows
 // head_mode: 1 = greedy (if M_pad<=64 reads pre-reduced pred_ids_i64; else xGMI reduces shard_argmax_vals/ids),
 //            2 = stochastic (xGMI reduces shard top-64 + exact LSE + dtok_logit, runs Philox4x32 rejection sampling).
 void tp4_verify_reject_advance_gpu(
@@ -334,7 +281,7 @@ void batch_build_draft_inputs_gpu(
     int32_t* dyn_kv_offsets,         // [B_pad + 1]
     int32_t* dyn_q_offsets,          // [B_pad + 1]
     hipStream_t stream,
-    int dflash_sliding_window = 1024);  // nonpositive keeps the entire prefix
+    int draft_sliding_window = 1024);  // nonpositive keeps the entire prefix
 
 // Cross-GPU TP4 Post-Draft argmax merge + update cand_tokens[b, 1..W-1] + advance burst step counter.
 void tp4_draft_post_advance_gpu(
@@ -455,19 +402,6 @@ void scatter_kv_dp4_to_tp4_bf16(
     const uint16_t* src_dp4, uint16_t* dst_tp4,
     const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream,
     const int32_t* dst_slots = nullptr, bool dst_is_fp8 = false);
-// Fast 1-launch GPU flag-only IPC reset (~12 us vs ~5 ms for 280MB hipMemsetAsync!)
-// Clears ONLY the small flag tails in mq_ipc_buf, xo_ipc_buf (legacy+HI), dh_ipc_buf,
-// plus ctl/tag/rdy/done_cnt/pflags buffers, and sets mq_ctl[0]=xo_ctl[0]=dh_ctl[0]=1.
-void reset_ipc_flags_fast(
-    uint8_t* mq_ipc, uint8_t* xo_ipc, uint8_t* dh_ipc, size_t dh_ipc_bytes,
-    void* dh_part, size_t dh_part_bytes,
-    uint32_t* mq_ctl, uint32_t* xo_ctl, uint32_t* dh_ctl,
-    uint32_t* mq_ch_ready, uint32_t* xo_ss_tag,
-    uint32_t* xo_router_flags, uint32_t* xo_qkv_cnt,
-    uint32_t* dfm_rdy_x, uint32_t* dfm_rdy_inter, uint32_t* dfm_rdy_a,
-    uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32,
-    hipStream_t stream);
-
 // GPU-side Phase-Aware Dual-Queue Gate (zero host sync, system-coherent sc0+sc1):
 //   - `decode_gate_set`: Express stream sets *flag=1 at step entry, 0 at exit (<0.5 us).
 //   - `bulk_phase_gate_wait`: SpatialBulk stream waits ONLY before BW/xGMI-heavy phases (MoE/AR)

@@ -225,19 +225,45 @@ ReasoningParseResult ThinkTagReasoningParser::flush() {
 }
 
 // ---------------------------------------------------------------------------
-// MiMoToolCallParser
+// XmlToolCallParser (XML <function=..><parameter=..> + JSON fallback)
 // ---------------------------------------------------------------------------
-MiMoToolCallParser::MiMoToolCallParser(bool allow_unknown_tools)
+XmlToolCallParser::XmlToolCallParser(bool allow_unknown_tools)
     : allow_unknown_tools_(allow_unknown_tools) {
     reset();
 }
 
-void MiMoToolCallParser::reset() {
+void XmlToolCallParser::reset() {
     buf_.clear();
     next_tool_index_ = 0;
 }
 
-static std::vector<std::pair<std::string, Json>> parse_mimo_tool_block(std::string_view body, const Json& tools) {
+static std::vector<std::pair<std::string, Json>> parse_json_tool_block(std::string_view body) {
+    std::vector<std::pair<std::string, Json>> calls;
+    std::string trimmed = trim_copy(body);
+    if (trimmed.empty() || (trimmed[0] != '{' && trimmed[0] != '[')) return calls;
+    try {
+        Json j = Json::parse(trimmed);
+        auto handle_one = [&](const Json& item) {
+            if (!item.is_object() || !item.contains("name")) return;
+            std::string fname = item.at("name").as_string();
+            Json args = item.contains("arguments") ? item.at("arguments") : item.at("parameters");
+            if (args.is_string()) {
+                try { args = Json::parse(args.as_string()); } catch (...) { args = Json::object(); }
+            }
+            if (!args.is_object()) args = Json::object();
+            calls.emplace_back(std::move(fname), std::move(args));
+        };
+        if (j.is_array()) {
+            for (const auto& it : j.as_array()) handle_one(it);
+        } else {
+            handle_one(j);
+        }
+    } catch (...) {
+    }
+    return calls;
+}
+
+static std::vector<std::pair<std::string, Json>> parse_xml_tool_block(std::string_view body, const Json& tools) {
     std::vector<std::pair<std::string, Json>> calls;
 
     // 1. Native MiMo XML: <function=NAME><parameter=K>V</parameter></function>
@@ -293,32 +319,10 @@ static std::vector<std::pair<std::string, Json>> parse_mimo_tool_block(std::stri
     if (!calls.empty()) return calls;
 
     // 2. Fallback: raw JSON inside <tool_call>...</tool_call>
-    std::string trimmed = trim_copy(body);
-    if (!trimmed.empty() && (trimmed[0] == '{' || trimmed[0] == '[')) {
-        try {
-            Json j = Json::parse(trimmed);
-            auto handle_one = [&](const Json& item) {
-                if (!item.is_object() || !item.contains("name")) return;
-                std::string fname = item.at("name").as_string();
-                Json args = item.contains("arguments") ? item.at("arguments") : item.at("parameters");
-                if (args.is_string()) {
-                    try { args = Json::parse(args.as_string()); } catch (...) { args = Json::object(); }
-                }
-                if (!args.is_object()) args = Json::object();
-                calls.emplace_back(std::move(fname), std::move(args));
-            };
-            if (j.is_array()) {
-                for (const auto& it : j.as_array()) handle_one(it);
-            } else {
-                handle_one(j);
-            }
-        } catch (...) {
-        }
-    }
-    return calls;
+    return parse_json_tool_block(body);
 }
 
-ToolParseResult MiMoToolCallParser::parse_complete(std::string_view text, const Json& tools) {
+ToolParseResult XmlToolCallParser::parse_complete(std::string_view text, const Json& tools) {
     constexpr std::string_view kOpen = "<tool_call>";
     constexpr std::string_view kClose = "</tool_call>";
     ToolParseResult out;
@@ -342,7 +346,7 @@ ToolParseResult MiMoToolCallParser::parse_complete(std::string_view text, const 
         }
         if (s > cursor) out.normal_text.append(text.substr(cursor, s - cursor));
 
-        auto parsed = parse_mimo_tool_block(text.substr(s + kOpen.size(), e - (s + kOpen.size())), tools);
+        auto parsed = parse_xml_tool_block(text.substr(s + kOpen.size(), e - (s + kOpen.size())), tools);
         bool emitted = false;
         for (const auto& [fname, args] : parsed) {
             if (!known.empty() && known.find(fname) == known.end() && !allow_unknown_tools_) {
@@ -363,7 +367,7 @@ ToolParseResult MiMoToolCallParser::parse_complete(std::string_view text, const 
     return out;
 }
 
-ToolParseResult MiMoToolCallParser::parse_delta(std::string_view delta, const Json& tools) {
+ToolParseResult XmlToolCallParser::parse_delta(std::string_view delta, const Json& tools) {
     constexpr std::string_view kOpen = "<tool_call>";
     constexpr std::string_view kClose = "</tool_call>";
     ToolParseResult out;
@@ -407,7 +411,7 @@ ToolParseResult MiMoToolCallParser::parse_delta(std::string_view delta, const Js
     return out;
 }
 
-ToolParseResult MiMoToolCallParser::flush(const Json& /*tools*/) {
+ToolParseResult XmlToolCallParser::flush(const Json& /*tools*/) {
     ToolParseResult out;
     if (!buf_.empty()) {
         out.normal_text = std::move(buf_);
@@ -416,6 +420,211 @@ ToolParseResult MiMoToolCallParser::flush(const Json& /*tools*/) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// HermesJsonToolCallParser
+// ---------------------------------------------------------------------------
+HermesJsonToolCallParser::HermesJsonToolCallParser(
+    std::string open_tag, std::string close_tag, bool allow_unknown_tools)
+    : open_tag_(std::move(open_tag)),
+      close_tag_(std::move(close_tag)),
+      allow_unknown_tools_(allow_unknown_tools) {
+    reset();
+}
+
+void HermesJsonToolCallParser::reset() {
+    buf_.clear();
+    next_tool_index_ = 0;
+}
+
+ToolParseResult HermesJsonToolCallParser::parse_complete(std::string_view text, const Json& tools) {
+    ToolParseResult out;
+    if (text.find(open_tag_) == std::string_view::npos) {
+        out.normal_text = std::string(text);
+        return out;
+    }
+    auto known = known_tool_names(tools);
+    size_t cursor = 0;
+    while (cursor < text.size()) {
+        size_t s = text.find(open_tag_, cursor);
+        if (s == std::string_view::npos) {
+            out.normal_text.append(text.substr(cursor));
+            break;
+        }
+        size_t e = text.find(close_tag_, s + open_tag_.size());
+        if (e == std::string_view::npos) {
+            out.normal_text.append(text.substr(cursor));
+            break;
+        }
+        if (s > cursor) out.normal_text.append(text.substr(cursor, s - cursor));
+        auto parsed = parse_json_tool_block(text.substr(s + open_tag_.size(), e - (s + open_tag_.size())));
+        bool emitted = false;
+        for (const auto& [fname, args] : parsed) {
+            if (!known.empty() && known.find(fname) == known.end() && !allow_unknown_tools_) continue;
+            ParsedToolCall tc;
+            tc.id = new_call_id();
+            tc.name = fname;
+            tc.arguments = args.dump();
+            out.tool_calls.push_back(std::move(tc));
+            emitted = true;
+        }
+        if (!emitted) out.normal_text.append(text.substr(s, e + close_tag_.size() - s));
+        cursor = e + close_tag_.size();
+    }
+    return out;
+}
+
+ToolParseResult HermesJsonToolCallParser::parse_delta(std::string_view delta, const Json& tools) {
+    ToolParseResult out;
+    if (delta.empty()) return out;
+    buf_.append(delta);
+    while (!buf_.empty()) {
+        size_t s = buf_.find(open_tag_);
+        if (s == std::string::npos) {
+            size_t hold = partial_suffix_len(buf_, open_tag_);
+            size_t emit = buf_.size() - hold;
+            if (emit > 0) {
+                out.normal_text.append(buf_, 0, emit);
+                buf_.erase(0, emit);
+            }
+            break;
+        }
+        if (s > 0) {
+            out.normal_text.append(buf_, 0, s);
+            buf_.erase(0, s);
+        }
+        size_t e = buf_.find(close_tag_, open_tag_.size());
+        if (e == std::string::npos) break;
+        std::string block = buf_.substr(0, e + close_tag_.size());
+        buf_.erase(0, e + close_tag_.size());
+        auto res = parse_complete(block, tools);
+        out.normal_text += res.normal_text;
+        for (auto& tc : res.tool_calls) {
+            ToolCallDelta td;
+            td.index = next_tool_index_++;
+            td.id = tc.id;
+            td.name = tc.name;
+            td.arguments = tc.arguments;
+            out.tool_deltas.push_back(std::move(td));
+            out.tool_calls.push_back(std::move(tc));
+        }
+    }
+    return out;
+}
+
+ToolParseResult HermesJsonToolCallParser::flush(const Json& /*tools*/) {
+    ToolParseResult out;
+    if (!buf_.empty()) {
+        out.normal_text = std::move(buf_);
+        buf_.clear();
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// ReasoningParserRegistry & ToolCallParserRegistry
+// ---------------------------------------------------------------------------
+ReasoningParserRegistry& ReasoningParserRegistry::instance() {
+    static ReasoningParserRegistry reg;
+    return reg;
+}
+
+void ReasoningParserRegistry::register_parser(std::string name, Factory factory) {
+    for (auto& e : entries_) {
+        if (e.name == name) {
+            e.factory = std::move(factory);
+            return;
+        }
+    }
+    entries_.push_back({std::move(name), std::move(factory)});
+}
+
+bool ReasoningParserRegistry::has(std::string_view name) const {
+    if (name.empty() || name == "none") return true;
+    for (const auto& e : entries_) {
+        if (e.name == name) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> ReasoningParserRegistry::list() const {
+    std::vector<std::string> out;
+    out.reserve(entries_.size() + 1);
+    for (const auto& e : entries_) out.push_back(e.name);
+    out.push_back("none");
+    return out;
+}
+
+std::unique_ptr<ReasoningParser> ReasoningParserRegistry::create(std::string_view name, bool enable_thinking) const {
+    if (name.empty() || name == "none") return nullptr;
+    for (const auto& e : entries_) {
+        if (e.name == name) return e.factory(enable_thinking);
+    }
+    throw std::invalid_argument("Unknown reasoning parser: '" + std::string(name) + "'");
+}
+
+ToolCallParserRegistry& ToolCallParserRegistry::instance() {
+    static ToolCallParserRegistry reg;
+    return reg;
+}
+
+void ToolCallParserRegistry::register_parser(std::string name, Factory factory) {
+    for (auto& e : entries_) {
+        if (e.name == name) {
+            e.factory = std::move(factory);
+            return;
+        }
+    }
+    entries_.push_back({std::move(name), std::move(factory)});
+}
+
+bool ToolCallParserRegistry::has(std::string_view name) const {
+    if (name.empty() || name == "none") return true;
+    for (const auto& e : entries_) {
+        if (e.name == name) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> ToolCallParserRegistry::list() const {
+    std::vector<std::string> out;
+    out.reserve(entries_.size() + 1);
+    for (const auto& e : entries_) out.push_back(e.name);
+    out.push_back("none");
+    return out;
+}
+
+std::unique_ptr<ToolCallParser> ToolCallParserRegistry::create(std::string_view name) const {
+    if (name.empty() || name == "none") return nullptr;
+    for (const auto& e : entries_) {
+        if (e.name == name) return e.factory();
+    }
+    throw std::invalid_argument("Unknown tool-call parser: '" + std::string(name) + "'");
+}
+
+void register_builtin_parsers() {
+    static const bool registered = []() {
+        auto& r = ReasoningParserRegistry::instance();
+        r.register_parser("think_tag", [](bool /*enable_thinking*/) {
+            return std::make_unique<ThinkTagReasoningParser>("<think>", "</think>", false, true);
+        });
+        r.register_parser("deepseek_r1", [](bool enable_thinking) {
+            return std::make_unique<ThinkTagReasoningParser>("<think>", "</think>", enable_thinking, true);
+        });
+        r.register_parser("qwen3", [](bool /*enable_thinking*/) {
+            return std::make_unique<ThinkTagReasoningParser>("<think>", "</think>", false, true);
+        });
+
+        auto& t = ToolCallParserRegistry::instance();
+        t.register_parser("mimo_xml", []() {
+            return std::make_unique<XmlToolCallParser>(true);
+        });
+        t.register_parser("hermes", []() {
+            return std::make_unique<HermesJsonToolCallParser>("<tool_call>", "</tool_call>", true);
+        });
+        return true;
+    }();
+    (void)registered;
+}
 // ---------------------------------------------------------------------------
 // ChatResponseParser
 // ---------------------------------------------------------------------------

@@ -15,10 +15,9 @@ constexpr uint32_t LAM_FORMAT_VERSION = 1;
 constexpr uint64_t LAM_PAGE_ALIGN = 4096;
 constexpr uint64_t LAM_TENSOR_ALIGN = 256;
 
-/// Header flags
-constexpr uint32_t LAM_FLAG_HAS_DFLASH = 1u << 0;
-constexpr uint32_t LAM_FLAG_HAS_DP4_EP4 = 1u << 1;
-
+/// Header flags (model-agnostic bit flags)
+constexpr uint32_t LAM_FLAG_HAS_DRAFT = 1u << 0;
+constexpr uint32_t LAM_FLAG_HAS_DP_EP = 1u << 1;
 /// Fixed 128-byte binary header at offset 0 of every per-rank `.lam.r{rank}` file.
 struct LamFileHeader {
     char magic[8];            // "LAMCACHE"
@@ -28,7 +27,7 @@ struct LamFileHeader {
     uint32_t tp_size;         // 4
     uint32_t flags;           // LAM_FLAG_*
     uint32_t num_tensors;     // Number of LamTensorEntry records immediately following header
-    uint64_t model_hash;      // Fingerprint of model config + safetensors index + DFlash + dedup schema
+    uint64_t model_hash;      // Fingerprint of model config + safetensors index + package-supplied extra files + schema
     uint64_t arena_bytes;     // Exact size of GPU weight arena slab (256B-aligned)
     uint64_t payload_offset;  // File offset of arena payload (4096B-aligned for O_DIRECT)
     uint64_t payload_bytes;   // File payload size (4096B-rounded up from arena_bytes)
@@ -55,15 +54,27 @@ inline uint64_t align_up_u64(uint64_t v, uint64_t align) {
 uint64_t fnv1a64(const void* data, size_t nbytes, uint64_t seed = 14695981039346656037ULL);
 uint64_t fnv1a64_str(std::string_view s, uint64_t seed = 14695981039346656037ULL);
 
+/// Extra file or string tag to include in a model package's `.lam` cache fingerprint (hashed in order).
+struct LamFingerprintItem {
+    std::string tag;             // Non-empty -> hash tag string directly
+    std::filesystem::path path;  // Used when `tag` is empty -> hash file metadata (or contents)
+    bool hash_contents = false;
+
+    static LamFingerprintItem from_tag(std::string t) { return {std::move(t), {}, false}; }
+    static LamFingerprintItem from_file(std::filesystem::path p, bool contents = false) {
+        return {{}, std::move(p), contents};
+    }
+};
+
 /// Build a canonical model fingerprint hash covering model config, index.json,
-/// shard0/dflash/mask_embedding file metadata, architecture, and cache schema version.
+/// model-package-supplied extra items (files/tags hashed in order),
+/// architecture, and cache schema version.
 uint64_t compute_model_fingerprint(
     const std::string& model_path,
-    const std::string& dflash_path,
+    const std::vector<LamFingerprintItem>& extra_items,
     int tp_size,
     const std::string& arch,
     uint32_t schema_tag);
-
 /// Compute deterministic header + tensor-table checksum.
 uint64_t compute_lam_header_checksum(const LamFileHeader& hdr, const std::vector<LamTensorEntry>& entries);
 
@@ -82,13 +93,13 @@ private:
     uint64_t h_ = 14695981039346656037ULL;
 };
 
-/// Build path `<cache_dir>/mimo_tp<tp>_<hash_hex>.lam.r<rank>`.
+/// Build path `<cache_dir>/<model_tag>_tp<tp>_<hash_hex>.lam.r<rank>`.
 std::filesystem::path lam_rank_file_path(
     const std::string& cache_dir,
+    std::string_view model_tag,
     uint64_t model_hash,
     int tp_size,
     int rank);
-
 /// Validate header + tensor table from disk (returns true if valid and matches expected metadata).
 bool read_and_validate_lam_header(
     const std::filesystem::path& path,

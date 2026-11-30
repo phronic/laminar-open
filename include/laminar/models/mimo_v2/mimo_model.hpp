@@ -4,13 +4,13 @@
 #include "laminar/core/config.hpp"
 #include "laminar/core/json.hpp"
 #include "laminar/media/media.hpp"
+#include "laminar/models/mimo_v2/mimo_gpu_ops.hpp"
+#include "laminar/models/mimo_v2/mimo_runtime.hpp"
 #include "laminar/models/mimo_v2/multimodal_gpu.hpp"
 #include "laminar/models/model_package.hpp"
-#include "laminar/runtime/aql_runtime.hpp"
+#include "laminar/runtime/gpu_ops.hpp"
 #include "laminar/runtime/lam_cache.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
-#include "laminar/runtime/gpu_ops.hpp"
-
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -63,7 +63,7 @@ public:
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_ids_; }
     EngineCapabilities capabilities() const override;
     SpatialPartitionPlan spatial_plan() const override;
-    bool supports_dflash() const override { return has_dflash_; }
+    bool supports_speculative() const override { return has_dflash_; }
     bool supports_piggyback() const override { return has_dflash_; }
     bool supports_vision() const override { return mm_enc_ && mm_enc_->has_vision(); }
     bool supports_audio() const override { return mm_enc_ && mm_enc_->has_audio(); }
@@ -74,8 +74,8 @@ public:
     void load() override;
     void pack_cache(const std::string& cache_dir) override;
 
-    std::unique_ptr<ReasoningParser> create_reasoning_parser(bool enable_thinking) const override;
-    std::unique_ptr<ToolCallParser> create_tool_call_parser() const override;
+    std::string default_reasoning_parser() const override { return "think_tag"; }
+    std::string default_tool_call_parser() const override { return "mimo_xml"; }
 
     std::vector<int32_t> encode_text(std::string_view text) const override;
     std::string decode_tokens(const std::vector<int32_t>& ids, bool skip_special_tokens = true) const override;
@@ -706,8 +706,13 @@ private:
     media::VisualPreprocessConfig vis_cfg_;
     media::VisualPreprocessConfig vid_cfg_;
     media::AudioPreprocessConfig aud_cfg_;
+    std::string resolved_dflash_path() const;
+    std::string resolved_audio_tokenizer_path() const;
 
-    std::unique_ptr<rt::AqlRuntime> aql_;
+    std::string solo_m16_mode_ = "auto";
+    float dflash_prob_prune_tau_ = 0.112f;
+    bool enable_targeted_verify_i8_ = false;
+    std::unique_ptr<MiMoRuntime> aql_;
     std::unique_ptr<MiMoMultimodalEncoders> mm_enc_;
     std::shared_ptr<KVTransferBackend> kv_xfer_;
     std::shared_ptr<StateTransferBackend> swa_state_xfer_;

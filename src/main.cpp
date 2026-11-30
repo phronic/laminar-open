@@ -26,14 +26,17 @@ void print_usage() {
         "Laminar — Native C++20/HIP GPU-Resident HSA/AQL Multimodal LLM Server\n\n"
         "Usage:\n"
         "  laminar models\n"
+        "  laminar parsers\n"
         "  laminar pack  --model-path <DIR> --lam-cache-dir <DIR> [options]\n"
         "  laminar serve --model-path <DIR> [options]\n\n"
         "Options:\n"
         "  --model-path <DIR>            Path to HF model directory (required)\n"
         "  --served-model-name <NAME>    Public model ID exposed in /v1/models\n"
         "  --kernel-dir <DIR>            Directory with compiled .so/.elf kernels (default: <exe_dir>/kernels)\n"
-        "  --dflash-path <DIR>           Optional DFlash draft model path (default: <model>/dflash)\n"
-        "  --audio-tokenizer-path <DIR>  Optional audio tokenizer path (default: <model>/audio_tokenizer)\n"
+        "  --draft-model-path <DIR>      Optional speculative draft model path (alias: --dflash-path)\n"
+        "  --reasoning-parser <NAME>     Override reasoning parser (default: model package default; 'none' disables)\n"
+        "  --tool-call-parser <NAME>     Override tool-call parser (default: model package default; 'none' disables)\n"
+        "  --model-opt <K=V>             Model-package-specific option (repeatable)\n"
         "  --host <ADDR>                 Bind address (default: 0.0.0.0)\n"
         "  --port <PORT>                 TCP port (default: 8080)\n"
         "  --kv-pool-tokens <N>          Total KV token slots per GPU (default: 65536)\n"
@@ -67,15 +70,14 @@ void print_usage() {
         "  --enable-dp4-ep4              Enable Dual-Topology TP4 <-> DP4+EP4 hot-switch (default: on)\n"
         "  --disable-dp4-ep4             Disable DP4+EP4 throughput plane (TP4 only)\n"
         "  --dp4-ep4-min-bs <N>          Batch size threshold to hot-switch to DP4+EP4 (default: 65)\n"
-        "  --disable-dflash              Disable DFlash speculative AQL burst\n"
+        "  --disable-speculative         Disable native speculative decoding (alias: --disable-dflash)\n"
         "  --adaptive-spec               Enable adaptive speculation length K(B) (default: enabled)\n"
         "  --no-adaptive-spec            Disable adaptive speculation length (fixed block_size=8)\n"
         "  --spec-block-size <MODE>      Override spec block size: auto | 3 | 4 | 5 | 6 | 8 | 16 (default: auto)\n"
-        "  --solo-m16-mode <MODE>        Solo M=16 mode: auto | off | direct16 | chained16 | tree16 (default: auto)\n"
         "  --disable-multimodal          Disable vision + audio encoders\n"
         "  --disable-vision              Disable vision encoder\n"
         "  --disable-audio               Disable audio encoder\n"
-        "  --lam-cache-dir <DIR>         Directory for pre-compiled .lam.r{0..3} direct-DMA binary weight cache\n"
+        "  --lam-cache-dir <DIR>         Directory for pre-compiled .lam.r{rank} direct-DMA binary weight cache\n"
         "  --cache-dir <DIR>             Alias for --lam-cache-dir\n"
         "  --no-lam-direct               Disable O_DIRECT for .lam reads/writes (use OS page cache)\n"
         "  --lam-read-only               Load from .lam cache on hit, do not write on cache miss\n");
@@ -84,6 +86,7 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    laminar::register_builtin_parsers();
     laminar::register_builtin_model_packages();
 
     if (argc < 2) {
@@ -96,6 +99,16 @@ int main(int argc, char** argv) {
         auto list = laminar::ModelRegistry::instance().list_packages();
         std::printf("Registered Laminar C++ model packages:");
         for (const auto& name : list) std::printf(" %s", name.c_str());
+        std::printf("\n");
+        return 0;
+    }
+    if (cmd == "parsers") {
+        auto rp = laminar::ReasoningParserRegistry::instance().list();
+        auto tp = laminar::ToolCallParserRegistry::instance().list();
+        std::printf("Reasoning parsers:");
+        for (const auto& name : rp) std::printf(" %s", name.c_str());
+        std::printf("\nTool-call parsers:");
+        for (const auto& name : tp) std::printf(" %s", name.c_str());
         std::printf("\n");
         return 0;
     }
@@ -121,8 +134,19 @@ int main(int argc, char** argv) {
         if (a == "--model-path") cfg.model_path = need_val("--model-path");
         else if (a == "--served-model-name") cfg.served_model_name = need_val("--served-model-name");
         else if (a == "--kernel-dir") cfg.kernel_dir = need_val("--kernel-dir");
-        else if (a == "--dflash-path") cfg.dflash_path = need_val("--dflash-path");
-        else if (a == "--audio-tokenizer-path") cfg.audio_tokenizer_path = need_val("--audio-tokenizer-path");
+        else if (a == "--draft-model-path" || a == "--dflash-path") cfg.draft_model_path = need_val(a.c_str());
+        else if (a == "--reasoning-parser") cfg.reasoning_parser = need_val("--reasoning-parser");
+        else if (a == "--tool-call-parser") cfg.tool_call_parser = need_val("--tool-call-parser");
+        else if (a == "--model-opt") {
+            std::string kv = need_val("--model-opt");
+            size_t eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::fprintf(stderr, "Invalid --model-opt '%s' (expected key=value)\n", kv.c_str());
+                return 2;
+            }
+            cfg.model_options[kv.substr(0, eq)] = kv.substr(eq + 1);
+        }
+        else if (a == "--audio-tokenizer-path") cfg.model_options["audio_tokenizer_path"] = need_val("--audio-tokenizer-path");
         else if (a == "--host") cfg.host = need_val("--host");
         else if (a == "--port") cfg.port = std::stoi(need_val("--port"));
         else if (a == "--kv-pool-tokens") cfg.kv_pool_tokens = std::stoi(need_val("--kv-pool-tokens"));
@@ -152,9 +176,9 @@ int main(int argc, char** argv) {
         else if (a == "--disable-ep4-fp8-combine") cfg.enable_ep4_fp8_combine = false;
         else if (a == "--disable-elastic-spec") cfg.enable_elastic_spec = false;
         else if (a == "--disable-expert-weaving") cfg.enable_expert_weaving = false;
-        else if (a == "--dflash-prune-tau") cfg.dflash_prob_prune_tau = std::stof(need_val("--dflash-prune-tau"));
-        else if (a == "--enable-targeted-verify-i8") cfg.enable_targeted_verify_i8 = true;
-        else if (a == "--disable-targeted-verify-i8") cfg.enable_targeted_verify_i8 = false;
+        else if (a == "--dflash-prune-tau") cfg.model_options["dflash_prune_tau"] = need_val("--dflash-prune-tau");
+        else if (a == "--enable-targeted-verify-i8") cfg.model_options["targeted_verify_i8"] = "true";
+        else if (a == "--disable-targeted-verify-i8") cfg.model_options["targeted_verify_i8"] = "false";
         else if (a == "--disable-piggyback") cfg.enable_piggyback = false;
         else if (a == "--piggyback-max-tokens") cfg.piggyback_max_tokens = std::stoi(need_val("--piggyback-max-tokens"));
         else if (a == "--piggyback-max-decode-seqs") cfg.piggyback_max_decode_seqs = std::stoi(need_val("--piggyback-max-decode-seqs"));
@@ -164,7 +188,7 @@ int main(int argc, char** argv) {
         else if (a == "--disable-dp4-ep4") cfg.enable_dp4_ep4 = false;
         else if (a == "--dp4-ep4-min-bs") cfg.dp4_ep4_min_bs = std::stoi(need_val("--dp4-ep4-min-bs"));
         else if (a == "--api-key") cfg.api_key = need_val("--api-key");
-        else if (a == "--disable-dflash") cfg.enable_dflash = false;
+        else if (a == "--disable-speculative" || a == "--disable-dflash") cfg.enable_speculative = false;
         else if (a == "--adaptive-spec") cfg.adaptive_spec = true;
         else if (a == "--no-adaptive-spec") cfg.adaptive_spec = false;
         else if (a == "--spec-block-size") {
@@ -185,7 +209,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Invalid --solo-m16-mode '%s' (expected auto|off|direct16|chained16|tree16)\n", v.c_str());
                 return 2;
             }
-            cfg.solo_m16_mode = v;
+            cfg.model_options["solo_m16_mode"] = v;
         }
         else if (a == "--disable-multimodal") cfg.enable_multimodal = false;
         else if (a == "--disable-vision") cfg.enable_vision = false;
@@ -223,12 +247,19 @@ int main(int argc, char** argv) {
     }
 
     try {
+        if (!cfg.reasoning_parser.empty() && !laminar::ReasoningParserRegistry::instance().has(cfg.reasoning_parser)) {
+            std::fprintf(stderr, "Error: unknown --reasoning-parser '%s'\n", cfg.reasoning_parser.c_str());
+            return 2;
+        }
+        if (!cfg.tool_call_parser.empty() && !laminar::ToolCallParserRegistry::instance().has(cfg.tool_call_parser)) {
+            std::fprintf(stderr, "Error: unknown --tool-call-parser '%s'\n", cfg.tool_call_parser.c_str());
+            return 2;
+        }
         auto model = laminar::ModelRegistry::instance().create(cfg);
         model->load();
 
         laminar::LaminarScheduler scheduler(cfg, *model);
         scheduler.start();
-
         laminar::HttpServer server(cfg, *model, scheduler);
         g_server = &server;
         std::signal(SIGINT, handle_signal);

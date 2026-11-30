@@ -4,11 +4,11 @@
 #include "laminar/core/json.hpp"
 #include "laminar/core/types.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
-
 namespace laminar {
 
 struct ReasoningParseResult {
@@ -73,11 +73,12 @@ private:
     std::string buf_;
 };
 
-/// MiMo-V2.6 native XML + JSON fallback streaming tool-call parser.
-/// Format: `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
-class MiMoToolCallParser final : public ToolCallParser {
+/// Streaming XML + JSON tool-call parser (`<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
+/// and `<tool_call>{"name":..., "arguments":...}</tool_call>`).
+/// Default for MiMo-V2.6; also works as a generic XML/Hermes-JSON tool parser.
+class XmlToolCallParser final : public ToolCallParser {
 public:
-    explicit MiMoToolCallParser(bool allow_unknown_tools = true);
+    explicit XmlToolCallParser(bool allow_unknown_tools = true);
 
     ToolParseResult parse_complete(std::string_view text, const Json& tools) override;
     ToolParseResult parse_delta(std::string_view delta, const Json& tools) override;
@@ -90,6 +91,73 @@ private:
     int next_tool_index_ = 0;
 };
 
+/// Standalone Hermes/Qwen JSON-in-tag tool-call parser (`<tool_call>{"name": ..., "arguments": ...}</tool_call>`).
+class HermesJsonToolCallParser final : public ToolCallParser {
+public:
+    explicit HermesJsonToolCallParser(
+        std::string open_tag = "<tool_call>",
+        std::string close_tag = "</tool_call>",
+        bool allow_unknown_tools = true);
+
+    ToolParseResult parse_complete(std::string_view text, const Json& tools) override;
+    ToolParseResult parse_delta(std::string_view delta, const Json& tools) override;
+    ToolParseResult flush(const Json& tools) override;
+    void reset() override;
+
+private:
+    std::string open_tag_;
+    std::string close_tag_;
+    bool allow_unknown_tools_ = true;
+    std::string buf_;
+    int next_tool_index_ = 0;
+};
+
+/// Registry of named reasoning parsers (decoupled from model packages).
+/// Model packages advertise their default parser name via `ModelPackage::default_reasoning_parser()`,
+/// and users can override it via `--reasoning-parser <name>` (`none` disables parsing).
+class ReasoningParserRegistry {
+public:
+    using Factory = std::function<std::unique_ptr<ReasoningParser>(bool enable_thinking)>;
+
+    static ReasoningParserRegistry& instance();
+
+    void register_parser(std::string name, Factory factory);
+    bool has(std::string_view name) const;
+    std::vector<std::string> list() const;
+    std::unique_ptr<ReasoningParser> create(std::string_view name, bool enable_thinking) const;
+
+private:
+    struct Entry {
+        std::string name;
+        Factory factory;
+    };
+    std::vector<Entry> entries_;
+};
+
+/// Registry of named tool-call parsers (decoupled from model packages).
+/// Model packages advertise their default parser name via `ModelPackage::default_tool_call_parser()`,
+/// and users can override it via `--tool-call-parser <name>` (`none` disables parsing).
+class ToolCallParserRegistry {
+public:
+    using Factory = std::function<std::unique_ptr<ToolCallParser>()>;
+
+    static ToolCallParserRegistry& instance();
+
+    void register_parser(std::string name, Factory factory);
+    bool has(std::string_view name) const;
+    std::vector<std::string> list() const;
+    std::unique_ptr<ToolCallParser> create(std::string_view name) const;
+
+private:
+    struct Entry {
+        std::string name;
+        Factory factory;
+    };
+    std::vector<Entry> entries_;
+};
+
+/// Explicitly register all built-in reasoning & tool-call parsers (idempotent).
+void register_builtin_parsers();
 struct CombinedParseDelta {
     std::string reasoning_content;
     std::string content;

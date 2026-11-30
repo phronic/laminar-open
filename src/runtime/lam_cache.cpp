@@ -160,7 +160,7 @@ uint64_t fnv1a64_str(std::string_view s, uint64_t seed) {
 
 uint64_t compute_model_fingerprint(
     const std::string& model_path,
-    const std::string& dflash_path,
+    const std::vector<LamFingerprintItem>& extra_items,
     int tp_size,
     const std::string& arch,
     uint32_t schema_tag) {
@@ -174,19 +174,15 @@ uint64_t compute_model_fingerprint(
     fs::path root(model_path);
     hash_file_metadata_and_contents(root / "config.json", h, true);
     hash_file_metadata_and_contents(root / "model.safetensors.index.json", h, true);
-    hash_file_metadata_and_contents(root / "model_pp0_ep0_shard0.safetensors", h, false);
-
-    if (!dflash_path.empty()) {
-        fs::path df(dflash_path);
-        h = fnv1a64_str("dflash:on", h);
-        hash_file_metadata_and_contents(df / "dflash_draft_model.safetensors", h, false);
-        hash_file_metadata_and_contents(df / "mask_embedding.pt", h, true);
-    } else {
-        h = fnv1a64_str("dflash:off", h);
+    for (const auto& item : extra_items) {
+        if (!item.tag.empty()) {
+            h = fnv1a64_str(item.tag, h);
+        } else {
+            hash_file_metadata_and_contents(item.path, h, item.hash_contents);
+        }
     }
     return h;
 }
-
 uint64_t compute_lam_header_checksum(const LamFileHeader& hdr, const std::vector<LamTensorEntry>& entries) {
     LamFileHeader copy = hdr;
     copy.header_crc64 = 0;
@@ -247,15 +243,16 @@ uint64_t compute_lam_payload_sample_hash(const uint8_t* buf, size_t nbytes) {
 
 std::filesystem::path lam_rank_file_path(
     const std::string& cache_dir,
+    std::string_view model_tag,
     uint64_t model_hash,
     int tp_size,
     int rank) {
-    char fname[128];
-    std::snprintf(fname, sizeof(fname), "mimo_tp%d_%016llx.lam.r%d",
-                  tp_size, static_cast<unsigned long long>(model_hash), rank);
+    std::string tag = model_tag.empty() ? "model" : std::string(model_tag);
+    char fname[192];
+    std::snprintf(fname, sizeof(fname), "%s_tp%d_%016llx.lam.r%d",
+                  tag.c_str(), tp_size, static_cast<unsigned long long>(model_hash), rank);
     return std::filesystem::path(cache_dir) / fname;
 }
-
 bool read_and_validate_lam_header(
     const std::filesystem::path& path,
     uint64_t expected_model_hash,

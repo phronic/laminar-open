@@ -91,8 +91,9 @@ LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model
           cfg.hicache_write_through_threshold,
           cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots,
           cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
-          model.state_transfer_backend()) {}
-
+          model.state_transfer_backend()) {
+    register_builtin_parsers();
+}
 LaminarScheduler::~LaminarScheduler() { stop(); }
 
 void LaminarScheduler::start() {
@@ -112,11 +113,15 @@ void LaminarScheduler::submit(std::shared_ptr<GenerationRequest> req) {
     ActiveState st;
     st.req = req;
     if (req->parse_chat) {
-        auto rp = model_.create_reasoning_parser(req->sampling.enable_thinking);
-        auto tp = model_.create_tool_call_parser();
+        const std::string rp_name =
+            cfg_.reasoning_parser.empty() ? model_.default_reasoning_parser() : cfg_.reasoning_parser;
+        const std::string tp_name =
+            cfg_.tool_call_parser.empty() ? model_.default_tool_call_parser() : cfg_.tool_call_parser;
+        auto rp = ReasoningParserRegistry::instance().create(rp_name, req->sampling.enable_thinking);
+        auto tp = ToolCallParserRegistry::instance().create(tp_name);
         bool parse_tools = (req->tools.is_array() && !req->tools.empty()) ||
                            (req->tool_choice.is_string() && req->tool_choice.as_string() != "none");
-        st.parser = std::make_unique<ChatResponseParser>(std::move(rp), std::move(tp), true, parse_tools);
+        st.parser = std::make_unique<ChatResponseParser>(std::move(rp), std::move(tp), rp != nullptr, parse_tools && tp != nullptr);
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -680,9 +685,9 @@ bool LaminarScheduler::step_once() {
         //    Zero-CPU GPU-Resident Mega-Graph Multi-Step Burst + 1-Step-Ahead Async Shadow Streaming!
         const bool solo_greedy_aql =
             (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
-             has_no_penalties(reqs_raw[0]->sampling) && model_.supports_dflash());
+             has_no_penalties(reqs_raw[0]->sampling) && model_.supports_speculative());
         const int dec_n = static_cast<int>(reqs_raw.size());
-        const bool gpu_batch = !solo_greedy_aql && model_.supports_dflash() && dec_n <= 256 &&
+        const bool gpu_batch = !solo_greedy_aql && model_.supports_speculative() && dec_n <= 256 &&
                                model_.supports_gpu_resident_batch(reqs_raw);
         ExecutionLane dec_lane = ExecutionLane::FullChip;
         if (spatial_enabled && bulk_running && (solo_greedy_aql || (gpu_batch && spatial_tp_batch(dec_n)))) {
@@ -717,7 +722,7 @@ bool LaminarScheduler::step_once() {
                 if (spatial_enabled || !bulk_running) dq_ctrl_.observe_decode(1, dec_lane, out.step_ms, mixed_decode);
             }
             handle_new_tokens(req->request_id, out);
-        } else if (model_.supports_dflash() && reqs_raw.size() <= 256) {
+        } else if (model_.supports_speculative() && reqs_raw.size() <= 256) {
             // Engine-Owned Slot-Sticky Expert-Affinity Queue Weaving:
             // Re-order ONLY when batch membership changes so steady-state GPU-resident page tables stay 100% zero-copy!
             if (cfg_.enable_expert_weaving && caps.expert_affinity_weaving && reqs_raw.size() >= 3 && reqs_raw.size() <= 64) {
@@ -1083,7 +1088,7 @@ bool LaminarScheduler::step_once() {
                            : model_layers;
     ExecutionLane pf_lane = ExecutionLane::FullChip;
     bool phase_gate = false;
-    if (has_decode && spatial_enabled && slice_layers < model_layers && model_.supports_dflash()) {
+    if (has_decode && spatial_enabled && slice_layers < model_layers && model_.supports_speculative()) {
         std::lock_guard<std::mutex> lk(mu_);
         const int dec_n = static_cast<int>(decoding_.size());
         const bool spatial_eligible = (dec_n == 1 || spatial_tp_batch(dec_n)) &&

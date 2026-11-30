@@ -23,7 +23,8 @@ LDFLAGS  := -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
             -lamdhip64 -lrocblas -lhipblaslt -lhsa-runtime64 -ldl -pthread \
             -lpng16 -ljpeg -lz -lavformat -lavcodec -lavutil -lswresample -lswscale
 
-CPP_SRCS := \
+# Model-agnostic Laminar engine core (scheduler, KV/HiCache, sampler, tokenizer, parsers, media, HTTP/SSE, generic GPU runtime)
+CORE_CPP_SRCS := \
     src/core/json.cpp \
     src/core/kv_cache.cpp \
     src/core/sampler.cpp \
@@ -33,20 +34,34 @@ CPP_SRCS := \
     src/media/media.cpp \
     src/runtime/safetensors.cpp \
     src/runtime/lam_cache.cpp \
-    src/runtime/aql_runtime.cpp \
+    src/runtime/gpu_runtime.cpp \
     src/models/model_package.cpp \
-    src/models/mimo_v2/multimodal_gpu.cpp \
-    src/models/mimo_v2/mimo_model.cpp \
     src/server/http_server.cpp
 
+CORE_HIP_SRCS := \
+    src/runtime/gpu_ops.hip
+
+# Model packages (add new model architectures under src/models/<arch>/ and kernels/<arch>/)
+MIMO_V2_CPP_SRCS := \
+    src/models/mimo_v2/mimo_runtime.cpp \
+    src/models/mimo_v2/multimodal_gpu.cpp \
+    src/models/mimo_v2/mimo_model.cpp
+
+MIMO_V2_HIP_SRCS := \
+    src/models/mimo_v2/mimo_gpu_ops.hip
+
+CPP_SRCS := $(CORE_CPP_SRCS) $(MIMO_V2_CPP_SRCS)
+HIP_SRCS := $(CORE_HIP_SRCS) $(MIMO_V2_HIP_SRCS)
+
 CPP_OBJS := $(patsubst src/%.cpp,$(OBJ)/%.o,$(CPP_SRCS))
-HIP_OBJS := $(OBJ)/runtime/gpu_ops.o
+HIP_OBJS := $(patsubst src/%.hip,$(OBJ)/%.o,$(HIP_SRCS))
 DEPS     := $(CPP_OBJS:.o=.d) $(OBJ)/main.d $(OBJ)/tests/test_laminar.d
 
-KERNEL_NAMES := moear_qkv verify_attn xgpu_o dense_mlp persistent draft_mlp draft_head tp4_moe ep4_moe xgmi aql_switch prefill_ar rope_kv
+RUNTIME_KERNEL_NAMES := xgmi
+MIMO_V2_KERNEL_NAMES := moear_qkv verify_attn xgpu_o dense_mlp persistent draft_mlp draft_head tp4_moe ep4_moe aql_switch prefill_ar rope_kv
+KERNEL_NAMES := $(RUNTIME_KERNEL_NAMES) $(MIMO_V2_KERNEL_NAMES)
 KERNEL_SOS   := $(patsubst %,$(KDIR)/liblaminar_%.so,$(KERNEL_NAMES))
 KERNEL_ELFS  := $(patsubst %,$(KDIR)/laminar_%.elf,$(filter-out prefill_ar rope_kv,$(KERNEL_NAMES)))
-
 .PHONY: all kernels test clean
 
 all: kernels $(BUILD)/laminar
@@ -74,6 +89,9 @@ $(OBJ)/runtime/gpu_ops.o: src/runtime/gpu_ops.hip include/laminar/runtime/gpu_op
 	@mkdir -p $(dir $@)
 	$(HIPCC) $(HIPOBJFLAGS) -c $< -o $@
 
+$(OBJ)/models/mimo_v2/mimo_gpu_ops.o: src/models/mimo_v2/mimo_gpu_ops.hip include/laminar/models/mimo_v2/mimo_gpu_ops.hpp
+	@mkdir -p $(dir $@)
+	$(HIPCC) $(HIPOBJFLAGS) -c $< -o $@
 # Kernel shared libraries (built in parallel with `make -j12`)
 $(KDIR)/liblaminar_moear_qkv.so: kernels/mimo/mimo_moear_qkv.hip kernels/mimo/megakernel_model_spec.cuh | $(KDIR)
 	$(HIPCC) $(HIPFLAGS) -Ikernels/mimo $< -o $@
@@ -105,8 +123,8 @@ $(KDIR)/liblaminar_ep4_moe.so: kernels/mimo/mimo_mxfp4_moe.hip kernels/mimo/mega
 $(KDIR)/liblaminar_xgmi.so: kernels/runtime/ep4_xgmi_xcc.hip kernels/runtime/hw_profiler.hpp | $(KDIR)
 	$(HIPCC) $(HIPFLAGS) -Ikernels/runtime $< -o $@
 
-$(KDIR)/liblaminar_aql_switch.so: kernels/runtime/aql_full_mimo_4gpu.hip kernels/runtime/hw_profiler.hpp | $(KDIR)
-	$(HIPCC) $(HIPFLAGS) -Ikernels/runtime $< -o $@ -lhsa-runtime64
+$(KDIR)/liblaminar_aql_switch.so: kernels/mimo/aql_full_mimo_4gpu.hip kernels/runtime/hw_profiler.hpp | $(KDIR)
+	$(HIPCC) $(HIPFLAGS) -Ikernels/runtime -Ikernels/mimo $< -o $@ -lhsa-runtime64
 
 $(KDIR)/liblaminar_prefill_ar.so: kernels/mimo/mimo_prefill_ar.hip kernels/mimo/megakernel_model_spec.cuh | $(KDIR)
 	$(HIPCC) $(HIPFLAGS) -Ikernels/mimo $< -o $@

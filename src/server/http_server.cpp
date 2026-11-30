@@ -818,15 +818,22 @@ void HttpServer::handle_client(int fd) {
                 continue;
             }
             if (req.method == "GET" && req.path == "/v1/models") {
+                const std::string rp_name =
+                    cfg_.reasoning_parser.empty() ? model_.default_reasoning_parser() : cfg_.reasoning_parser;
+                const std::string tp_name =
+                    cfg_.tool_call_parser.empty() ? model_.default_tool_call_parser() : cfg_.tool_call_parser;
                 Json cap = Json::object();
                 cap["chat_completions"] = true;
                 cap["completions"] = true;
-                cap["reasoning"] = true;
-                cap["tool_calling"] = true;
+                cap["reasoning"] = (!rp_name.empty() && rp_name != "none");
+                cap["tool_calling"] = (!tp_name.empty() && tp_name != "none");
                 cap["vision"] = model_.supports_vision();
                 cap["audio"] = model_.supports_audio();
                 cap["video"] = model_.supports_vision();
-                cap["dflash_speculative"] = model_.supports_dflash();
+                cap["speculative"] = model_.supports_speculative();
+                Json parsers = Json::object();
+                parsers["reasoning"] = rp_name.empty() ? "none" : rp_name;
+                parsers["tool_call"] = tp_name.empty() ? "none" : tp_name;
                 Json card = Json::object();
                 card["id"] = cfg_.resolved_model_name();
                 card["object"] = "model";
@@ -834,6 +841,7 @@ void HttpServer::handle_client(int fd) {
                 card["owned_by"] = "laminar";
                 card["max_model_len"] = cfg_.max_seq_len;
                 card["capabilities"] = std::move(cap);
+                card["parsers"] = std::move(parsers);
                 Json resp = Json::object();
                 resp["object"] = "list";
                 resp["data"] = Json::array();

@@ -2,23 +2,21 @@
 #pragma once
 
 #include "laminar/core/execution_contract.hpp"
+#include "laminar/runtime/gpu_runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <hip/hip_runtime.h>
-#include <hipblaslt/hipblaslt.h>
-#include <rocblas/rocblas.h>
-#include <mutex>
 #include <string>
-#include <unordered_map>
-namespace laminar::rt {
+
+namespace laminar::mimo {
 
 // HSA fence scopes
 constexpr int HSA_FENCE_NONE = 0;
 constexpr int HSA_FENCE_AGENT = 1;
 constexpr int HSA_FENCE_SYSTEM = 2;
 
-// Exact 1-to-1 match with `enum FluidKernelId` in `kernels/runtime/aql_full_mimo_4gpu.hip`
+// Exact 1-to-1 match with `enum FluidKernelId` in `kernels/mimo/aql_full_mimo_4gpu.hip`
 enum KernelId : int {
     K_MOEAR_QKV_FAST16_SKIPAR = 0,
     K_MOEAR_QKV_FAST16_AR_NOID = 1,
@@ -106,7 +104,7 @@ enum KernelId : int {
 };
 
 // ---------------------------------------------------------------------------
-// Exact Kernel Parameter ABI Structs (static_assert verified at compile time!)
+// Exact MiMo-V2 Kernel Parameter ABI Structs (static_assert verified at compile time!)
 // ---------------------------------------------------------------------------
 struct MoearQkvParams {
     void* ipc[4];
@@ -468,8 +466,8 @@ struct PrefillArParams {
     int fused_op, in_is_f16_x4;
     void* out_fp8;
     float* out_fp8_s;
-    int routing_mode;       // 0 = uniform, 1 = AID-localized XCC Stage-1 RS push (FullChip only!)
-    int xcc_peer_map[8];    // Per-GPU physical XCC -> peer rank (-1 = local AID)
+    int routing_mode;
+    int xcc_peer_map[8];
 };
 static_assert(sizeof(PrefillArParams) == 176);
 
@@ -561,40 +559,40 @@ struct VerifyAdvanceArgs {
     const int32_t* valid_rows;
 };
 struct Chain16Stage2PreArgs {
-    const int64_t* draft_next_1;     // [7] stage-1 drafts (slot 6 = 7th draft token -> stage-2 bonus!)
-    const int64_t* prefix_lens;      // [1] prefix_len (after verify)
-    const int32_t* req_to_token;     // [max_seq]
-    const uint16_t* embed_w;         // [vocab, H]
-    int64_t* block_ids_2;            // [8]
-    int64_t* df_pos_2;               // [8]
-    int64_t* df_loc_2;               // [8]
-    int32_t* df_loc_i32_2;           // [8]
-    uint16_t* df_emb_out;            // [8, H]
-    int32_t* df_kv_indptr_2;         // [2] (0, prefix_len + 7)
-    int32_t* df_kv_indices;          // [max_pos] (writes slots [prefix_len .. prefix_len + 7)!)
+    const int64_t* draft_next_1;
+    const int64_t* prefix_lens;
+    const int32_t* req_to_token;
+    const uint16_t* embed_w;
+    int64_t* block_ids_2;
+    int64_t* df_pos_2;
+    int64_t* df_loc_2;
+    int32_t* df_loc_i32_2;
+    uint16_t* df_emb_out;
+    int32_t* df_kv_indptr_2;
+    int32_t* df_kv_indices;
     int64_t mask_token_id;
     int max_seq;
     int hidden_size;
 };
 struct Chain16CombineArgs {
-    const int64_t* bonus_tokens;     // [1]
-    const int64_t* draft_next_1;     // [7]
-    const int64_t* draft_next_2;     // [7]
-    const int64_t* prefix_lens;      // [1]
-    const int32_t* req_to_token;     // [max_seq]
-    int64_t* cand_tokens_out;        // [15] (or [16])
-    int64_t* positions_out;          // [15]
-    int64_t* locations_out;          // [15]
-    int32_t* locations_i32_out;      // [15]
-    int32_t* qo_indptr_out;          // [2] = {0, target_block_size}
-    int32_t* kv_indptr_out;          // [2] = {0, prefix_len}
-    int32_t* kv_indices_out;         // [max_pos]
-    int32_t* win_kv_indptr_out;      // [2] = {0, min(swa, prefix_len)}
-    int32_t* win_kv_indices_out;     // [256]
-    int32_t* win_kv_offsets_out;     // [1]
+    const int64_t* bonus_tokens;
+    const int64_t* draft_next_1;
+    const int64_t* draft_next_2;
+    const int64_t* prefix_lens;
+    const int32_t* req_to_token;
+    int64_t* cand_tokens_out;
+    int64_t* positions_out;
+    int64_t* locations_out;
+    int32_t* locations_i32_out;
+    int32_t* qo_indptr_out;
+    int32_t* kv_indptr_out;
+    int32_t* kv_indices_out;
+    int32_t* win_kv_indptr_out;
+    int32_t* win_kv_indices_out;
+    int32_t* win_kv_offsets_out;
     int max_seq;
-    int target_block_size;           // 15 (1 bonus + 7 + 7)
-    int swa_size;                    // 128
+    int target_block_size;
+    int swa_size;
 };
 struct TopkReduceArgs { const uint16_t* down; const int32_t* ids; uint16_t* out; int32_t M; };
 
@@ -628,59 +626,25 @@ struct StepAdvanceArgs {
     int max_seq;
 };
 
-/// C++ wrapper owning the `dlopen`-loaded HIP kernel libraries, 4-GPU HSA/AQL Packet Switch,
-/// rocBLAS handles, HIP streams, and AID-localized xGMI topology profile.
-class AqlRuntime {
+/// MiMo-V2 model-specific kernel & 4-GPU HSA/AQL packet-switch runtime built on top of generic `GpuRuntime`.
+class MiMoRuntime final : public rt::GpuRuntime {
 public:
-    AqlRuntime() = default;
-    ~AqlRuntime();
+    MiMoRuntime() = default;
+    ~MiMoRuntime() override;
 
-    AqlRuntime(const AqlRuntime&) = delete;
-    AqlRuntime& operator=(const AqlRuntime&) = delete;
+    MiMoRuntime(const MiMoRuntime&) = delete;
+    MiMoRuntime& operator=(const MiMoRuntime&) = delete;
 
-    /// Load all 11 pre-built `.so` and `.elf` modules from `kernel_dir` and initialize 4-GPU HSA/AQL Switch.
+    /// Initialize 4 GPUs, dlopen MiMo-V2 `.so`/`.elf` modules from `kernel_dir`, and boot 4-GPU HSA/AQL Switch.
     void init(const std::string& kernel_dir);
 
     double profile_ms() const { return profile_ms_; }
     const Ep4IpcBuf* ep4_ipcs() const { return ep4_ipcs_; }
     const int* xcc_peer_map(int gpu) const { return xcc_maps_[gpu]; }
     bool ep4_aid_routing_valid() const { return ep4_aid_routing_valid_; }
-    const SpatialPartitionPlan& spatial_plan() const { return spatial_plan_; }
-    bool spatial_cu_mask_valid() const { return spatial_plan_.valid; }
-    bool spatial_wide_valid() const { return spatial_plan_.wide_valid; }
     uint32_t* decode_gate_flag(int gpu) const { return d_decode_active_[gpu]; }
     uint64_t* decode_gate_stats(int gpu) const { return d_gate_stats_[gpu]; }
-    hipStream_t stream(int gpu) const { return streams_[gpu]; }
-    hipStream_t comm_stream(int gpu) const { return comm_streams_[gpu]; }
-    hipStream_t exp_stream(int gpu) const { return exp_streams_[gpu]; }
-    hipStream_t bulk_stream(int gpu) const { return bulk_streams_[gpu]; }
-    hipStream_t bulk_comm_stream(int gpu) const { return bulk_comm_streams_[gpu]; }
-    hipStream_t lane_stream(int gpu, ExecutionLane lane) const {
-        if (lane == ExecutionLane::SpatialBulkWide && spatial_wide_bulk_streams_[gpu]) return spatial_wide_bulk_streams_[gpu];
-        if (lane == ExecutionLane::SpatialExpressWide && spatial_wide_exp_streams_[gpu]) return spatial_wide_exp_streams_[gpu];
-        if (lane == ExecutionLane::SpatialBulk && spatial_bulk_streams_[gpu]) return spatial_bulk_streams_[gpu];
-        if (lane == ExecutionLane::SpatialExpress && spatial_exp_streams_[gpu]) return spatial_exp_streams_[gpu];
-        if (lane == ExecutionLane::SpatialBulk || lane == ExecutionLane::SpatialBulkWide) return bulk_streams_[gpu];
-        return streams_[gpu];
-    }
-    hipStream_t lane_comm_stream(int gpu, ExecutionLane lane) const {
-        if (lane == ExecutionLane::SpatialBulkWide && spatial_wide_bulk_comm_streams_[gpu]) return spatial_wide_bulk_comm_streams_[gpu];
-        if (lane == ExecutionLane::SpatialBulk && spatial_bulk_comm_streams_[gpu]) return spatial_bulk_comm_streams_[gpu];
-        if (lane == ExecutionLane::SpatialBulk || lane == ExecutionLane::SpatialBulkWide) return bulk_comm_streams_[gpu];
-        return comm_streams_[gpu];
-    }
-    rocblas_handle blas(int gpu) const { return blas_[gpu]; }
-    rocblas_handle bulk_blas(int gpu) const { return bulk_blas_[gpu]; }
-    rocblas_handle lane_blas(int gpu, ExecutionLane lane) const {
-        if (lane == ExecutionLane::SpatialBulkWide && spatial_wide_bulk_blas_[gpu]) return spatial_wide_bulk_blas_[gpu];
-        if (lane == ExecutionLane::SpatialExpressWide && spatial_wide_exp_blas_[gpu]) return spatial_wide_exp_blas_[gpu];
-        if (lane == ExecutionLane::SpatialBulk && spatial_bulk_blas_[gpu]) return spatial_bulk_blas_[gpu];
-        if (lane == ExecutionLane::SpatialExpress && spatial_exp_blas_[gpu]) return spatial_exp_blas_[gpu];
-        if (lane == ExecutionLane::SpatialBulk || lane == ExecutionLane::SpatialBulkWide) return bulk_blas_[gpu];
-        return blas_[gpu];
-    }
-    void* lt_workspace(int gpu) const { return lt_ws_[gpu]; }
-    size_t lt_workspace_bytes() const { return lt_ws_bytes_; }
+
     void reset_programs();
     void add_op(
         int gpu, int kid, const void* arg_ptr, int arg_bytes,
@@ -696,19 +660,11 @@ public:
     bool bulk_done() const;
     void wait_bulk();
 
-    /// 4-GPU 1-hop AID-localized xGMI BF16 All-Reduce ([M, 4096] per GPU, in-place or out-of-place).
-    /// Synchronizes `streams[0..3]` (when non-null; defaults to internal `stream(0..3)` if `streams == nullptr`)
-    /// and runs `tp4_ar_bf16_xcc_kernel` directly on the pre-initialized HSA/AQL queues using
-    /// `ep4_ipcs()` + monotonic `local_bar[101]` auto-epoch (safe to interleave with Express AQL bursts;
-    /// automatically chunks `M > EP4_MAX_LOCAL_M`).
     int launch_tp4_ar_bf16(
         int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
         hipStream_t const streams[4] = nullptr) const;
-
-    /// Convenience alias matching `launch_tp4_ar_bf16` using the runtime's internal `streams_[0..3]`.
     int run_tp4_ar_bf16(int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4]) const;
 
-    // Direct C kernel dispatchers (used for chunked prefill, multi-req decode, and weight preshuffle)
     size_t moear_ipc_bytes() const;
     size_t xgpu_o_ipc_bytes() const;
     size_t draft_head_ipc_bytes() const;
@@ -756,30 +712,14 @@ public:
         int M, int num_q_heads, int num_kv_heads, int rotary_dim,
         int64_t k_stride0, int64_t v_stride0, float v_scale, int cos_sin_bf16,
         int kv_fp8, float k_inv_scale, float v_inv_scale, hipStream_t s) const;
-    /// Pure C++/HIP MI300 FMHA v3 ASM causal attention (head_dim=192, v_dim=128, BF16, zero Python/AITER runtime!)
     int launch_fmha_v3_causal_group(
         int gpu,
         const void* q, const void* k, const void* v, void* out,
         const int32_t* cu_seqlens_q, const int32_t* cu_seqlens_k,
         int bs, int max_seqlen_q, int max_seqlen_k, int nq, int nkv,
         float sm_scale, hipStream_t s) const;
-    /// High-throughput hipBLASLt FP8 (E4M3_FNUZ) outer-vec scaled GEMM:
-    /// C_row[M, N] (BF16) = (A_row[M, K] * scale_a[M]) * (B_row[N, K] * scale_b[N])^T
-    int gemm_fp8_scaled_nt(
-        int gpu, int M, int N, int K,
-        const uint8_t* A_fp8, const float* scale_a,
-        const uint8_t* B_fp8, const float* scale_b,
-        uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
-    /// BF16 row-major A[M,K] * B[N,K]^T, accumulated in FP32.
-    int gemm_bf16_nt(
-        int gpu, int M, int N, int K,
-        const uint16_t* A_bf16, const uint16_t* B_bf16,
-        uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
 
 private:
-    int gemm_lt_nt(int gpu, int M, int N, int K, hipDataType dtype,
-                   const void* A, const float* scale_a, const void* B, const float* scale_b,
-                   uint16_t* C, hipStream_t s, bool use_bulk_ws) const;
     void* h_aql_ = nullptr;
     void* h_mq_ = nullptr;
     void* h_va_ = nullptr;
@@ -854,48 +794,12 @@ private:
     Ep4IpcBuf ep4_ipcs_[4]{};
     int xcc_maps_[4][8]{};
     bool ep4_aid_routing_valid_ = false;
-    SpatialPartitionPlan spatial_plan_{};
-    hipStream_t streams_[4]{};
-    hipStream_t comm_streams_[4]{};
-    hipStream_t exp_streams_[4]{};
-    hipStream_t bulk_streams_[4]{};
-    hipStream_t bulk_comm_streams_[4]{};
     uint32_t* d_decode_active_[4]{};
     uint64_t* d_gate_stats_[4]{};
-    hipStream_t spatial_exp_streams_[4]{};
-    hipStream_t spatial_bulk_streams_[4]{};
-    hipStream_t spatial_bulk_comm_streams_[4]{};
-    hipStream_t spatial_wide_exp_streams_[4]{};
-    hipStream_t spatial_wide_bulk_streams_[4]{};
-    hipStream_t spatial_wide_bulk_comm_streams_[4]{};
-    rocblas_handle blas_[4]{};
-    rocblas_handle bulk_blas_[4]{};
-    rocblas_handle spatial_exp_blas_[4]{};
-    rocblas_handle spatial_bulk_blas_[4]{};
-    rocblas_handle spatial_wide_exp_blas_[4]{};
-    rocblas_handle spatial_wide_bulk_blas_[4]{};
-    hipblasLtHandle_t blaslt_[4]{};
-    void* lt_ws_[4]{};
-    void* bulk_lt_ws_[4]{};
-    size_t lt_ws_bytes_ = 128 * 1024 * 1024;
     hipModule_t fmha_v3_mod_[4]{};
     hipFunction_t fmha_v3_fn_[4]{};
-    struct LtPlan {
-        hipblasLtMatmulDesc_t desc = nullptr;
-        hipblasLtMatrixLayout_t layA = nullptr;
-        hipblasLtMatrixLayout_t layB = nullptr;
-        hipblasLtMatrixLayout_t layC = nullptr;
-        hipblasLtMatmulAlgo_t algo{};
-        bool has_algo = false;  // May be a capture-only heuristic; retry tuning outside capture.
-        bool tuned = false;
-        ~LtPlan();
-    };
-    mutable std::unordered_map<uint64_t, LtPlan> lt_plan_cache_[4];
-    mutable std::mutex lt_plan_mu_[4];  // Protects descriptors through submission (scale pointers vary).
-    mutable std::mutex lt_tune_mu_;     // Cold path only; all four ranks share a winner.
-    mutable std::unordered_map<uint64_t, hipblasLtMatmulAlgo_t> lt_best_algo_cache_;
     bool fmha_v3_ready_ = false;
     bool initialized_ = false;
 };
 
-}  // namespace laminar::rt
+}  // namespace laminar::mimo
