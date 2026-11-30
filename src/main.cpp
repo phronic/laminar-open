@@ -33,6 +33,7 @@ void print_usage() {
         "Options:\n"
         "  --model-path <DIR|HF_REPO>    Local HF model dir OR HuggingFace repo ID (e.g. org/repo[@rev], hf://org/repo)\n"
         "  --served-model-name <NAME>    Public model ID exposed in /v1/models\n"
+        "  --tp-size <4|8>               Tensor/Expert parallel GPU count: 4 or 8 (alias: --tensor-parallel-size; default: 4)\n"
         "  --revision <REV>              HuggingFace branch, tag, or commit SHA (default: main)\n"
         "  --hf-cache-dir <DIR>          HuggingFace Hub cache dir (default: $HF_HUB_CACHE / $HF_HOME/hub / ~/.cache/huggingface/hub)\n"
         "  --hf-offline                  Resolve HF repos strictly from local cache without network access\n"
@@ -59,7 +60,7 @@ void print_usage() {
         "  --kv-cache-dtype <TYPE>       KV cache dtype: bf16 | fp8 (default: bf16)\n"
         "  --disable-prefix-cache        Disable GPU+CPU radix prefix caching\n"
         "  --max-seq-len <N>             Max sequence length (default: 32768)\n"
-        "  --max-num-seqs <N>            Max concurrent sequences (default: 64, up to 256 with DP4+EP4)\n"
+        "  --max-num-seqs <N>            Max concurrent sequences (default: 64, up to 256 on TP4+DP4 / 512 on TP8+DP8)\n"
         "  --prefill-slice-layers <N>    Mode 2 layers per prefill slice while decode active (default: 2)\n"
         "  --mode2-chunk-size <N>        Mode 2 bulk prefill chunk size in tokens (default: 8192)\n"
         "  --mode2-concurrent-streams    Enable concurrent LOW-prio bulk + HIGH-prio express streams\n"
@@ -74,9 +75,9 @@ void print_usage() {
         "  --piggyback-max-decode-seqs <N> Max active decode seqs for piggybacking (default: 32)\n"
         "  --prefill-chunk-size <N>      Prefill chunk size in tokens (default: 16384)\n"
         "  --spec-burst-steps <N>        GPU AQL burst steps per dispatch (default: 4)\n"
-        "  --enable-dp4-ep4              Enable Dual-Topology TP4 <-> DP4+EP4 hot-switch (default: on)\n"
-        "  --disable-dp4-ep4             Disable DP4+EP4 throughput plane (TP4 only)\n"
-        "  --dp4-ep4-min-bs <N>          Batch size threshold to hot-switch to DP4+EP4 (default: 65)\n"
+        "  --enable-dp4-ep4              Enable Dual-Topology TP <-> DP+EP hot-switch (alias: --enable-dp-ep; default: on)\n"
+        "  --disable-dp4-ep4             Disable DP+EP throughput plane (alias: --disable-dp-ep)\n"
+        "  --dp4-ep4-min-bs <N>          Batch size threshold to hot-switch to DP+EP (alias: --dp-ep-min-bs; default: 65)\n"
         "  --disable-speculative         Disable native speculative decoding (alias: --disable-dflash)\n"
         "  --adaptive-spec               Enable adaptive speculation length K(B) (default: enabled)\n"
         "  --no-adaptive-spec            Disable adaptive speculation length (fixed block_size=8)\n"
@@ -182,6 +183,14 @@ int main(int argc, char** argv) {
         };
         if (a == "--model-path") cfg.model_path = need_val("--model-path");
         else if (a == "--served-model-name") cfg.served_model_name = need_val("--served-model-name");
+        else if (a == "--tp-size" || a == "--tensor-parallel-size") {
+            int tp = std::stoi(need_val(a.c_str()));
+            if (tp != 4 && tp != 8) {
+                std::fprintf(stderr, "Invalid %s '%d' (supported: 4 or 8)\n", a.c_str(), tp);
+                return 2;
+            }
+            cfg.tp_size = tp;
+        }
         else if (a == "--revision") cfg.revision = need_val("--revision");
         else if (a == "--hf-cache-dir") cfg.hf_cache_dir = need_val("--hf-cache-dir");
         else if (a == "--hf-offline") cfg.hf_offline = true;
@@ -239,9 +248,9 @@ int main(int argc, char** argv) {
         else if (a == "--piggyback-max-decode-seqs") cfg.piggyback_max_decode_seqs = std::stoi(need_val("--piggyback-max-decode-seqs"));
         else if (a == "--prefill-chunk-size") cfg.prefill_chunk_size = std::stoi(need_val("--prefill-chunk-size"));
         else if (a == "--spec-burst-steps") cfg.spec_burst_steps = std::stoi(need_val("--spec-burst-steps"));
-        else if (a == "--enable-dp4-ep4") cfg.enable_dp4_ep4 = true;
-        else if (a == "--disable-dp4-ep4") cfg.enable_dp4_ep4 = false;
-        else if (a == "--dp4-ep4-min-bs") cfg.dp4_ep4_min_bs = std::stoi(need_val("--dp4-ep4-min-bs"));
+        else if (a == "--enable-dp4-ep4" || a == "--enable-dp-ep") cfg.enable_dp4_ep4 = true;
+        else if (a == "--disable-dp4-ep4" || a == "--disable-dp-ep") cfg.enable_dp4_ep4 = false;
+        else if (a == "--dp4-ep4-min-bs" || a == "--dp-ep-min-bs") cfg.dp4_ep4_min_bs = std::stoi(need_val(a.c_str()));
         else if (a == "--api-key") cfg.api_key = need_val("--api-key");
         else if (a == "--disable-speculative" || a == "--disable-dflash") cfg.enable_speculative = false;
         else if (a == "--adaptive-spec") cfg.adaptive_spec = true;

@@ -5404,8 +5404,8 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
   // 3. Bucket & tile sort: M_BLK=16 for M <= 256, M_BLK=32 for 256 < M <= 1024, M_BLK=64 for M > 1024 (overrideable via force_m_blk)
   const int n_slots = vp.M * mimo_moe::TOPK;
   const bool nt_weights = ((vp.force_m_blk & 0x100) != 0);
-  int m_blk = (vp.force_m_blk & 0xFF);
-  const bool use_m32_tp8 = (mimo_moe::I == 256) && (vp.M >= 160) && (vp.M <= 1024) && (m_blk == 0);
+  const int requested_m_blk = vp.force_m_blk & 0xFF;
+  int m_blk = requested_m_blk;
   if (m_blk != 16 && m_blk != 32 && m_blk != 64) {
     // Live MI325X TP4 profiling: m_blk=16 is fastest up to M=512 (bs=64: 16 avg toks/expert),
     // and m_blk=64 is ~1.5x faster than m_blk=32 at M>=1024!
@@ -5416,6 +5416,8 @@ extern "C" int mimo_moe_v17_launch(const void* params_ptr, void* stream) {
                   (vp.atomic_mode == 3 || vp.atomic_mode == 4 || (m_blk == 64 && vp.atomic_mode > 0)))
                      ? vp.atomic_mode
                      : 0;
+  const bool use_m32_tp8 = (mimo_moe::I == 256) && (vp.M >= 160) && (vp.M <= 1024) &&
+                           (requested_m_blk == 0) && (am == 0);
 
   if (use_m32_tp8) {
     if constexpr (mimo_moe::I == 256) {

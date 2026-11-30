@@ -1,9 +1,10 @@
 // Header-only Startup Hardware Auto-Profiler for gfx942 (MI300X/MI325X/MI355X)
-// Discovers physical XCC count, exact 4x4x8 per-XCC xGMI latency/BW matrix,
-// and emits an optimal RuntimeHwPlan per GPU in <800 ms at engine startup.
+// Discovers physical XCC count and the per-link, per-XCC xGMI latency/BW matrix.
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <algorithm>
+#include <limits>
 #include <cstdio>
 #include <cstdint>
 #include <vector>
@@ -268,12 +269,59 @@ __global__ void probe_spatial_xgmi_lat(volatile uint64_t* __restrict__ peer_flag
 }
 } // namespace hw_probe_kernels
 
+// Assign one XCC to each peer. A mask uniquely determines both the next peer
+// and all AID loads, so there are at most 256 states. Prefer balanced masks;
+// among equally balanced ones take the minimum (or diagnostic maximum) latency.
+inline void assign_peer_xccs(const RuntimeHwPlan& plan, int src, const int* peers,
+                             int n_peers, int n_aids, bool worst, int* assigned) {
+    constexpr int states = 1 << 8;
+    const int end = 1 << plan.num_xccs;
+    const double inf = std::numeric_limits<double>::infinity();
+    double cost[states];
+    std::fill_n(cost, end, inf);
+    cost[0] = 0.0;
+    int8_t last[states];
+    unsigned aid_mask[8] = {};
+    for (int x = 0; x < plan.num_xccs; ++x)
+        aid_mask[plan.aid_of_xcc[src][x]] |= 1u << x;
+    const int cap = (n_peers + n_aids - 1) / n_aids;
+    int best = 0, best_excess = n_peers + 1;
+    for (int mask = 0; mask < end; ++mask) {
+        const int pi = __builtin_popcount(unsigned(mask));
+        if (pi > n_peers) continue;
+        if (pi == n_peers) {
+            int excess = 0;
+            for (int a = 0; a < n_aids; ++a)
+                excess += std::max(0, __builtin_popcount(mask & aid_mask[a]) - cap);
+            if (excess < best_excess || (excess == best_excess && cost[mask] < cost[best])) {
+                best = mask;
+                best_excess = excess;
+            }
+            continue;
+        }
+        for (unsigned free = unsigned(end - 1) & ~unsigned(mask); free; free &= free - 1) {
+            const int x = __builtin_ctz(free), next = mask | (1 << x);
+            const double lat = plan.lat_ns[src][peers[pi]][x];
+            const double candidate = cost[mask] + (worst ? -lat : lat);
+            if (candidate < cost[next]) {
+                cost[next] = candidate;
+                last[next] = int8_t(x);
+            }
+        }
+    }
+    for (int pi = n_peers - 1; pi >= 0; --pi) {
+        const int x = last[best];
+        assigned[pi] = x;
+        best ^= 1 << x;
+    }
+}
+
 inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
     auto t0 = std::chrono::steady_clock::now();
     RuntimeHwPlan plan{};
     int avail = 0;
     (void)hipGetDeviceCount(&avail);
-    plan.ndev = avail < max_devs ? avail : max_devs;
+    plan.ndev = std::min({avail, max_devs, 8});
 
     hipDeviceProp_t prop{};
     (void)hipGetDeviceProperties(&prop, 0);
@@ -294,7 +342,7 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
     uint32_t h_cnt[16] = {0};
     (void)hipMemcpy(h_cnt, d_cnt, 64, hipMemcpyDeviceToHost);
     (void)hipFree(d_cnt);
-    for (int i = 0; i < 16; ++i) if (h_cnt[i] > 0) plan.num_xccs++;
+    for (int i = 0; i < 8; ++i) if (h_cnt[i] > 0) plan.num_xccs++;
     plan.cus_per_xcc = plan.num_xccs > 0 ? (plan.n_cus / plan.num_xccs) : plan.n_cus;
 
     // 2. Probe full ndev x ndev x num_xccs xGMI matrix
@@ -324,8 +372,9 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
         (void)hipDeviceSynchronize();
     }
 
-    // Probe full 4x4x8 BW + Latency matrices using single-launch all-XCC GPU kernels!
+    // Probe every directed link. Keep both timed latency samples on larger meshes.
     // All 8 XCCs execute back-to-back inside ONE launch at identical boost clock -> 0 clock drift!
+    const int lat_iters = plan.ndev > 4 ? 64 : 128;
     for (int src = 0; src < plan.ndev; ++src) {
         (void)hipSetDevice(src);
         for (int dst = 0; dst < plan.ndev; ++dst) {
@@ -349,12 +398,12 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
                 (void)hipMemset(d_cyc[src], 0, 16 * sizeof(uint64_t));
                 (void)hipMemset(d_tmp[src], 0, 64 * sizeof(uint32_t));
                 hw_probe_kernels::xcc_xgmi_lat_all<<<plan.n_cus, 64>>>(
-                    pflg[dst], d_cyc[src], d_tmp[src], plan.num_xccs, 128);
+                    pflg[dst], d_cyc[src], d_tmp[src], plan.num_xccs, lat_iters);
                 (void)hipDeviceSynchronize();
                 if (rep == 0) continue; // discard cold TLB warmup pass
                 (void)hipMemcpy(hc, d_cyc[src], 16 * sizeof(uint64_t), hipMemcpyDeviceToHost);
                 for (int x = 0; x < plan.num_xccs; ++x) {
-                    double l_ns = (hc[x] * 10.0) / 128.0;
+                    double l_ns = (hc[x] * 10.0) / lat_iters;
                     if (l_ns < plan.lat_ns[src][dst][x]) plan.lat_ns[src][dst][x] = l_ns;
                 }
             }
@@ -390,9 +439,11 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
         // Exact AID-distinct assignment solver:
         // Assign each remote peer to a DISTINCT AID (when n_aids >= n_peers) minimizing total latency!
         // Prevents 2 peers from sharing one AID's infinity-fabric port (which caused 26% BW drop!).
-        bool distinct_aid = (n_aids >= n_peers && n_peers > 0);
+        const bool single_xcc = n_peers > 0 && plan.num_xccs >= n_peers &&
+                                (n_peers > n_aids || plan.ndev == 8);
+        int assigned[8];
         int best_aid[8] = {}, cur_aid[8] = {};
-        double best_cost = 1e30;
+        double best_cost = std::numeric_limits<double>::infinity();
 
         // Backtrack over small n_peers (<= 7) x n_aids (<= 8) -> < 1 us on CPU!
         auto solve_aids = [&](auto&& self, int pi, uint32_t used_aids, double cost) -> void {
@@ -405,7 +456,7 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
             }
             int dst = peers[pi];
             for (int a = 0; a < n_aids; ++a) {
-                if (distinct_aid && (used_aids & (1u << a))) continue;
+                if (used_aids & (1u << a)) continue;
                 // Find min latency among XCCs on AID `a`
                 double min_l = 1e30;
                 for (int x = 0; x < plan.num_xccs; ++x) {
@@ -416,7 +467,10 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
                 self(self, pi + 1, used_aids | (1u << a), cost + min_l);
             }
         };
-        if (n_peers > 0 && n_aids > 0) solve_aids(solve_aids, 0, 0u, 0.0);
+        if (single_xcc)
+            assign_peer_xccs(plan, src, peers, n_peers, n_aids, false, assigned);
+        else if (n_peers > 0 && n_aids >= n_peers)
+            solve_aids(solve_aids, 0, 0u, 0.0);
 
         for (int pi = 0; pi < n_peers; ++pi) {
             int dst = peers[pi];
@@ -424,7 +478,7 @@ inline RuntimeHwPlan run_startup_hw_autoprofile(int max_devs = 4) {
             int bl = -1, bb = -1, wl = 0;
             for (int x = 0; x < plan.num_xccs; ++x) {
                 if (plan.lat_ns[src][dst][x] > plan.lat_ns[src][dst][wl]) wl = x;
-                if (plan.aid_of_xcc[src][x] == aid) {
+                if (single_xcc ? x == assigned[pi] : (n_aids >= n_peers && plan.aid_of_xcc[src][x] == aid)) {
                     plan.xcc_peer_map[src][x] = dst;
                     if (bl < 0 || plan.lat_ns[src][dst][x] < plan.lat_ns[src][dst][bl]) bl = x;
                     if (bb < 0 || plan.bw_gbs[src][dst][x] > plan.bw_gbs[src][dst][bb]) bb = x;

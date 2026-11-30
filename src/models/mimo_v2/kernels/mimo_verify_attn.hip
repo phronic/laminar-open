@@ -5896,7 +5896,7 @@ static void launch_swa_split_dv(const Params& p, hipStream_t s) {
 
 template <int Q>
 static void launch_swa_gqa8(const Params& p, hipStream_t s) {
-  if (p.bs <= 32 && p.nq == 16) {
+  if (p.bs <= 32 && (p.nq == 16 || p.nq == 8)) {
     if constexpr (Q == 8) {
       // Beyond 304 blocks the 32-channel grid needs another CU wave.
       if (p.bs * (p.nq / 4) * 4 > 304) {
@@ -5912,6 +5912,18 @@ static void launch_swa_gqa8(const Params& p, hipStream_t s) {
     hipLaunchKernelGGL((swa_gqa8_1xhbm<Q, 1>), grid, dim3(320), 0, s, p);
   else
     hipLaunchKernelGGL((swa_gqa8_1xhbm<Q, 0>), grid, dim3(320), 0, s, p);
+}
+
+template <bool FAST_I32, int KV_FP8>
+static void launch_full_q8_fused(const Params& p, hipStream_t s) {
+  const dim3 grid(p.num_splits * (p.nq / 4));
+  if (p.bs == 1) {
+    hipLaunchKernelGGL((mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, FAST_I32, KV_FP8, true>),
+                       grid, dim3(256), 0, s, p);
+  } else {
+    hipLaunchKernelGGL((mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, FAST_I32, KV_FP8, true>),
+                       grid, dim3(256), 0, s, p);
+  }
 }
 
 // =========================================================================
@@ -6961,38 +6973,27 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
       hipLaunchKernelGGL(
           (mimo_verify_attn::mimo_verify_attn_split_stage1<4, 4, 192, 4, true>),
           dim3(p_in.bs, p_in.nq / 16, p_in.num_splits), dim3(256), 0, s, p_in);
+    } else if (p_in.max_q_len <= 8 && gqa >= 8 && p_in.nq % 8 == 0 && p_in.bs <= 4 &&
+               (p_in.kv_fp8 == 0 || p_in.kv_fp8 == 1) && p_in.done_cnt != nullptr) {
+      mimo_verify_attn::Params p = p_in;
+      p.num_splits = 152;
+      const bool fast_i32 = p.qo_indptr != nullptr && p.kv_idx_i64 == 0 && p.loc_i64 == 0;
+      if (p.kv_fp8 == 0) {
+        if (fast_i32) mimo_verify_attn::launch_full_q8_fused<true, 0>(p, s);
+        else mimo_verify_attn::launch_full_q8_fused<false, 0>(p, s);
+      } else {
+        if (fast_i32) mimo_verify_attn::launch_full_q8_fused<true, 1>(p, s);
+        else mimo_verify_attn::launch_full_q8_fused<false, 1>(p, s);
+      }
+      return (int)hipGetLastError();
     } else if (p_in.max_q_len <= 8 && gqa >= 16 && (p_in.nq % 16 == 0) && p_in.bs <= 64) {
       mimo_verify_attn::Params p = p_in;
       const bool fast_i32 = (p.qo_indptr != nullptr) && (p.kv_idx_i64 == 0) && (p.loc_i64 == 0);
       const int kv_fp8 = p.kv_fp8;
       if (p.bs == 1) {
-        // Dedicated BS=1 32x32x8 T_PAR=128: 1-launch fused Stage 1+2 for BF16 KV!
+        // Without a fused reducer, this single-batch path uses a separate Stage 2.
         p.num_splits = 152;
         const int n_qg = p.nq / 4;
-        if ((kv_fp8 == 0 || kv_fp8 == 1) && p.done_cnt != nullptr) {
-          if (kv_fp8 == 0) {
-            if (fast_i32) {
-              hipLaunchKernelGGL(
-                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, true, 0, true>),
-                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-            } else {
-              hipLaunchKernelGGL(
-                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, false, 0, true>),
-                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-            }
-          } else {
-            if (fast_i32) {
-              hipLaunchKernelGGL(
-                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, true, 1, true>),
-                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-            } else {
-              hipLaunchKernelGGL(
-                  (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, false, 1, true>),
-                  dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-            }
-          }
-          return (int)hipGetLastError();
-        }
         if (kv_fp8 == 0) {
           if (fast_i32) {
             hipLaunchKernelGGL(
@@ -7034,32 +7035,6 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
           hipLaunchKernelGGL(
               (mimo_verify_attn::mimo_verify_attn_flat_q8_coalesced_s2<7, 32, false, false>),
               dim3(1, p.nq, p.max_q_len * 4), dim3(64), 0, s, p);
-        }
-        return (int)hipGetLastError();
-      } else if (p.bs <= 4 && (kv_fp8 == 0 || kv_fp8 == 1) && p.done_cnt != nullptr) {
-        // 1-launch fused 32x32x8 T_PAR=128 dynamic-packed Stage 1+2 for bs=2..4 BF16 or FP8 KV!
-        p.num_splits = 152;
-        const int n_qg = p.nq / 4;
-        if (kv_fp8 == 0) {
-          if (fast_i32) {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, true, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          } else {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, false, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          }
-        } else {
-          if (fast_i32) {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, true, 1, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          } else {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, false, 1, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          }
         }
         return (int)hipGetLastError();
       } else if (p.bs <= 3) {
@@ -7260,38 +7235,11 @@ extern "C" int mimo_verify_attn_launch(const void* params_ptr, void* stream) {
       }
     } else if (p_in.max_q_len <= 8 && gqa >= 8 && (p_in.nq % 8 == 0) && p_in.bs <= 64) {
       // TP8 (nq=8, nkv=1, gqa=8):
-      //   - bs=1..4 BF16 KV with done_cnt: 1-launch fused 32x32x8 T_PAR=128 Stage 1+2!
-      //   - bs=5..64 (or FP8 KV / no done_cnt): 1x-HBM flat_32x32_1xhbm_stage1<GQA_H=8> (NWAVES=2, 4 WGs/CU)
+      //   - For larger batches or unsupported fused modes, use flat_32x32_1xhbm_stage1<GQA_H=8>
       //     or flat_pipe_1xhbm_stage1<192, 4, Q_STRIDE=8> + flat_q8_stage2!
       mimo_verify_attn::Params p = p_in;
       const bool fast_i32 = (p.qo_indptr != nullptr) && (p.kv_idx_i64 == 0) && (p.loc_i64 == 0);
       const int kv_fp8 = p.kv_fp8;
-      if (p.bs <= 4 && kv_fp8 == 0 && p.done_cnt != nullptr) {
-        p.num_splits = 152;
-        const int n_qg = p.nq / 4;
-        if (p.bs == 1) {
-          if (fast_i32) {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, true, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          } else {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_bs1_stage1<192, 4, 8, true, false, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          }
-        } else {
-          if (fast_i32) {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, true, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          } else {
-            hipLaunchKernelGGL(
-                (mimo_verify_attn::mimo_verify_attn_gqa_q8_32x32_stage1<192, 4, 8, true, false, 0, true>),
-                dim3(p.num_splits * n_qg), dim3(256), 0, s, p);
-          }
-        }
-        return (int)hipGetLastError();
-      }
       // High-batch / FP8 KV TP8 (gqa=8, nq%8==0):
       //   2-wave 32x32x8 1x-HBM Stage 1 (`flat_32x32_1xhbm_stage1<8, ..., GQA_H=8>`):
       //   2 waves x 4 heads/wave = 8 heads = 1 KV head (100% 1x-HBM!), zero-waitcnt DPP V-transpose, skip-alpha!

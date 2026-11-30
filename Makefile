@@ -62,8 +62,8 @@ CORE_CPP_OBJS := $(patsubst src/%.cpp,$(OBJ)/%.o,$(CORE_CPP_SRCS))
 CORE_HIP_OBJS := $(patsubst src/%.hip,$(OBJ)/%.o,$(CORE_HIP_SRCS))
 CORE_LIB      := $(BUILD)/liblaminar_core.so
 
-RUNTIME_KERNEL_SOS  := $(KDIR)/liblaminar_xgmi.so
-RUNTIME_KERNEL_ELFS := $(KDIR)/laminar_xgmi.elf
+RUNTIME_KERNEL_SOS  := $(KDIR)/liblaminar_xgmi.so $(KDIR)/liblaminar_xgmi_tp8.so
+RUNTIME_KERNEL_ELFS := $(KDIR)/laminar_xgmi.elf $(KDIR)/laminar_xgmi_tp8.elf
 
 # ---------------------------------------------------------------------------
 # 2. Auto-discovered Standalone Model Packages (`src/models/<arch>/package.mk`)
@@ -117,6 +117,9 @@ $(OBJ)/runtime/gpu_ops.o: src/runtime/gpu_ops.hip include/laminar/runtime/gpu_op
 # Shared model-agnostic runtime kernels
 $(KDIR)/liblaminar_xgmi.so: kernels/runtime/ep4_xgmi_xcc.hip kernels/runtime/hw_profiler.hpp | $(KDIR)
 	$(HIPCC) $(HIPFLAGS) -Ikernels/runtime $< -o $@
+
+$(KDIR)/liblaminar_xgmi_tp8.so: kernels/runtime/ep4_xgmi_xcc.hip kernels/runtime/hw_profiler.hpp | $(KDIR)
+	$(HIPCC) $(HIPFLAGS) -DEP_SIZE=8 -Ikernels/runtime $< -o $@
 
 $(KDIR)/laminar_%.elf: $(KDIR)/liblaminar_%.so
 	$(OBJCOPY) --dump-section=.hip_fatbin=$@.fb $<

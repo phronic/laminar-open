@@ -1,11 +1,5 @@
-// Module 1: 4-GPU Hardware-Auto-Mapped EP4 FP8 Dispatch / BF16 Combine & TP4 All-Reduce
-// Branch: exp/xcd-fluid-runtime
-//
-// Uses RuntimeHwPlan (hw_profiler.hpp) discovered on startup to route peer-specific xGMI traffic
-// over each GPU's fastest physical XCC (HW_REG_XCC_ID) with zero buffer_wbl2.
-//
-// Exported C ABI for both direct C++/AQL dispatch AND Python ctypes verification against
-// real Furnace mimo_mxfp4_moe (I=2048 EP4 vs I=512 TP4) on 4x MI325X!
+// Hardware-profiled EP dispatch/combine and TP all-reduce on the gfx942 xGMI mesh.
+// EP4 and EP8 are separate code objects with the same exported symbol names.
 
 #include "hw_profiler.hpp"
 #include <hip/hip_runtime.h>
@@ -18,9 +12,24 @@
 static constexpr int H_DIM = 4096;
 static constexpr int TOPK = 8;
 static constexpr int NUM_EXPERTS = 256;
-static constexpr int EP_SIZE = 4;
-static constexpr int EXP_PER_RANK = NUM_EXPERTS / EP_SIZE; // 64
-static constexpr int MAX_LOCAL_M = 512; // up to 2048 global tokens across 4 GPUs (M=512 -> 128/GPU)
+#ifndef EP_SIZE
+#define EP_SIZE 4
+#endif
+static_assert(EP_SIZE == 4 || EP_SIZE == 8, "EP_SIZE must be 4 or 8");
+static constexpr int EXP_PER_RANK = NUM_EXPERTS / EP_SIZE;
+static constexpr int EXP_SHIFT = (EP_SIZE == 8) ? 5 : 6;
+static constexpr int EP_SHIFT = (EP_SIZE == 8) ? 3 : 2;
+static constexpr int EP_MASK = EP_SIZE - 1;
+static constexpr int MAX_LOCAL_M = 512;
+
+// [0,32): blind/release counters. Each WG/AID bank has two parity slots per rank.
+static constexpr int BAR_DISP_WG = 32, BAR_DISP_AID = 48;
+static constexpr int BAR_COMB_BF16_WG = 64, BAR_COMB_BF16_AID = 80;
+static constexpr int BAR_COMB_FP8_WG = 96, BAR_COMB_FP8_AID = 112;
+static constexpr int BAR_TP_AR_WG = 128, BAR_TP_AR_AID = 144;
+static constexpr int BAR_EPOCH_DISP = 200, BAR_EPOCH_COMB = 201;
+static constexpr int BAR_WORDS = 256;
+static_assert(2 * EP_SIZE <= 16 && BAR_TP_AR_AID + 16 <= BAR_EPOCH_DISP && BAR_EPOCH_COMB < BAR_WORDS);
 
 // Zero-buffer_wbl2 gfx942 sc0+sc1 system-coherent xGMI load/store helpers (100% cross-GPU coherent!)
 __device__ __forceinline__ uint32_t ld_sys32(const void* p) {
@@ -60,51 +69,42 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     return uint16_t(u >> 16);
 }
 
-// Per-GPU IPC Ring Layout (allocated on each of the 4 GPUs, peer-mapped across all 4!):
-//   - dispatch_x[2][4][MAX_LOCAL_M * H_DIM]      (BF16 or FP8+scale? Let's do FP8 blk128 = 2x LESS xGMI BW!)
-//       Specifically: fp8_x [2][4][MAX_LOCAL_M * H_DIM] uint8 (4 KB/tok)
-//                     fp8_s [2][4][MAX_LOCAL_M * (H_DIM/128)] float (128 B/tok)
-//                     ids   [2][4][MAX_LOCAL_M * 8] int32 (32 B/tok)
-//                     tw    [2][4][MAX_LOCAL_M * 8] float (32 B/tok)
-//   - combine_y[2][4][MAX_LOCAL_M * H_DIM]       uint16 BF16 (8 KB/tok — only rows this rank computed!)
-//   - flags[2][4]                                uint32 LLC epoch flags (1 cacheline per peer)
+// Peer-mapped, double-buffered receive rings indexed by [epoch & 1][source rank].
 struct Ep4IpcBuf {
     // Dispatch (FP8 blk128 + scales + routes) -> 4.19 KB/tok instead of 8.06 KB/tok!
-    uint8_t*  disp_fp8;    // [2 * 4 * MAX_LOCAL_M * H_DIM]
-    float*    disp_scale;  // [2 * 4 * MAX_LOCAL_M * 32]
-    int32_t*  disp_ids;    // [2 * 4 * MAX_LOCAL_M * 8]
-    float*    disp_tw;     // [2 * 4 * MAX_LOCAL_M * 8]
-    uint32_t* disp_flags;  // [2 * 4 * 16] (spaced 64B apart)
+    uint8_t*  disp_fp8;    // [2 * EP_SIZE * MAX_LOCAL_M * H_DIM]
+    float*    disp_scale;  // [2 * EP_SIZE * MAX_LOCAL_M * 32]
+    int32_t*  disp_ids;    // [2 * EP_SIZE * MAX_LOCAL_M * 8]
+    float*    disp_tw;     // [2 * EP_SIZE * MAX_LOCAL_M * 8]
+    uint32_t* disp_flags;  // [2 * EP_SIZE * 16] (spaced 64B apart)
     // Combine (BF16 AND FP8 blk128 buffers -> 2x less xGMI traffic!)
-    uint16_t* comb_bf16;   // [2 * 4 * MAX_LOCAL_M * H_DIM]
-    uint8_t*  comb_fp8;    // [2 * 4 * MAX_LOCAL_M * H_DIM]
-    float*    comb_scale;  // [2 * 4 * MAX_LOCAL_M * 32]
-    uint32_t* comb_flags;  // [2 * 4 * 16]
+    uint16_t* comb_bf16;   // [2 * EP_SIZE * MAX_LOCAL_M * H_DIM]
+    uint8_t*  comb_fp8;    // [2 * EP_SIZE * MAX_LOCAL_M * H_DIM]
+    float*    comb_scale;  // [2 * EP_SIZE * MAX_LOCAL_M * 32]
+    uint32_t* comb_flags;  // [2 * EP_SIZE * 16]
     // Local WG completion counters
-    uint32_t* local_bar;   // [64]
+    uint32_t* local_bar;   // [BAR_WORDS]
 };
 
 struct Ep4Params {
     int rank;
     int M_local;            // local tokens owned by this GPU (e.g. 128 for global M=512)
     uint32_t epoch;
-    int fast_bw_xcc[4];     // auto-discovered AID-distinct fastest bulk-BW physical XCC per peer!
-    int fast_lat_xcc[4];    // auto-discovered AID-distinct fastest latency physical XCC per peer!
+    int fast_bw_xcc[EP_SIZE];     // auto-discovered AID-distinct fastest bulk-BW physical XCC per peer!
+    int fast_lat_xcc[EP_SIZE];    // auto-discovered AID-distinct fastest latency physical XCC per peer!
     int xcc_peer_map[8];    // auto-discovered physical XCC -> target peer (-1 = self/local AID)
     int routing_mode;       // 0 = blind/off (uniform WGs), 1 = auto AID-localized XCC routing!
     // Local inputs / outputs
     const uint16_t* x_local;     // [M_local, 4096] bf16
     const int32_t*  ids_local;   // [M_local, 8] int32
     const float*    tw_local;    // [M_local, 8] fp32
-    // Unpacked EP4 buffers fed directly into Furnace mimo_mxfp4_moe (M_global = 4 * M_local):
-    uint16_t* ep_x_out;          // [4 * M_local, 4096] bf16
-    int32_t*  ep_ids_out;        // [4 * M_local, 8] int32 (masked to [rank*64, (rank+1)*64) else -1!)
-    float*    ep_tw_out;         // [4 * M_local, 8] fp32
-    // Combine input (Furnace mimo_mxfp4_moe output [4 * M_local, 4096]) & final reduced output [M_local, 4096]:
-    const uint16_t* ep_y_in;     // [4 * M_local, 4096] bf16
+    // Unpacked MoE rows are indexed by [source rank][local token].
+    uint16_t* ep_x_out;          // BF16 hidden states
+    int32_t*  ep_ids_out;        // rank-local expert IDs, -1 for non-owned experts
+    float*    ep_tw_out;         // top-k routing weights
+    const uint16_t* ep_y_in;     // partial MoE output on this expert rank
     uint16_t*       y_local_out; // [M_local, 4096] bf16
-    // Peer IPC pointers (0..3)
-    Ep4IpcBuf ipc[4];
+    Ep4IpcBuf ipc[EP_SIZE];
 };
 
 struct Ep4FusedParams {
@@ -120,16 +120,16 @@ struct Ep4FusedParams {
     int aux_slot;
     float norm_eps;
 };
-static_assert(sizeof(Ep4Params) == 464 && sizeof(Ep4FusedParams) == 536);
+static_assert(sizeof(Ep4Params) == (EP_SIZE == 4 ? 464 : 816) &&
+              sizeof(Ep4FusedParams) == (EP_SIZE == 4 ? 536 : 888), "EpParams ABI mismatch");
 
-// Helper: within a physical XCC's AID (2 XCCs = n_wgs / 4 WGs), elect a deterministic local WG index
-// [0 .. wgs_per_aid-1] so each AID's 2 XCCs partition all rows for their assigned peer cleanly!
+// Elect a WG index within the XCC bucket assigned to this peer (or the local bucket).
 __device__ __forceinline__ uint32_t aid_local_wg(const Ep4Params& p, int xcc, int bar_base, int slot) {
-    // Pair of XCCs sharing the same xcc_peer_map[xcc] (auto-discovered AID) share 1 atomic counter!
+    // All XCCs assigned to a bucket share a counter.
     int my_peer = p.xcc_peer_map[xcc];
     int bucket = (my_peer >= 0) ? my_peer : p.rank;
     __shared__ uint32_t s_lwg;
-    if (threadIdx.x == 0) s_lwg = add_agent32(&p.ipc[p.rank].local_bar[bar_base + slot * 4 + bucket], 1u);
+    if (threadIdx.x == 0) s_lwg = add_agent32(&p.ipc[p.rank].local_bar[bar_base + slot * EP_SIZE + bucket], 1u);
     __syncthreads();
     return s_lwg;
 }
@@ -142,32 +142,32 @@ __device__ __forceinline__ void aid_sync_and_publish(
     const int rank = p.rank;
     const int slot = ep & 1u;
     const int my_peer = p.xcc_peer_map[xcc];
-    const int wgs_per_aid = n_wgs >> 2;
+    const int wgs_per_aid = n_wgs >> EP_SHIFT;
     asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
     int bucket = (my_peer >= 0) ? my_peer : rank;
-    uint32_t aid_done = add_agent32(&p.ipc[rank].local_bar[bar_aid_base + slot * 4 + bucket], 1u) + 1u;
+    uint32_t aid_done = add_agent32(&p.ipc[rank].local_bar[bar_aid_base + slot * EP_SIZE + bucket], 1u) + 1u;
     const bool last_in_aid = aid_done == uint32_t(wgs_per_aid);
     if (last_in_aid) {
-        st_sys32(&p.ipc[rank].local_bar[bar_aid_base + slot * 4 + bucket], 0u);
-        st_sys32(&p.ipc[rank].local_bar[bar_wg_slot + slot * 4 + bucket], 0u);
+        st_sys32(&p.ipc[rank].local_bar[bar_aid_base + slot * EP_SIZE + bucket], 0u);
+        st_sys32(&p.ipc[rank].local_bar[bar_wg_slot + slot * EP_SIZE + bucket], 0u);
         if (my_peer >= 0) {
             uint32_t* flg = is_disp
-                ? &p.ipc[my_peer].disp_flags[(slot * 4 + rank) * 16]
-                : &p.ipc[my_peer].comb_flags[(slot * 4 + rank) * 16];
+                ? &p.ipc[my_peer].disp_flags[(slot * EP_SIZE + rank) * 16]
+                : &p.ipc[my_peer].comb_flags[(slot * EP_SIZE + rank) * 16];
             st_sys32(flg, ep);
         }
     }
     // Once an AID has drained, its leader represents every WG in that
-    // bucket. The fused exchange only needs four rank-counter arrivals.
+    // bucket. The fused exchange only needs one arrival per rank.
     if ((!aid_leaders_only || last_in_aid) &&
         add_agent32(&p.ipc[rank].local_bar[bar_rel_slot + slot], 1u) + 1u ==
             (aid_leaders_only ? EP_SIZE : uint32_t(n_wgs))) {
         st_sys32(&p.ipc[rank].local_bar[bar_rel_slot + slot], 0u);
-        for (int d = 1; d < 4; ++d) {
-            int peer = (rank + d) & 3;
+        for (int d = 1; d < EP_SIZE; ++d) {
+            int peer = (rank + d) & EP_MASK;
             uint32_t* rx_flg = is_disp
-                ? &p.ipc[rank].disp_flags[(slot * 4 + peer) * 16]
-                : &p.ipc[rank].comb_flags[(slot * 4 + peer) * 16];
+                ? &p.ipc[rank].disp_flags[(slot * EP_SIZE + peer) * 16]
+                : &p.ipc[rank].comb_flags[(slot * EP_SIZE + peer) * 16];
             while (ld_sys32(rx_flg) < ep) __builtin_amdgcn_s_sleep(1);
         }
         if (p.epoch == 0 && ep_counter_slot >= 0) st_sys32(&p.ipc[rank].local_bar[ep_counter_slot], ep);
@@ -196,7 +196,7 @@ __device__ __forceinline__ uint32_t resolve_ep(const Ep4Params& p, int ep_counte
 //     Self-rank rows copy directly to ep_x_out[rank*M_local + r] (0 xGMI!).
 //   Phase 2 (Sync): 1-hop LLC flag wait (no host sync, no RCCL!).
 //   Phase 3 (Unpack): Dequant FP8 blk128 -> ep_x_out[peer*M_local + r] and mask ep_ids_out to
-//     owned experts [rank*64, (rank+1)*64), setting non-owned slots to -1 for Furnace V17!
+//     this rank's local expert interval, setting non-owned slots to -1 for Furnace V17!
 extern "C" __global__ void __launch_bounds__(256, 2)
 ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
     const int tid = threadIdx.x; // 0..255
@@ -205,20 +205,19 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
     const int n_wgs = gridDim.x;
     const int rank = p.rank;
     const int Ml = p.M_local;
-    const uint32_t ep = resolve_ep(p, 100);
+    const uint32_t ep = resolve_ep(p, BAR_EPOCH_DISP);
     const int slot = ep & 1u;
     const int ep_lo = rank * EXP_PER_RANK;
     const int ep_hi = ep_lo + EXP_PER_RANK;
     const int blk128 = tid >> 3;     // 0..31
     const int lane8  = tid & 7;      // 0..7
 
-    if (p.routing_mode == 1 && (n_wgs & 3) == 0 && xcc < 8) {
+    if (p.routing_mode == 1 && (n_wgs & EP_MASK) == 0 && xcc < 8) {
         // === AUTO-PROFILED AID-LOCALIZED XCC ROUTING ===
-        // Each of the 3 remote peers is pushed EXCLUSIVELY by its auto-discovered local AID (2 XCCs)!
-        // The 4th AID (xcc_peer_map == -1) handles the local self-copy (0 xGMI contention!).
+        // Only the peer's assigned XCC(s) push its rows; unmapped XCC(s) perform the local copy.
         const int my_peer = p.xcc_peer_map[xcc];
-        const int wgs_per_aid = n_wgs >> 2;
-        const int lwg = (int)aid_local_wg(p, xcc, 32, slot);
+        const int wgs_per_aid = n_wgs >> EP_SHIFT;
+        const int lwg = (int)aid_local_wg(p, xcc, BAR_DISP_WG, slot);
 
         if (my_peer < 0) {
             // Local AID: copy self-rank rows directly into ep_x_out[rank*Ml + r] (0 xGMI, 0 quant!)
@@ -250,7 +249,7 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
                 if (tid < 8) {
                     int32_t eid = s_ids[tid];
                     int32_t masked = (eid >= plo && eid < phi) ? (eid - plo) : -1;
-                    size_t peer_row_base = (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r);
+                    size_t peer_row_base = (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r);
                     st_sys32(&p.ipc[my_peer].disp_ids[peer_row_base * 8 + tid], uint32_t(masked));
                     st_sys32(&p.ipc[my_peer].disp_tw[peer_row_base * 8 + tid], __float_as_uint(s_tw[tid]));
                     if (masked >= 0) atomicOr(&s_need, 1);
@@ -277,14 +276,14 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
                     uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(f[k * 4 + 2] * inv, f[k * 4 + 3] * inv, 0, false) & 0xFFFFu;
                     pk[k] = lo | (hi << 16);
                 }
-                size_t peer_row_base = (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r);
+                size_t peer_row_base = (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r);
                 uint4* dst_fp8 = reinterpret_cast<uint4*>(p.ipc[my_peer].disp_fp8 + peer_row_base * H_DIM + blk128 * 128 + lane8 * 16);
                 st_sys128(dst_fp8, make_uint4(pk[0], pk[1], pk[2], pk[3]));
                 if (lane8 == 0) st_sys32(&p.ipc[my_peer].disp_scale[peer_row_base * 32 + blk128], __float_as_uint(sc));
             }
         }
         __syncthreads();
-        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, 32, 0, 40, true, 100);
+        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, BAR_DISP_WG, 0, BAR_DISP_AID, true, BAR_EPOCH_DISP);
         __syncthreads();
     } else {
         // === BLIND / UNIFORM BASELINE (routing_mode == 0) ===
@@ -299,8 +298,8 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
             if (tid == 0) s_peer_mask = 0u;
             __syncthreads();
             if (tid < 8) {
-                int dst = s_ids[tid] >> 6;
-                if (dst >= 0 && dst < 4) atomicOr(&s_peer_mask, 1u << dst);
+                int dst = s_ids[tid] >> EXP_SHIFT;
+                if (dst >= 0 && dst < EP_SIZE) atomicOr(&s_peer_mask, 1u << dst);
             }
             __syncthreads();
             uint32_t pmask = s_peer_mask;
@@ -332,9 +331,9 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
                 pk[k] = lo | (hi << 16);
             }
             uint4 fp8_v = make_uint4(pk[0], pk[1], pk[2], pk[3]);
-            for (int d = 1; d < 4; ++d) {
-                int peer = (rank + d) & 3;
-                size_t peer_row_base = (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r);
+            for (int d = 1; d < EP_SIZE; ++d) {
+                int peer = (rank + d) & EP_MASK;
+                size_t peer_row_base = (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r);
                 if (pmask & (1u << peer)) {
                     uint4* dst_fp8 = reinterpret_cast<uint4*>(p.ipc[peer].disp_fp8 + peer_row_base * H_DIM + blk128 * 128 + lane8 * 16);
                     st_sys128(dst_fp8, fp8_v);
@@ -355,26 +354,26 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
             uint32_t done = add_agent32(&p.ipc[rank].local_bar[slot], 1u) + 1u;
             if (done == (uint32_t)n_wgs) {
                 st_sys32(&p.ipc[rank].local_bar[slot], 0u);
-                for (int d = 1; d < 4; ++d) {
-                    int peer = (rank + d) & 3;
-                    st_sys32(&p.ipc[peer].disp_flags[(slot * 4 + rank) * 16], ep);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int peer = (rank + d) & EP_MASK;
+                    st_sys32(&p.ipc[peer].disp_flags[(slot * EP_SIZE + rank) * 16], ep);
                 }
-                for (int d = 1; d < 4; ++d) {
-                    int peer = (rank + d) & 3;
-                    while (ld_sys32(&p.ipc[rank].disp_flags[(slot * 4 + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int peer = (rank + d) & EP_MASK;
+                    while (ld_sys32(&p.ipc[rank].disp_flags[(slot * EP_SIZE + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
                 }
-                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[100], ep);
+                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[BAR_EPOCH_DISP], ep);
                 st_sys32(&p.ipc[rank].local_bar[4 + slot], ep);
             }
             while (ld_sys32(&p.ipc[rank].local_bar[4 + slot]) < ep) __builtin_amdgcn_s_sleep(1);
         }
         __syncthreads();
     }
-    // 3. Unpack incoming FP8 rows from 3 peers -> ep_x_out[peer*Ml + r] (skipping unrouted rows!)
-    for (int d = 1; d < 4; ++d) {
-        int peer = (rank + d) & 3;
+    // 3. Unpack incoming FP8 rows -> ep_x_out[peer*Ml + r] (skipping unrouted rows!)
+    for (int d = 1; d < EP_SIZE; ++d) {
+        int peer = (rank + d) & EP_MASK;
         for (int r = gwg; r < Ml; r += n_wgs) {
-            size_t rx_row = (size_t)((slot * 4 + peer) * MAX_LOCAL_M + r);
+            size_t rx_row = (size_t)((slot * EP_SIZE + peer) * MAX_LOCAL_M + r);
             __shared__ int s_any_owned;
             if (tid == 0) s_any_owned = 0;
             __syncthreads();
@@ -414,12 +413,36 @@ ep4_dispatch_fp8_xcc_kernel(Ep4Params p) {
     }
     (void)xcc;
 }
+__device__ __forceinline__ v4u reduce_bf16_vector(const Ep4Params& p, int slot, int r, int h_off,
+                                                   const uint16_t* self) {
+    v4u v = *reinterpret_cast<const v4u*>(self);
+    float sum[8];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        sum[2*k] = bf16_to_f32(uint16_t(v[k]));
+        sum[2*k+1] = bf16_to_f32(v[k] >> 16);
+    }
+    #pragma unroll
+    for (int d = 1; d < EP_SIZE; ++d) {
+        const int peer = (p.rank + d) & EP_MASK;
+        const int row = (slot * EP_SIZE + peer) * MAX_LOCAL_M + r;
+        v = __builtin_bit_cast(v4u, ld_sys128(p.ipc[p.rank].comb_bf16 + size_t(row) * H_DIM + h_off));
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sum[2*k] += bf16_to_f32(uint16_t(v[k]));
+            sum[2*k+1] += bf16_to_f32(v[k] >> 16);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k)
+        v[k] = uint32_t(f32_to_bf16(sum[2*k])) | (uint32_t(f32_to_bf16(sum[2*k+1])) << 16);
+    return v;
+}
 
 // ======================================================================================
 // KERNEL 2: XCC-AUTO-MAPPED 1-HOP xGMI BF16 EP4 COMBINE (Zero buffer_wbl2!)
 // ======================================================================================
-// Pushes each remote peer's partial MoE output [peer*Ml .. (peer+1)*Ml] back to Home GPU `peer`,
-// waits for the 3 peers' partials for our Home rows [0..Ml-1], and sums all 4 -> y_local_out!
+// Push each home rank's partial rows back and sum the local and received contributions.
 extern "C" __global__ void __launch_bounds__(256, 2)
 ep4_combine_bf16_xcc_kernel(Ep4Params p) {
     const int tid = threadIdx.x;
@@ -428,34 +451,34 @@ ep4_combine_bf16_xcc_kernel(Ep4Params p) {
     const int n_wgs = gridDim.x;
     const int rank = p.rank;
     const int Ml = p.M_local;
-    const uint32_t ep = resolve_ep(p, 101);
+    const uint32_t ep = resolve_ep(p, BAR_EPOCH_COMB);
     const int slot = ep & 1u;
     const int total_tasks = Ml * 2;
 
-    if (p.routing_mode == 1 && (n_wgs & 3) == 0 && xcc < 8) {
+    if (p.routing_mode == 1 && (n_wgs & EP_MASK) == 0 && xcc < 8) {
         const int my_peer = p.xcc_peer_map[xcc];
-        const int wgs_per_aid = n_wgs >> 2;
-        const int lwg = (int)aid_local_wg(p, xcc, 48, slot);
+        const int wgs_per_aid = n_wgs >> EP_SHIFT;
+        const int lwg = (int)aid_local_wg(p, xcc, BAR_COMB_BF16_WG, slot);
         if (my_peer >= 0) {
             for (int task = lwg; task < total_tasks; task += wgs_per_aid) {
                 int r = task >> 1;
                 int h_off = (task & 1) * 2048 + tid * 8;
                 uint4 v = *reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)(my_peer * Ml + r) * H_DIM + h_off);
-                uint4* dst = reinterpret_cast<uint4*>(p.ipc[my_peer].comb_bf16 + (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
+                uint4* dst = reinterpret_cast<uint4*>(p.ipc[my_peer].comb_bf16 + (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
                 st_sys128(dst, v);
             }
         }
         __syncthreads();
-        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, 48, 8, 56, false, 101);
+        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, BAR_COMB_BF16_WG, 8, BAR_COMB_BF16_AID, false, BAR_EPOCH_COMB);
         __syncthreads();
     } else {
         for (int task = gwg; task < total_tasks; task += n_wgs) {
             int r = task >> 1;
             int h_off = (task & 1) * 2048 + tid * 8;
-            for (int d = 1; d < 4; ++d) {
-                int home = (rank + d) & 3;
+            for (int d = 1; d < EP_SIZE; ++d) {
+                int home = (rank + d) & EP_MASK;
                 uint4 v = *reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)(home * Ml + r) * H_DIM + h_off);
-                uint4* dst = reinterpret_cast<uint4*>(p.ipc[home].comb_bf16 + (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
+                uint4* dst = reinterpret_cast<uint4*>(p.ipc[home].comb_bf16 + (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
                 st_sys128(dst, v);
             }
         }
@@ -465,15 +488,15 @@ ep4_combine_bf16_xcc_kernel(Ep4Params p) {
             uint32_t done = add_agent32(&p.ipc[rank].local_bar[8 + slot], 1u) + 1u;
             if (done == (uint32_t)n_wgs) {
                 st_sys32(&p.ipc[rank].local_bar[8 + slot], 0u);
-                for (int d = 1; d < 4; ++d) {
-                    int home = (rank + d) & 3;
-                    st_sys32(&p.ipc[home].comb_flags[(slot * 4 + rank) * 16], ep);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int home = (rank + d) & EP_MASK;
+                    st_sys32(&p.ipc[home].comb_flags[(slot * EP_SIZE + rank) * 16], ep);
                 }
-                for (int d = 1; d < 4; ++d) {
-                    int peer = (rank + d) & 3;
-                    while (ld_sys32(&p.ipc[rank].comb_flags[(slot * 4 + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int peer = (rank + d) & EP_MASK;
+                    while (ld_sys32(&p.ipc[rank].comb_flags[(slot * EP_SIZE + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
                 }
-                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[101], ep);
+                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[BAR_EPOCH_COMB], ep);
                 st_sys32(&p.ipc[rank].local_bar[12 + slot], ep);
             }
             while (ld_sys32(&p.ipc[rank].local_bar[12 + slot]) < ep) __builtin_amdgcn_s_sleep(1);
@@ -483,29 +506,9 @@ ep4_combine_bf16_xcc_kernel(Ep4Params p) {
     for (int task = gwg; task < total_tasks; task += n_wgs) {
         int r = task >> 1;
         int h_off = (task & 1) * 2048 + tid * 8;
-        const void* p1 = p.ipc[rank].comb_bf16 + (size_t)((slot * 4 + ((rank + 1) & 3)) * MAX_LOCAL_M + r) * H_DIM + h_off;
-        const void* p2 = p.ipc[rank].comb_bf16 + (size_t)((slot * 4 + ((rank + 2) & 3)) * MAX_LOCAL_M + r) * H_DIM + h_off;
-        const void* p3 = p.ipc[rank].comb_bf16 + (size_t)((slot * 4 + ((rank + 3) & 3)) * MAX_LOCAL_M + r) * H_DIM + h_off;
-        v4u v1, v2, v3;
-        asm volatile(
-            "global_load_dwordx4 %0, %3, off sc0 sc1\n"
-            "global_load_dwordx4 %1, %4, off sc0 sc1\n"
-            "global_load_dwordx4 %2, %5, off sc0 sc1\n"
-            "s_waitcnt vmcnt(0)\n"
-            : "=v"(v1), "=v"(v2), "=v"(v3)
-            : "v"(p1), "v"(p2), "v"(p3) : "memory");
-        uint4 sv = *reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)(rank * Ml + r) * H_DIM + h_off);
-        uint32_t s[4] = {sv.x, sv.y, sv.z, sv.w};
-        uint32_t out_u[4];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float a0 = bf16_to_f32(s[k] & 0xFFFFu) + bf16_to_f32(v1[k] & 0xFFFFu)
-                     + bf16_to_f32(v2[k] & 0xFFFFu) + bf16_to_f32(v3[k] & 0xFFFFu);
-            float a1 = bf16_to_f32(s[k] >> 16)     + bf16_to_f32(v1[k] >> 16)
-                     + bf16_to_f32(v2[k] >> 16)     + bf16_to_f32(v3[k] >> 16);
-            out_u[k] = uint32_t(f32_to_bf16(a0)) | (uint32_t(f32_to_bf16(a1)) << 16);
-        }
-        *reinterpret_cast<uint4*>(p.y_local_out + (size_t)r * H_DIM + h_off) = make_uint4(out_u[0], out_u[1], out_u[2], out_u[3]);
+        const auto* self = p.ep_y_in + size_t(rank * Ml + r) * H_DIM + h_off;
+        *reinterpret_cast<v4u*>(p.y_local_out + size_t(r) * H_DIM + h_off) =
+            reduce_bf16_vector(p, slot, r, h_off, self);
     }
 }
 
@@ -520,15 +523,15 @@ ep4_combine_fp8_xcc_kernel(Ep4Params p) {
     const int n_wgs = gridDim.x;
     const int rank = p.rank;
     const int Ml = p.M_local;
-    const uint32_t ep = resolve_ep(p, 101);
+    const uint32_t ep = resolve_ep(p, BAR_EPOCH_COMB);
     const int slot = ep & 1u;
     const int blk128 = tid >> 3;
     const int lane8  = tid & 7;
 
-    if (p.routing_mode == 1 && (n_wgs & 3) == 0 && xcc < 8) {
+    if (p.routing_mode == 1 && (n_wgs & EP_MASK) == 0 && xcc < 8) {
         const int my_peer = p.xcc_peer_map[xcc];
-        const int wgs_per_aid = n_wgs >> 2;
-        const int lwg = (int)aid_local_wg(p, xcc, 64, slot);
+        const int wgs_per_aid = n_wgs >> EP_SHIFT;
+        const int lwg = (int)aid_local_wg(p, xcc, BAR_COMB_FP8_WG, slot);
         if (my_peer >= 0) {
             for (int r = lwg; r < Ml; r += wgs_per_aid) {
                 const uint4* src = reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)(my_peer * Ml + r) * H_DIM + blk128 * 128 + lane8 * 16);
@@ -550,18 +553,18 @@ ep4_combine_fp8_xcc_kernel(Ep4Params p) {
                     uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(f[k * 4 + 2] * inv, f[k * 4 + 3] * inv, 0, false) & 0xFFFFu;
                     pk[k] = lo | (hi << 16);
                 }
-                size_t dst_row = (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r);
+                size_t dst_row = (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r);
                 uint4* dst_fp8 = reinterpret_cast<uint4*>(p.ipc[my_peer].comb_fp8 + dst_row * H_DIM + blk128 * 128 + lane8 * 16);
                 st_sys128(dst_fp8, make_uint4(pk[0], pk[1], pk[2], pk[3]));
                 if (lane8 == 0) st_sys32(&p.ipc[my_peer].comb_scale[dst_row * 32 + blk128], __float_as_uint(sc));
             }
         }
         __syncthreads();
-        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, 64, 16, 72, false, 101);
+        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, BAR_COMB_FP8_WG, 16, BAR_COMB_FP8_AID, false, BAR_EPOCH_COMB);
         __syncthreads();
     } else {
-        for (int d = 1; d < 4; ++d) {
-            int home = (rank + d) & 3;
+        for (int d = 1; d < EP_SIZE; ++d) {
+            int home = (rank + d) & EP_MASK;
             for (int r = gwg; r < Ml; r += n_wgs) {
                 const uint4* src = reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)(home * Ml + r) * H_DIM + blk128 * 128 + lane8 * 16);
                 uint4 v0 = src[0], v1 = src[1];
@@ -582,7 +585,7 @@ ep4_combine_fp8_xcc_kernel(Ep4Params p) {
                     uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(f[k * 4 + 2] * inv, f[k * 4 + 3] * inv, 0, false) & 0xFFFFu;
                     pk[k] = lo | (hi << 16);
                 }
-                size_t dst_row = (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r);
+                size_t dst_row = (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r);
                 uint4* dst_fp8 = reinterpret_cast<uint4*>(p.ipc[home].comb_fp8 + dst_row * H_DIM + blk128 * 128 + lane8 * 16);
                 st_sys128(dst_fp8, make_uint4(pk[0], pk[1], pk[2], pk[3]));
                 if (lane8 == 0) st_sys32(&p.ipc[home].comb_scale[dst_row * 32 + blk128], __float_as_uint(sc));
@@ -594,15 +597,15 @@ ep4_combine_fp8_xcc_kernel(Ep4Params p) {
             uint32_t done = add_agent32(&p.ipc[rank].local_bar[16 + slot], 1u) + 1u;
             if (done == (uint32_t)n_wgs) {
                 st_sys32(&p.ipc[rank].local_bar[16 + slot], 0u);
-                for (int d = 1; d < 4; ++d) {
-                    int home = (rank + d) & 3;
-                    st_sys32(&p.ipc[home].comb_flags[(slot * 4 + rank) * 16], ep);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int home = (rank + d) & EP_MASK;
+                    st_sys32(&p.ipc[home].comb_flags[(slot * EP_SIZE + rank) * 16], ep);
                 }
-                for (int d = 1; d < 4; ++d) {
-                    int peer = (rank + d) & 3;
-                    while (ld_sys32(&p.ipc[rank].comb_flags[(slot * 4 + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int peer = (rank + d) & EP_MASK;
+                    while (ld_sys32(&p.ipc[rank].comb_flags[(slot * EP_SIZE + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
                 }
-                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[101], ep);
+                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[BAR_EPOCH_COMB], ep);
                 st_sys32(&p.ipc[rank].local_bar[20 + slot], ep);
             }
             while (ld_sys32(&p.ipc[rank].local_bar[20 + slot]) < ep) __builtin_amdgcn_s_sleep(1);
@@ -610,44 +613,31 @@ ep4_combine_fp8_xcc_kernel(Ep4Params p) {
         __syncthreads();
     }
     for (int r = gwg; r < Ml; r += n_wgs) {
-        int p1 = (rank + 1) & 3, p2 = (rank + 2) & 3, p3 = (rank + 3) & 3;
-        size_t r1 = (size_t)((slot * 4 + p1) * MAX_LOCAL_M + r);
-        size_t r2 = (size_t)((slot * 4 + p2) * MAX_LOCAL_M + r);
-        size_t r3 = (size_t)((slot * 4 + p3) * MAX_LOCAL_M + r);
-        const void* a1 = p.ipc[rank].comb_fp8 + r1 * H_DIM + blk128 * 128 + lane8 * 16;
-        const void* a2 = p.ipc[rank].comb_fp8 + r2 * H_DIM + blk128 * 128 + lane8 * 16;
-        const void* a3 = p.ipc[rank].comb_fp8 + r3 * H_DIM + blk128 * 128 + lane8 * 16;
-        v4u f1, f2, f3;
-        asm volatile(
-            "global_load_dwordx4 %0, %3, off sc0 sc1\n"
-            "global_load_dwordx4 %1, %4, off sc0 sc1\n"
-            "global_load_dwordx4 %2, %5, off sc0 sc1\n"
-            "s_waitcnt vmcnt(0)\n"
-            : "=v"(f1), "=v"(f2), "=v"(f3)
-            : "v"(a1), "v"(a2), "v"(a3) : "memory");
-        float sc1 = __uint_as_float(ld_sys32(&p.ipc[rank].comb_scale[r1 * 32 + blk128]));
-        float sc2 = __uint_as_float(ld_sys32(&p.ipc[rank].comb_scale[r2 * 32 + blk128]));
-        float sc3 = __uint_as_float(ld_sys32(&p.ipc[rank].comb_scale[r3 * 32 + blk128]));
 
         const uint4* s_self = reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)(rank * Ml + r) * H_DIM + blk128 * 128 + lane8 * 16);
         uint4 sv0 = s_self[0], sv1 = s_self[1];
         uint16_t bs[16];
         memcpy(bs, &sv0, 16); memcpy(bs + 8, &sv1, 16);
         uint16_t bout[16];
-        typedef float v2f __attribute__((ext_vector_type(2)));
+        float sum[16];
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            v2f a10 = __builtin_amdgcn_cvt_pk_f32_fp8(f1[k], false)       * sc1;
-            v2f a11 = __builtin_amdgcn_cvt_pk_f32_fp8(f1[k] >> 16, false) * sc1;
-            v2f a20 = __builtin_amdgcn_cvt_pk_f32_fp8(f2[k], false)       * sc2;
-            v2f a21 = __builtin_amdgcn_cvt_pk_f32_fp8(f2[k] >> 16, false) * sc2;
-            v2f a30 = __builtin_amdgcn_cvt_pk_f32_fp8(f3[k], false)       * sc3;
-            v2f a31 = __builtin_amdgcn_cvt_pk_f32_fp8(f3[k] >> 16, false) * sc3;
-            bout[k*4 + 0] = f32_to_bf16(bf16_to_f32(bs[k*4 + 0]) + a10[0] + a20[0] + a30[0]);
-            bout[k*4 + 1] = f32_to_bf16(bf16_to_f32(bs[k*4 + 1]) + a10[1] + a20[1] + a30[1]);
-            bout[k*4 + 2] = f32_to_bf16(bf16_to_f32(bs[k*4 + 2]) + a11[0] + a21[0] + a31[0]);
-            bout[k*4 + 3] = f32_to_bf16(bf16_to_f32(bs[k*4 + 3]) + a11[1] + a21[1] + a31[1]);
+        for (int k = 0; k < 16; ++k) sum[k] = bf16_to_f32(bs[k]);
+        #pragma unroll
+        for (int d = 1; d < EP_SIZE; ++d) {
+            const int peer = (rank + d) & EP_MASK;
+            const int row = (slot * EP_SIZE + peer) * MAX_LOCAL_M + r;
+            const float sc = __uint_as_float(ld_sys32(p.ipc[rank].comb_scale + row * 32 + blk128));
+            v4u v = __builtin_bit_cast(v4u, ld_sys128(p.ipc[rank].comb_fp8 + size_t(row) * H_DIM + tid * 16));
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(v[k], false);
+                auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(v[k], true);
+                sum[k*4] += lo[0] * sc; sum[k*4+1] += lo[1] * sc;
+                sum[k*4+2] += hi[0] * sc; sum[k*4+3] += hi[1] * sc;
+            }
         }
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) bout[k] = f32_to_bf16(sum[k]);
         uint4 ov0, ov1;
         memcpy(&ov0, bout, 16); memcpy(&ov1, bout + 8, 16);
         uint4* dst = reinterpret_cast<uint4*>(p.y_local_out + (size_t)r * H_DIM + blk128 * 128 + lane8 * 16);
@@ -666,34 +656,34 @@ tp4_ar_bf16_xcc_kernel(Ep4Params p) {
     const int n_wgs = gridDim.x;
     const int rank = p.rank;
     const int M = p.M_local;
-    const uint32_t ep = resolve_ep(p, 101);
+    const uint32_t ep = resolve_ep(p, BAR_EPOCH_COMB);
     const int slot = ep & 1u;
     const int total_tasks = M * 2;
 
-    if (p.routing_mode == 1 && M > 16 && (n_wgs & 3) == 0 && xcc < 8) {
+    if (p.routing_mode == 1 && M > 16 && (n_wgs & EP_MASK) == 0 && xcc < 8) {
         const int my_peer = p.xcc_peer_map[xcc];
-        const int wgs_per_aid = n_wgs >> 2;
-        const int lwg = (int)aid_local_wg(p, xcc, 80, slot);
+        const int wgs_per_aid = n_wgs >> EP_SHIFT;
+        const int lwg = (int)aid_local_wg(p, xcc, BAR_TP_AR_WG, slot);
         if (my_peer >= 0) {
             for (int task = lwg; task < total_tasks; task += wgs_per_aid) {
                 int r = task >> 1;
                 int h_off = (task & 1) * 2048 + tid * 8;
                 uint4 v = *reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)r * H_DIM + h_off);
-                uint4* dst = reinterpret_cast<uint4*>(p.ipc[my_peer].comb_bf16 + (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
+                uint4* dst = reinterpret_cast<uint4*>(p.ipc[my_peer].comb_bf16 + (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
                 st_sys128(dst, v);
             }
         }
         __syncthreads();
-        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, 80, 24, 88, false, 101);
+        if (tid == 0) aid_sync_and_publish(p, ep, xcc, n_wgs, BAR_TP_AR_WG, 24, BAR_TP_AR_AID, false, BAR_EPOCH_COMB);
         __syncthreads();
     } else {
         for (int task = gwg; task < total_tasks; task += n_wgs) {
             int r = task >> 1;
             int h_off = (task & 1) * 2048 + tid * 8;
             uint4 v = *reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)r * H_DIM + h_off);
-            for (int d = 1; d < 4; ++d) {
-                int peer = (rank + d) & 3;
-                uint4* dst = reinterpret_cast<uint4*>(p.ipc[peer].comb_bf16 + (size_t)((slot * 4 + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
+            for (int d = 1; d < EP_SIZE; ++d) {
+                int peer = (rank + d) & EP_MASK;
+                uint4* dst = reinterpret_cast<uint4*>(p.ipc[peer].comb_bf16 + (size_t)((slot * EP_SIZE + rank) * MAX_LOCAL_M + r) * H_DIM + h_off);
                 st_sys128(dst, v);
             }
         }
@@ -703,15 +693,15 @@ tp4_ar_bf16_xcc_kernel(Ep4Params p) {
             uint32_t done = add_agent32(&p.ipc[rank].local_bar[24 + slot], 1u) + 1u;
             if (done == (uint32_t)n_wgs) {
                 st_sys32(&p.ipc[rank].local_bar[24 + slot], 0u);
-                for (int d = 1; d < 4; ++d) {
-                    int peer = (rank + d) & 3;
-                    st_sys32(&p.ipc[peer].comb_flags[(slot * 4 + rank) * 16], ep);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int peer = (rank + d) & EP_MASK;
+                    st_sys32(&p.ipc[peer].comb_flags[(slot * EP_SIZE + rank) * 16], ep);
                 }
-                for (int d = 1; d < 4; ++d) {
-                    int peer = (rank + d) & 3;
-                    while (ld_sys32(&p.ipc[rank].comb_flags[(slot * 4 + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
+                for (int d = 1; d < EP_SIZE; ++d) {
+                    int peer = (rank + d) & EP_MASK;
+                    while (ld_sys32(&p.ipc[rank].comb_flags[(slot * EP_SIZE + peer) * 16]) < ep) __builtin_amdgcn_s_sleep(1);
                 }
-                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[101], ep);
+                if (p.epoch == 0) st_sys32(&p.ipc[rank].local_bar[BAR_EPOCH_COMB], ep);
                 st_sys32(&p.ipc[rank].local_bar[28 + slot], ep);
             }
             while (ld_sys32(&p.ipc[rank].local_bar[28 + slot]) < ep) __builtin_amdgcn_s_sleep(1);
@@ -721,29 +711,9 @@ tp4_ar_bf16_xcc_kernel(Ep4Params p) {
     for (int task = gwg; task < total_tasks; task += n_wgs) {
         int r = task >> 1;
         int h_off = (task & 1) * 2048 + tid * 8;
-        const void* p1 = p.ipc[rank].comb_bf16 + (size_t)((slot * 4 + ((rank + 1) & 3)) * MAX_LOCAL_M + r) * H_DIM + h_off;
-        const void* p2 = p.ipc[rank].comb_bf16 + (size_t)((slot * 4 + ((rank + 2) & 3)) * MAX_LOCAL_M + r) * H_DIM + h_off;
-        const void* p3 = p.ipc[rank].comb_bf16 + (size_t)((slot * 4 + ((rank + 3) & 3)) * MAX_LOCAL_M + r) * H_DIM + h_off;
-        v4u v1, v2, v3;
-        asm volatile(
-            "global_load_dwordx4 %0, %3, off sc0 sc1\n"
-            "global_load_dwordx4 %1, %4, off sc0 sc1\n"
-            "global_load_dwordx4 %2, %5, off sc0 sc1\n"
-            "s_waitcnt vmcnt(0)\n"
-            : "=v"(v1), "=v"(v2), "=v"(v3)
-            : "v"(p1), "v"(p2), "v"(p3) : "memory");
-        uint4 sv = *reinterpret_cast<const uint4*>(p.ep_y_in + (size_t)r * H_DIM + h_off);
-        uint32_t s[4] = {sv.x, sv.y, sv.z, sv.w};
-        uint32_t out_u[4];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float a0 = bf16_to_f32(s[k] & 0xFFFFu) + bf16_to_f32(v1[k] & 0xFFFFu)
-                     + bf16_to_f32(v2[k] & 0xFFFFu) + bf16_to_f32(v3[k] & 0xFFFFu);
-            float a1 = bf16_to_f32(s[k] >> 16)     + bf16_to_f32(v1[k] >> 16)
-                     + bf16_to_f32(v2[k] >> 16)     + bf16_to_f32(v3[k] >> 16);
-            out_u[k] = uint32_t(f32_to_bf16(a0)) | (uint32_t(f32_to_bf16(a1)) << 16);
-        }
-        *reinterpret_cast<uint4*>(p.y_local_out + (size_t)r * H_DIM + h_off) = make_uint4(out_u[0], out_u[1], out_u[2], out_u[3]);
+        const auto* self = p.ep_y_in + size_t(r) * H_DIM + h_off;
+        *reinterpret_cast<v4u*>(p.y_local_out + size_t(r) * H_DIM + h_off) =
+            reduce_bf16_vector(p, slot, r, h_off, self);
     }
 }
 
@@ -752,7 +722,8 @@ tp4_ar_bf16_xcc_kernel(Ep4Params p) {
 // ======================================================================================
 struct Ep4RuntimeCtx {
     RuntimeHwPlan plan;
-    Ep4IpcBuf ipc[4];
+    int diagnostic_map[EP_SIZE][8];
+    Ep4IpcBuf ipc[EP_SIZE];
     uint32_t epoch;
     int routing_mode; // 0 = off (uniform), 1 = auto AID-localized, 2 = anti-profiled worst AIDs!
 };
@@ -761,75 +732,96 @@ static Ep4RuntimeCtx* g_ctx = nullptr;
 
 static void fill_routing_map(Ep4Params& p, int g, int rmode) {
     p.routing_mode = (rmode == 0) ? 0 : 1;
-    for (int q = 0; q < 4; ++q) {
+    for (int q = 0; q < EP_SIZE; ++q) {
         p.fast_bw_xcc[q]  = g_ctx->plan.fast_bw_xcc[g][q];
         p.fast_lat_xcc[q] = g_ctx->plan.fast_lat_xcc[g][q];
         p.ipc[q] = g_ctx->ipc[q];
     }
-    if (rmode == 2) {
-        // Anti-profiled worst distinct-AID assignment (assigns peers to HIGHEST latency distinct AIDs!)
-        int peers[3], np = 0;
-        for (int d = 0; d < 4; ++d) if (d != g) peers[np++] = d;
-        int best_w[3] = {0, 1, 2};
-        double max_cost = -1.0;
-        for (int a0 = 0; a0 < 4; ++a0)
-        for (int a1 = 0; a1 < 4; ++a1) if (a1 != a0)
-        for (int a2 = 0; a2 < 4; ++a2) if (a2 != a0 && a2 != a1) {
-            int as[3] = {a0, a1, a2};
-            double c = 0.0;
-            for (int i = 0; i < 3; ++i) {
-                double ml = 0.0;
-                for (int x = 0; x < 8; ++x)
-                    if (g_ctx->plan.aid_of_xcc[g][x] == as[i] && g_ctx->plan.lat_ns[g][peers[i]][x] > ml)
-                        ml = g_ctx->plan.lat_ns[g][peers[i]][x];
-                c += ml;
-            }
-            if (c > max_cost) { max_cost = c; best_w[0] = a0; best_w[1] = a1; best_w[2] = a2; }
-        }
-        for (int x = 0; x < 8; ++x) {
-            p.xcc_peer_map[x] = -1;
-            for (int i = 0; i < 3; ++i)
-                if (g_ctx->plan.aid_of_xcc[g][x] == best_w[i]) p.xcc_peer_map[x] = peers[i];
-        }
-    } else if (rmode == 3) {
-        // Naive fixed-XCC mapping (no auto-profiling: blindly maps XCC 0,1->peer0, 2,3->peer1, 4,5->peer2)
-        int peers[3], np = 0;
-        for (int d = 0; d < 4; ++d) if (d != g) peers[np++] = d;
-        for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = (x < 6) ? peers[x >> 1] : -1;
-    } else {
-        for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = g_ctx->plan.xcc_peer_map[g][x];
-    }
+    if (rmode == 0) return;
+    const int* map = (rmode == 2 || rmode == 3) ? g_ctx->diagnostic_map[g] : g_ctx->plan.xcc_peer_map[g];
+    std::copy_n(map, 8, p.xcc_peer_map);
 }
 
 extern "C" int ep4_rt_init(int num_gpus) {
+    if (num_gpus != EP_SIZE) return -1;
     if (g_ctx) return 0;
     g_ctx = new Ep4RuntimeCtx();
     g_ctx->plan = run_startup_hw_autoprofile(num_gpus);
+    if (g_ctx->plan.ndev != EP_SIZE || g_ctx->plan.num_xccs != 8) {
+        delete g_ctx;
+        g_ctx = nullptr;
+        return -1;
+    }
     g_ctx->epoch = 0;
     g_ctx->routing_mode = 1; // default: auto AID-localized XCC routing ON!
 
     for (int g = 0; g < num_gpus; ++g) {
         (void)hipSetDevice(g);
         auto& b = g_ctx->ipc[g];
-        (void)hipMalloc(&b.disp_fp8,   2ULL * 4 * MAX_LOCAL_M * H_DIM);
-        (void)hipMalloc(&b.disp_scale, 2ULL * 4 * MAX_LOCAL_M * 32 * sizeof(float));
-        (void)hipMalloc(&b.disp_ids,   2ULL * 4 * MAX_LOCAL_M * 8 * sizeof(int32_t));
-        (void)hipMalloc(&b.disp_tw,    2ULL * 4 * MAX_LOCAL_M * 8 * sizeof(float));
-        (void)hipMalloc(&b.disp_flags, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMalloc(&b.comb_bf16,  2ULL * 4 * MAX_LOCAL_M * H_DIM * sizeof(uint16_t));
-        (void)hipMalloc(&b.comb_fp8,   2ULL * 4 * MAX_LOCAL_M * H_DIM);
-        (void)hipMalloc(&b.comb_scale, 2ULL * 4 * MAX_LOCAL_M * 32 * sizeof(float));
-        (void)hipMalloc(&b.comb_flags, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMalloc(&b.local_bar,  128 * sizeof(uint32_t));
-        (void)hipMemset(b.disp_flags, 0, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMemset(b.comb_flags, 0, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMemset(b.local_bar,  0, 128 * sizeof(uint32_t));
+        (void)hipMalloc(&b.disp_fp8,   2ULL * EP_SIZE * MAX_LOCAL_M * H_DIM);
+        (void)hipMalloc(&b.disp_scale, 2ULL * EP_SIZE * MAX_LOCAL_M * 32 * sizeof(float));
+        (void)hipMalloc(&b.disp_ids,   2ULL * EP_SIZE * MAX_LOCAL_M * 8 * sizeof(int32_t));
+        (void)hipMalloc(&b.disp_tw,    2ULL * EP_SIZE * MAX_LOCAL_M * 8 * sizeof(float));
+        (void)hipMalloc(&b.disp_flags, 2ULL * EP_SIZE * 16 * sizeof(uint32_t));
+        (void)hipMalloc(&b.comb_bf16,  2ULL * EP_SIZE * MAX_LOCAL_M * H_DIM * sizeof(uint16_t));
+        (void)hipMalloc(&b.comb_fp8,   2ULL * EP_SIZE * MAX_LOCAL_M * H_DIM);
+        (void)hipMalloc(&b.comb_scale, 2ULL * EP_SIZE * MAX_LOCAL_M * 32 * sizeof(float));
+        (void)hipMalloc(&b.comb_flags, 2ULL * EP_SIZE * 16 * sizeof(uint32_t));
+        (void)hipMalloc(&b.local_bar,  BAR_WORDS * sizeof(uint32_t));
+        (void)hipMemset(b.disp_flags, 0, 2ULL * EP_SIZE * 16 * sizeof(uint32_t));
+        (void)hipMemset(b.comb_flags, 0, 2ULL * EP_SIZE * 16 * sizeof(uint32_t));
+        (void)hipMemset(b.local_bar,  0, BAR_WORDS * sizeof(uint32_t));
         (void)hipStreamSynchronize(nullptr);
     }
     return 0;
 }
 
-extern "C" void ep4_rt_set_routing_mode(int mode) { if (g_ctx) g_ctx->routing_mode = mode; }
+extern "C" void ep4_rt_set_routing_mode(int mode) {
+    if (!g_ctx) return;
+    g_ctx->routing_mode = mode;
+    if (mode != 2 && mode != 3) return;
+    for (int g = 0; g < EP_SIZE; ++g) {
+        auto& plan = g_ctx->plan;
+        int* map = g_ctx->diagnostic_map[g];
+        int peers[EP_SIZE - 1], np = 0;
+        for (int dst = 0; dst < EP_SIZE; ++dst) if (dst != g) peers[np++] = dst;
+        if (mode == 3) {
+            for (int x = 0; x < 8; ++x) {
+                int bucket = x / (8 / EP_SIZE);
+                map[x] = bucket < np ? peers[bucket] : -1;
+            }
+        } else if constexpr (EP_SIZE == 8) {
+            int assigned[EP_SIZE - 1];
+            int n_aids = 1 + *std::max_element(plan.aid_of_xcc[g], plan.aid_of_xcc[g] + 8);
+            assign_peer_xccs(plan, g, peers, np, n_aids, true, assigned);
+            std::fill_n(map, 8, -1);
+            for (int i = 0; i < np; ++i) map[assigned[i]] = peers[i];
+        } else {
+            // Permute the profiled XCC buckets (including local) as units to
+            // maximize latency while retaining the required WG quota per peer.
+            int buckets[EP_SIZE];
+            for (int i = 0; i < EP_SIZE; ++i) buckets[i] = i;
+            double worst = -1.0;
+            do {
+                double cost[EP_SIZE] = {};
+                for (int x = 0; x < 8; ++x) {
+                    int bucket = plan.xcc_peer_map[g][x];
+                    int dst = buckets[bucket < 0 ? g : bucket];
+                    if (dst != g) cost[dst] = std::max(cost[dst], plan.lat_ns[g][dst][x]);
+                }
+                double total = 0.0;
+                for (double c : cost) total += c;
+                if (total <= worst) continue;
+                worst = total;
+                for (int x = 0; x < 8; ++x) {
+                    int bucket = plan.xcc_peer_map[g][x];
+                    int dst = buckets[bucket < 0 ? g : bucket];
+                    map[x] = dst != g ? dst : -1;
+                }
+            } while (std::next_permutation(buckets, buckets + EP_SIZE));
+        }
+    }
+}
 extern "C" double ep4_rt_profile_ms() { return g_ctx ? g_ctx->plan.profile_ms : 0.0; }
 
 extern "C" int ep4_rt_dispatch_all4(
@@ -840,7 +832,7 @@ extern "C" int ep4_rt_dispatch_all4(
 
     uint32_t ep = ++g_ctx->epoch;
     int grid = (M_local <= 32) ? 64 : 128;
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < EP_SIZE; ++g) {
         (void)hipSetDevice(g);
         Ep4Params p{};
         p.rank = g; p.M_local = M_local; p.epoch = ep;
@@ -863,7 +855,7 @@ extern "C" int ep4_rt_combine_all4(
 
     uint32_t ep = g_ctx->epoch;
     int grid = (M_local <= 32) ? 64 : 256;
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < EP_SIZE; ++g) {
         (void)hipSetDevice(g);
         Ep4Params p{};
         p.rank = g; p.M_local = M_local; p.epoch = ep;
@@ -882,7 +874,7 @@ extern "C" int ep4_rt_combine_fp8_all4(
 
     uint32_t ep = ++g_ctx->epoch;
     int grid = (M_local <= 32) ? 64 : 128;
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < EP_SIZE; ++g) {
         (void)hipSetDevice(g);
         Ep4Params p{};
         p.rank = g; p.M_local = M_local; p.epoch = ep;
@@ -901,7 +893,7 @@ extern "C" int ep4_rt_tp4_ar_all4(
 
     uint32_t ep = ++g_ctx->epoch;
     int grid = (M_global <= 32) ? 64 : 256;
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < EP_SIZE; ++g) {
         (void)hipSetDevice(g);
         Ep4Params p{};
         p.rank = g; p.M_local = M_global; p.epoch = ep;
@@ -990,26 +982,26 @@ __device__ __forceinline__ int wire_row(unsigned epoch, int src, int row) {
 // Drain every producer wave before its WG leader can announce completion.
 template<bool Dispatch>
 __device__ __forceinline__ void exchange_barrier(const Ep4Params& p, uint32_t ep, int xcc, bool routed) {
-    constexpr int wg_base = Dispatch ? 32 : 64, bar = Dispatch ? 0 : 16;
-    constexpr int counter = Dispatch ? 100 : 101;
+    constexpr int wg_base = Dispatch ? BAR_DISP_WG : BAR_COMB_FP8_WG, bar = Dispatch ? 0 : 16;
+    constexpr int counter = Dispatch ? BAR_EPOCH_DISP : BAR_EPOCH_COMB;
     const int slot = ep & 1u;
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
     if (threadIdx.x == 0) {
         if (routed) {
-            aid_sync_and_publish(p, ep, xcc, gridDim.x, wg_base, bar, wg_base + 8, Dispatch, counter, true);
+            aid_sync_and_publish(p, ep, xcc, gridDim.x, wg_base, bar, wg_base + 16, Dispatch, counter, true);
         } else {
             const auto& local = p.ipc[p.rank];
             if (add_agent32(local.local_bar + bar + slot, 1u) + 1u == gridDim.x) {
                 st_sys32(local.local_bar + bar + slot, 0u);
                 for (int d = 1; d < EP_SIZE; ++d) {
-                    const auto& dest = p.ipc[(p.rank + d) & 3];
+                    const auto& dest = p.ipc[(p.rank + d) & EP_MASK];
                     auto* flags = Dispatch ? dest.disp_flags : dest.comb_flags;
                     st_sys32(flags + (slot * EP_SIZE + p.rank) * 16, ep);
                 }
                 auto* flags = Dispatch ? local.disp_flags : local.comb_flags;
                 for (int d = 1; d < EP_SIZE; ++d) {
-                    int src = (p.rank + d) & 3;
+                    int src = (p.rank + d) & EP_MASK;
                     while (ld_sys32(flags + (slot * EP_SIZE + src) * 16) < ep) __builtin_amdgcn_s_sleep(1);
                 }
                 if (!p.epoch) st_sys32(local.local_bar + counter, ep);
@@ -1069,7 +1061,7 @@ __device__ __forceinline__ void dispatch_rows(const Ep4FusedParams& f, uint32_t 
                              pack4(a[1]*inv,a[3]*inv,a[5]*inv,a[7]*inv),
                              pack4(c[0]*inv,c[2]*inv,c[4]*inv,c[6]*inv),
                              pack4(c[1]*inv,c[3]*inv,c[5]*inv,c[7]*inv));
-        // Do not keep all four peers' data/scale addresses live in VGPRs.
+        // Do not keep all peers' data/scale addresses live in VGPRs.
         #pragma clang loop unroll(disable)
         for (int dest = begin; dest < end; ++dest) {
             if (!(mask & (1u << dest))) continue;
@@ -1119,6 +1111,36 @@ __device__ __forceinline__ void push_partial(const Ep4FusedParams& f, int home, 
         st_sys128(dst.comb_fp8 + wire*H_DIM + col, q);
     }
 }
+// Issue all scale loads, then payload loads, within one small batch.
+template<int Count>
+__device__ __forceinline__ void add_peer_batch(const Ep4Params& p, const Ep4IpcBuf& local, int r,
+                                               uint32_t ep, int col, int first, float (&sum)[8]) {
+    float scale[Count];
+    uint64_t payload[Count];
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        int row = wire_row(ep, (p.rank + first + i) & EP_MASK, r);
+        scale[i] = wire_load(local.comb_scale + row*blocks + col/128);
+    }
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        int row = wire_row(ep, (p.rank + first + i) & EP_MASK, r);
+        if (scale[i] != 0.f)
+            payload[i] = wire_load(reinterpret_cast<const uint64_t*>(local.comb_fp8 + row*H_DIM + col));
+    }
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        if (scale[i] == 0.f) continue;
+        words2 pk = __builtin_bit_cast(words2, payload[i]);
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(pk[k], false);
+            auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(pk[k], true);
+            sum[k*4]   += lo[0]*scale[i]; sum[k*4+1] += lo[1]*scale[i];
+            sum[k*4+2] += hi[0]*scale[i]; sum[k*4+3] += hi[1]*scale[i];
+        }
+    }
+}
 
 __device__ __forceinline__ void reduce_row(const Ep4FusedParams& f, int r, uint32_t ep) {
     const auto& p = f.base;
@@ -1126,8 +1148,7 @@ __device__ __forceinline__ void reduce_row(const Ep4FusedParams& f, int r, uint3
     const int tid = threadIdx.x;
     const bool norm = f.resid_inout && f.norm_gamma && f.out_fp8 && f.out_fp8_s;
     float ss = 0.f;
-    // Keep each half's three peer reads in flight, but not both halves'
-    // decode temporaries. The two-entry shift registers avoid scratch.
+    // Bound live peer reads to one batch, and decode one half-row at a time.
     bits8 resid[2] = {}, gamma[2] = {};
     #pragma clang loop unroll(disable)
     for (int half = 0; half < 2; ++half) {
@@ -1135,33 +1156,12 @@ __device__ __forceinline__ void reduce_row(const Ep4FusedParams& f, int r, uint3
         float sum[8];
         auto* self = reinterpret_cast<uint4*>(f.ep_y_f16_inout + (p.rank*p.M_local + r)*H_DIM + col);
         take_partial(self, *self, sum);
-        float scale[EP_SIZE-1];
-        uint64_t payload[EP_SIZE-1];
-        #pragma unroll
-        for (int d = 1; d < EP_SIZE; ++d) {
-            int wire = wire_row(ep, (p.rank+d)&3, r);
-            scale[d-1] = wire_load(local.comb_scale + wire*blocks + col/128);
-        }
-        #pragma unroll
-        for (int d = 1; d < EP_SIZE; ++d) {
-            int wire = wire_row(ep, (p.rank+d)&3, r);
-            if (scale[d-1] != 0.f)
-                payload[d-1] = wire_load(reinterpret_cast<const uint64_t*>(local.comb_fp8 + wire*H_DIM + col));
-        }
-        #pragma unroll
-        for (int d = 1; d < EP_SIZE; ++d) {
-            float sc = scale[d-1];
-            if (sc != 0.f) {
-                words2 pk = __builtin_bit_cast(words2, payload[d-1]);
-                #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(pk[i], false);
-                    auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(pk[i], true);
-                    sum[i*4]   += lo[0]*sc; sum[i*4+1] += lo[1]*sc;
-                    sum[i*4+2] += hi[0]*sc; sum[i*4+3] += hi[1]*sc;
-                }
-            }
-        }
+        constexpr int batch = 3, peers = EP_SIZE - 1;
+        #pragma clang loop unroll(disable)
+        for (int first = 1; first + batch <= EP_SIZE; first += batch)
+            add_peer_batch<batch>(p, local, r, ep, col, first, sum);
+        if constexpr (peers % batch != 0)
+            add_peer_batch<peers % batch>(p, local, r, ep, col, EP_SIZE - peers % batch, sum);
         if (!f.resid_inout) {
             bits8 out;
             #pragma unroll
@@ -1227,12 +1227,12 @@ ep4_dispatch_fp8_eo_xcc_kernel(Ep4FusedParams f) {
     using namespace fused_ep4;
     const auto& p = f.base;
     const int tid = threadIdx.x, xcc = hw_xcc_id();
-    const uint32_t ep = resolve_ep(p, 100);
-    // Whole rounds over all eight XCCs give two equal WG quotas per AID.
+    const uint32_t ep = resolve_ep(p, BAR_EPOCH_DISP);
+    // Whole rounds over all eight XCCs give equal WG quotas per bucket.
     const bool routed = p.routing_mode == 1 && !(gridDim.x & 7) && xcc < 8;
     if (routed) {
         int peer = p.xcc_peer_map[xcc];
-        dispatch_rows<true>(f, ep, aid_local_wg(p, xcc, 32, ep & 1u), gridDim.x/4, peer < 0 ? p.rank : peer);
+        dispatch_rows<true>(f, ep, aid_local_wg(p, xcc, BAR_DISP_WG, ep & 1u), (gridDim.x >> EP_SHIFT), peer < 0 ? p.rank : peer);
     } else {
         dispatch_rows<false>(f, ep, blockIdx.x, gridDim.x, 0);
     }
@@ -1241,8 +1241,10 @@ ep4_dispatch_fp8_eo_xcc_kernel(Ep4FusedParams f) {
     // A wave consumes a whole remote row. Its ID ballot is also its own
     // payload predicate; neither LDS nor a WG-wide rendezvous is needed.
     const int lane = tid & 63;
-    for (int job = blockIdx.x*4 + (tid >> 6); job < 3*p.M_local; job += gridDim.x*4) {
-        const int r = job/3, src = (p.rank + 1 + job%3) & 3;
+    constexpr int N_PEERS = EP_SIZE - 1;
+    constexpr int waves_per_wg = 256 / 64;
+    for (int job = blockIdx.x * waves_per_wg + (tid >> 6); job < N_PEERS * p.M_local; job += gridDim.x * waves_per_wg) {
+        const int r = job / N_PEERS, src = (p.rank + 1 + job % N_PEERS) & EP_MASK;
         const int wire = wire_row(ep, src, r), row = src*p.M_local + r;
         int id = -1;
         if (lane < TOPK) {
@@ -1273,16 +1275,16 @@ ep4_combine_f16_fp8_xcc_kernel(Ep4FusedParams f) {
     using namespace fused_ep4;
     const auto& p = f.base;
     const int xcc = hw_xcc_id();
-    const uint32_t ep = resolve_ep(p, 101);
+    const uint32_t ep = resolve_ep(p, BAR_EPOCH_COMB);
     const bool routed = p.routing_mode == 1 && !(gridDim.x & 7) && xcc < 8;
     if (routed) {
-        int home = p.xcc_peer_map[xcc], first = aid_local_wg(p, xcc, 64, ep & 1u);
+        int home = p.xcc_peer_map[xcc], first = aid_local_wg(p, xcc, BAR_COMB_FP8_WG, ep & 1u);
         if (home >= 0 && home != p.rank)
-            for (int r = first; r < p.M_local; r += gridDim.x/4) push_partial(f, home, r, ep);
+            for (int r = first; r < p.M_local; r += (gridDim.x >> EP_SHIFT)) push_partial(f, home, r, ep);
     } else {
         for (int d = 1; d < EP_SIZE; ++d)
             for (int r = blockIdx.x; r < p.M_local; r += gridDim.x)
-                push_partial(f, (p.rank+d)&3, r, ep);
+                push_partial(f, (p.rank + d) & EP_MASK, r, ep);
     }
     exchange_barrier<false>(p, ep, xcc, routed);
     // Self rows were deliberately excluded above. Global (not AID-local)

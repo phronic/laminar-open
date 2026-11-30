@@ -1,9 +1,9 @@
 // ======================================================================================
-// FULL 4× MI325X END-TO-END 48-LAYER ATTENTION + KV + MoE + DFLASH GPU AQL PACKET SWITCH
+// MI325X END-TO-END 48-LAYER ATTENTION + KV + MoE + DFLASH GPU AQL PACKET SWITCH
 // Branch: exp/xcd-fluid-runtime
 //
 // ZERO CUDA GRAPHS. ZERO PYTHON LOOP. ZERO HOST SYNC BETWEEN TARGET VERIFY & DFLASH DRAFT!
-// One single GPU-resident HSA AQL Packet Switch on all 4× MI325X GPUs dispatches the COMPLETE
+// One single GPU-resident HSA AQL Packet Switch across all TP ranks dispatches the COMPLETE
 // MiMo-V2.6-Flash-RL 48-layer hybrid transformer + 5-layer DFlash speculative engine directly
 // into MI325X hardware Command Processor queues (HSA_AMD_QUEUE_PRIORITY_HIGH / _LOW):
 //
@@ -12,7 +12,7 @@
 //            embed_gather -> moear_qkv_fast16 (skip_ar, Full QKV + RoPE + KV write)
 //            -> verify_attn_gqa_q8_32x32_bs1_1launch (Full causal Split-KV attention)
 //            -> xgpu_o_fast16_w8a16 (o_proj + xGMI AR + resid + post_norm)
-//            -> dense_gate_up_silu + dense_down (16384/4 = 4096 Dense SwiGLU MLP)
+//            -> dense_gate_up_silu + dense_down (16384/TP local Dense SwiGLU MLP width)
 //        - Layers 1..47 (39 SWA-128 layers + 8 Full-Attn layers, all 47 MXFP4 MoE):
 //            * SWA layers (pattern==1):
 //                moear_qkv_swa (1-launch MoE AR + RMSNorm + QKV + RoPE + KV write + SWA-128 Attn!)
@@ -25,19 +25,19 @@
 //              (ONLY 3 AQL PACKETS PER FULL LAYER!)
 //        - Target Hidden Capture (at layers {0, 11, 23, 35, 47} -> 5×4096 = 20480 DFlash ctx!)
 //        - Final Verification Head:
-//            mimo_targeted_verify_i8 (1-launch exact BF16 LM-head + TP4 argmax + greedy chain walk
+//            mimo_targeted_verify_i8 (1-launch exact BF16 LM-head + TP argmax + greedy chain walk
 //                                     -> outputs accept_lens, bonus_tokens, new_seq_lens on GPU!)
 //
 //   2. Full 5-Layer DFlash Speculative Draft (100% GPU-resident, zero CPU round-trip!):
 //        - dflash_pre_draft_setup (updates req_to_token, KV indices, embeds [bonus, MASK×7])
-//        - fc5120 (TP4-sharded [M, 20480] -> [M, 4096] + xGMI AR + hidden_norm)
+//        - fc5120 (TP-sharded [M, 20480] -> [M, 4096] + xGMI AR + hidden_norm)
 //        - DFlash Context KV Materialization (projects target_hidden into all 5 draft KV slabs)
 //        - 5× DFlash Decoder Layers (each layer = 3 AQL packets!):
 //            * draft_qkv_qk_norm_rope_kv (QKV + QK-RMSNorm + RoPE + KV scatter)
 //            * verify_attn_dflash_2w_tpar32_1launch (Bidirectional SWA-1024 draft attention)
 //            * xgpu_o_fast16_w8a16 (o_proj + xGMI AR + resid + post_norm)
 //            * draft_mlp_1launch_w8a16 (1-launch W8A16 SwiGLU MLP + xGMI AR + resid + next norm!)
-//        - draft_head_i8_1k_inwg (1-launch TP4 LM-head argmax -> 7 draft next tokens!)
+//        - draft_head_i8_1k_inwg (1-launch TP LM-head argmax -> 7 draft next tokens!)
 //        - dflash_post_draft_setup (assembles next 8 candidate tokens + updates Full & SWA KV metadata!)
 //
 #include <hsa/hsa.h>
@@ -60,7 +60,11 @@
 #include <vector>
 #include <algorithm>
 
-static constexpr int NGPU = 4;
+#ifndef SPEC_TP
+#define SPEC_TP 4
+#endif
+static constexpr int NGPU = SPEC_TP;
+static_assert(NGPU == 4 || NGPU == 8, "MiMo AQL supports TP4 and TP8");
 static constexpr int H_DIM = 4096;
 static constexpr int MAX_LOCAL_M = 512;
 
@@ -68,7 +72,7 @@ static constexpr int MAX_LOCAL_M = 512;
 // Exact C Parameter Structs (static_assert verified against Furnace Python ctypes sizes!)
 // ======================================================================================
 struct MoearQkvParams {
-    void* ipc[4];
+    void* ipc[NGPU];
     const void* x_partial;
     const void* moe_ids;
     const void* resid;
@@ -112,7 +116,7 @@ struct MoearQkvParams {
     float swa_sm_scale;
     int swa_mode;
 };
-static_assert(sizeof(MoearQkvParams) == 304, "MoearQkvParams size mismatch");
+static_assert(sizeof(MoearQkvParams) == (NGPU == 4 ? 304 : 336), "MoearQkvParams size mismatch");
 
 struct VerifyAttnParams {
     const void* q;
@@ -176,7 +180,7 @@ struct SwaPrefillParams {
 static_assert(sizeof(SwaPrefillParams) == 120, "SwaPrefillParams size mismatch");
 
 struct XgpuOParams {
-    void* ipc[4];
+    void* ipc[NGPU];
     const void* attn_out;
     const void* w_pack;
     const void* w_scale;
@@ -194,7 +198,7 @@ struct XgpuOParams {
     int M;
     float eps;
 };
-static_assert(sizeof(XgpuOParams) == 144, "XgpuOParams size mismatch");
+static_assert(sizeof(XgpuOParams) == (NGPU == 4 ? 144 : 176), "XgpuOParams size mismatch");
 
 struct DenseMlpParams {
     const void* x;
@@ -213,7 +217,7 @@ struct DenseMlpParams {
 static_assert(sizeof(DenseMlpParams) == 96, "DenseMlpParams size mismatch");
 
 struct PersistentLayerParams {
-    void* ipc[4];
+    void* ipc[NGPU];
     const void* attn_out;
     const void* wo_pack;
     const void* wo_scale;
@@ -250,16 +254,16 @@ struct PersistentLayerParams {
     int router_packed;
     int _pad;
 };
-static_assert(sizeof(PersistentLayerParams) == 288, "PersistentLayerParams size mismatch");
+static_assert(sizeof(PersistentLayerParams) == (NGPU == 4 ? 288 : 320), "PersistentLayerParams size mismatch");
 
 struct PersistentLayerArgs {
     PersistentLayerParams p;
     int total_wgs;
     int _pad_tail;
 };
-static_assert(offsetof(PersistentLayerArgs, total_wgs) == 288, "PersistentLayerArgs offset mismatch");
+static_assert(offsetof(PersistentLayerArgs, total_wgs) == sizeof(PersistentLayerParams), "PersistentLayerArgs offset mismatch");
 struct DraftMlpFp8Params {
-    void* ipc[4];
+    void* ipc[NGPU];
     const void* x;
     const void* w13_pack;
     const void* s13;
@@ -285,10 +289,10 @@ struct DraftMlpFp8Params {
     int M;
     float eps;
 };
-static_assert(sizeof(DraftMlpFp8Params) == 208, "DraftMlpFp8Params size mismatch");
+static_assert(sizeof(DraftMlpFp8Params) == (NGPU == 4 ? 208 : 240), "DraftMlpFp8Params size mismatch");
 
 struct DraftHeadParams {
-    void* ipc[4];
+    void* ipc[NGPU];
     const void* hidden;
     const void* select_index;
     const void* w_pack;
@@ -310,10 +314,10 @@ struct DraftHeadParams {
     const void* norm_w;
     float norm_eps;
 };
-static_assert(sizeof(DraftHeadParams) == 160, "DraftHeadParams size mismatch");
+static_assert(sizeof(DraftHeadParams) == (NGPU == 4 ? 160 : 192), "DraftHeadParams size mismatch");
 
 struct TvI8Params {
-    void* ipc[4];
+    void* ipc[NGPU];
     const void* x_in;
     const void* res_in;
     const void* gamma;
@@ -344,7 +348,7 @@ struct TvI8Params {
     int M;
     float eps;
 };
-static_assert(sizeof(TvI8Params) == 240, "TvI8Params size mismatch");
+static_assert(sizeof(TvI8Params) == (NGPU == 4 ? 240 : 272), "TvI8Params size mismatch");
 
 struct DflashPreDraftParams {
     const void* bonus_tokens;
@@ -519,8 +523,8 @@ struct Ep4Params {
     int rank;
     int M_local;
     uint32_t epoch;
-    int fast_bw_xcc[4];
-    int fast_lat_xcc[4];
+    int fast_bw_xcc[NGPU];
+    int fast_lat_xcc[NGPU];
     int xcc_peer_map[8];
     int routing_mode;
     const uint16_t* x_local;
@@ -531,9 +535,9 @@ struct Ep4Params {
     float*    ep_tw_out;
     const uint16_t* ep_y_in;
     uint16_t*       y_local_out;
-    Ep4IpcBuf ipc[4];
+    Ep4IpcBuf ipc[NGPU];
 };
-static_assert(sizeof(Ep4Params) == 464, "Ep4Params size mismatch");
+static_assert(sizeof(Ep4Params) == (NGPU == 4 ? 464 : 816), "Ep4Params size mismatch");
 
 // AMDGPU cov5 implicit hidden kernargs (written right after explicit args where required!)
 struct Cov5HiddenArgs {
@@ -1001,7 +1005,7 @@ struct AqlQueueDev {
     uint64_t  comp_sig_handle;
 };
 
-struct alignas(64) KernArgSlot { uint8_t bytes[768]; };
+struct alignas(64) KernArgSlot { uint8_t bytes[1024]; };
 
 // Complete Kernel Descriptor Table (loaded from all 8 compiled HSACO ELFs on each GPU!)
 struct FullMimoKernelTable {
@@ -1128,20 +1132,19 @@ __device__ __forceinline__ void aql_wait(const AqlQueueDev& q) {
     while (!aql_done(q)) __builtin_amdgcn_s_sleep(16);
 }
 
-// 4-GPU zero-host-sync controller barrier (uses 1-hop xGMI flags)
-__device__ __forceinline__ void gpu4_ctrl_barrier(
-    int rank, uint32_t ep,
-    uint32_t* b0, uint32_t* b1, uint32_t* b2, uint32_t* b3) {
-    uint32_t* bs[4] = {b0, b1, b2, b3};
+// Zero-host-sync controller barrier (uses 1-hop xGMI flags on every peer).
+struct CtrlBarPtrs { uint32_t* p[NGPU]; };
+
+__device__ __forceinline__ void gpu_ctrl_barrier(int rank, uint32_t ep, CtrlBarPtrs bars) {
     int slot = ep & 1u;
-    for (int d = 1; d < 4; ++d) {
-        int peer = (rank + d) & 3;
-        st_aql32(bs[peer] + (slot * 4 + rank) * 8, ep);
+    for (int d = 1; d < NGPU; ++d) {
+        int peer = (rank + d) & (NGPU - 1);
+        st_aql32(bars.p[peer] + (slot * NGPU + rank) * 8, ep);
     }
     asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    for (int d = 1; d < 4; ++d) {
-        int peer = (rank + d) & 3;
-        while (ld_sys32(bs[rank] + (slot * 4 + peer) * 8) < ep) __builtin_amdgcn_s_sleep(1);
+    for (int d = 1; d < NGPU; ++d) {
+        int peer = (rank + d) & (NGPU - 1);
+        while (ld_sys32(bars.p[rank] + (slot * NGPU + peer) * 8) < ep) __builtin_amdgcn_s_sleep(1);
     }
 }
 
@@ -1206,7 +1209,7 @@ __device__ __forceinline__ void emit_program_wave64(
 }
 
 // ======================================================================================
-// Telemetry & 1-Launch 4-GPU Resident AQL Switch Controller
+// Telemetry & 1-Launch Resident AQL Switch Controller
 // ======================================================================================
 struct TelemetryFull {
     uint64_t step_cycles[128];
@@ -1227,7 +1230,7 @@ gpu4_full_mimo_controller(
     AqlQueueDev q_exp, AqlQueueDev q_blk,
     const AqlOpDesc* exp_ops, int n_exp_ops,
     const AqlOpDesc* blk_ops, int n_blk_ops, int blk_burst_ops,
-    uint32_t* b0, uint32_t* b1, uint32_t* b2, uint32_t* b3,
+    CtrlBarPtrs bars,
     int mode, int n_steps, int prefill_inject_step, int prefill_chunks,
     TelemetryFull* tel) {
 
@@ -1239,7 +1242,7 @@ gpu4_full_mimo_controller(
     if (mode == 0) {
         // Pure Express Program with resident 1-CU controller
         for (int s = 0; s < n_steps; ++s) {
-            if (lane == 0) gpu4_ctrl_barrier(rank, ++ep, b0, b1, b2, b3);
+            if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
             __syncthreads();
             uint64_t t0 = hw_clock();
             emit_program_wave64(q_exp, cur_exp, exp_ops, n_exp_ops, true, true, &disps);
@@ -1254,7 +1257,7 @@ gpu4_full_mimo_controller(
         // ZERO-CU FIRE-AND-EXIT MULTI-STEP AQL BURST (0% CU overhead -> ALL 304 CUs / 608 WGs free!):
         // Emits `n_steps` full back-to-back steps into the 4096-slot HW AQL ring,
         // rings the HW doorbell ONCE, and exits immediately so persistent_layer_m8 owns 100% of all 304 CUs!
-        if (lane == 0) gpu4_ctrl_barrier(rank, ++ep, b0, b1, b2, b3);
+        if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
         __syncthreads();
         for (int s = 0; s < n_steps; ++s) {
             bool is_last_step = (s == n_steps - 1);
@@ -1262,12 +1265,12 @@ gpu4_full_mimo_controller(
         }
         if (lane == 0) tel->steps_done = uint32_t(n_steps);
     } else if (mode == 1) {
-        // Lock-Step Continuous Batching: every 2048-tok prefill chunk stalls ALL 4 GPUs' express steps!
+        // Lock-Step Continuous Batching: every 2048-tok prefill chunk stalls all ranks' express steps!
         uint64_t t_pre_start = 0;
         int chunks_left = 0;
         for (int s = 0; s < n_steps; ++s) {
             if (s == prefill_inject_step) { chunks_left = prefill_chunks; t_pre_start = hw_clock(); }
-            if (lane == 0) gpu4_ctrl_barrier(rank, ++ep, b0, b1, b2, b3);
+            if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
             __syncthreads();
             uint64_t t0 = hw_clock();
             if (chunks_left > 0) {
@@ -1286,7 +1289,7 @@ gpu4_full_mimo_controller(
             }
         }
     } else if (mode == 2) {
-        // NON-BATCHING 4-GPU AQL PACKET SWITCH:
+        // NON-BATCHING AQL PACKET SWITCH:
         // LOW-prio queue streams 16K prefill chunks in fine bursts (`blk_burst_ops` ops at a time)
         // while HIGH-prio queue preempts immediately for full 48L+DFlash Express steps!
         int chunks_left = 0, blk_pos = 0;
@@ -1300,7 +1303,7 @@ gpu4_full_mimo_controller(
                 blk_pos += take;
                 blk_inflight = true;
             }
-            if (lane == 0) gpu4_ctrl_barrier(rank, ++ep, b0, b1, b2, b3);
+            if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
             __syncthreads();
             uint64_t t0 = hw_clock();
             if (blk_inflight) preempts++;
@@ -1399,12 +1402,12 @@ struct FullMimoSwitchCtx {
     uint64_t* d_gate_stats[NGPU]{};     // Per-GPU [4] uint64: [0]=waits, [1]=wait_cyc, [2]=timeouts, [3]=passes
     FullMimoKernelTable kt[NGPU];
     hipStream_t streams[NGPU];
-    uint32_t* ctrl_bar[NGPU];
+    CtrlBarPtrs ctrl_bar;
     TelemetryFull* d_tel[NGPU];
     // Per-GPU device program buffers (exp_ops + blk_ops + HBM3e kernarg pool!)
     AqlOpDesc* d_exp_ops[NGPU];
     AqlOpDesc* d_blk_ops[NGPU];
-    KernArgSlot* d_ka_pool[NGPU]; // 4096 slots × 768B = 3.0 MB in HBM3e per GPU!
+    KernArgSlot* d_ka_pool[NGPU]; // 4096 slots per GPU
     int n_exp_ops[NGPU];
     int n_blk_ops[NGPU];
     int ka_used[NGPU];
@@ -1416,7 +1419,7 @@ struct FullMimoSwitchCtx {
     // Dedicated 1-op kernarg slot + scratch op per GPU for standalone full4g_run_tp4_ar_bf16()
     // (never collides with d_ka_pool[g] / h_exp_ops[g] / h_blk_ops[g]!).
     KernArgSlot* d_ar_ka[NGPU];
-    // Per-GPU flag: true iff plan discovered 4 distinct AIDs of 2 XCCs each (safe for routing_mode=1)
+    // Per-GPU flag: the eight XCCs are evenly assigned to the local and peer buckets.
     bool aid_routing_valid[NGPU];
 };
 
@@ -1683,6 +1686,23 @@ extern "C" int full4g_init(
         auto& kt = gf->kt[g];
         auto lk = [&](hsa_executable_t e, const char* s) { return load_kd(e, gf->gpu[g], s); };
 
+        // These mangled template arguments depend on the per-rank shard geometry.
+        if constexpr (NGPU == 4) {
+            kt.xgpu_o_fast16_w8a16     = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb1EEEvNS_6ParamsE.kd");
+            kt.xgpu_o_fast16_w8a16_m16 = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb0EEEvNS_6ParamsE.kd");
+            kt.xgpu_o_fc5120           = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi16EEEvNS_6ParamsE.kd");
+            kt.xgpu_o_fc5120_m16       = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi32EEEvNS_6ParamsE.kd");
+            kt.verify_attn_hi_s1       = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_flat_32x32_1xhbm_stage1ILi8ELb1ELb1ELi0ELi16ELi192EEEvNS_6ParamsE.kd");
+            kt.moear_qkv_hi_sb_m64     = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi64ELi2EEEvNS_6ParamsE.kd");
+        } else {
+            kt.xgpu_o_fast16_w8a16     = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi1024ELi1024ELb1ELb1EEEvNS_6ParamsE.kd");
+            kt.xgpu_o_fast16_w8a16_m16 = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi1024ELi1024ELb1ELb0EEEvNS_6ParamsE.kd");
+            kt.xgpu_o_fc5120           = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi2560ELi20480ELb0ELi16EEEvNS_6ParamsE.kd");
+            kt.xgpu_o_fc5120_m16       = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi2560ELi20480ELb0ELi32EEEvNS_6ParamsE.kd");
+            kt.verify_attn_hi_s1       = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_flat_32x32_1xhbm_stage1ILi8ELb1ELb1ELi0ELi8ELi192EEEvNS_6ParamsE.kd");
+            kt.moear_qkv_hi_sb_m64     = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi64ELi1EEEvNS_6ParamsE.kd");
+        }
+
         // Target Express (bs=1 M=8)
         kt.moear_qkv_fast16_skipar  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb1ELb0ELb1EEEvNS_6ParamsE.kd");
         kt.moear_qkv_fast16_ar_noid = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb0ELb1EEEvNS_6ParamsE.kd");
@@ -1693,7 +1713,6 @@ extern "C" int full4g_init(
         kt.moear_qkv_swa_ar_ids_fp8  = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb1ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.verify_attn_full_bs1_1l  = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_gqa_q8_32x32_bs1_stage1ILi192ELi4ELi8ELb1ELb1ELi0ELb1EEEvNS_6ParamsE.kd");
         kt.verify_attn_full_bs1_1l_fp8 = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_gqa_q8_32x32_bs1_stage1ILi192ELi4ELi8ELb1ELb1ELi1ELb1EEEvNS_6ParamsE.kd");
-        kt.xgpu_o_fast16_w8a16      = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.dense_gu_silu            = lk(e_dm, "_ZN14mimo_dense_mlp30mimo_dense_gate_up_silu_kernelENS_6ParamsE.kd");
         kt.dense_down               = lk(e_dm, "_ZN14mimo_dense_mlp22mimo_dense_down_kernelENS_6ParamsE.kd");
         kt.persistent_layer_m8      = lk(e_pl, "_ZN21mimo_persistent_layer31mimo_persistent_layer_m8_kernelILb1EEEvNS_6ParamsEi.kd");
@@ -1702,7 +1721,6 @@ extern "C" int full4g_init(
         // DFlash Draft (5-layer)
         kt.dflash_pre_setup         = lk(e_xo, "_ZN11mimo_xgpu_o29dflash_pre_draft_setup_kernelENS_20DflashPreDraftParamsE.kd");
         kt.dflash_post_setup        = lk(e_xo, "_ZN11mimo_xgpu_o30dflash_post_draft_setup_kernelENS_21DflashPostDraftParamsE.kd");
-        kt.xgpu_o_fc5120            = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi16EEEvNS_6ParamsE.kd");
         kt.draft_linear_k4096       = lk(e_xo, "_ZN11mimo_xgpu_o35mimo_draft_linear_k4096_bf16_kernelEPKtS1_Ptii.kd");
         kt.draft_qkv_rope_kv        = lk(e_xo, "_ZN11mimo_xgpu_o37mimo_draft_qkv_qk_norm_rope_kv_kernelEPKtS1_S1_S1_PKvS3_S3_PtS4_S4_PfPjiiiiflllllliii.kd");
         kt.verify_attn_dflash_1l    = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_dflash_2w_tpar32_stage1ILb1ELb1EEEvNS_6ParamsE.kd");
@@ -1713,9 +1731,7 @@ extern "C" int full4g_init(
         // High-Batch (bs=64 M=512) & 16K Prefill
         kt.moear_qkv_hi_sa_skipar   = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_a_kernelILb1ELb0EEEvNS_6ParamsE.kd");
         kt.moear_qkv_hi_sa_ar       = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_a_kernelILb0ELb1EEEvNS_6ParamsE.kd");
-        kt.moear_qkv_hi_sb_m64      = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi64ELi2EEEvNS_6ParamsE.kd");
         kt.moear_qkv_hi_sb_m32      = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi32ELi1EEEvNS_6ParamsE.kd");
-        kt.verify_attn_hi_s1        = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_flat_32x32_1xhbm_stage1ILi8ELb1ELb1ELi0ELi16ELi192EEEvNS_6ParamsE.kd");
         kt.verify_attn_hi_s2        = lk(e_va, "_ZN16mimo_verify_attn31mimo_verify_attn_flat_q8_stage2ILi5ELi128ELi1ELb1EEEvNS_6ParamsE.kd");
         kt.verify_attn_swa_hi       = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_swa_1pass_dvILi2ELi8ELi64ELi9EEEvNS_6ParamsE.kd");
         kt.xgpu_o_quant_x           = lk(e_xo, "_ZN11mimo_xgpu_o26mimo_xgpu_o_quant_x_kernelENS_6ParamsE.kd");
@@ -1761,9 +1777,7 @@ extern "C" int full4g_init(
         kt.moear_qkv_swa_m16_ar_ids      = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb0ELb1ELb0EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_m16_ar_noid_fp8 = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb0ELb0ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_m16_ar_ids_fp8  = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb0ELb1ELb1EEEvNS_6ParamsE.kd");
-        kt.xgpu_o_fast16_w8a16_m16      = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb0EEEvNS_6ParamsE.kd");
         kt.persistent_layer_m16         = lk(e_pl, "_ZN21mimo_persistent_layer32mimo_persistent_layer_m16_kernelILb1EEEvNS_6ParamsEi.kd");
-        kt.xgpu_o_fc5120_m16            = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi32EEEvNS_6ParamsE.kd");
         kt.draft_mlp_1l_m16_norm        = lk(e_dfm,"_ZN18mimo_draft_mlp_fp835mimo_draft_mlp_1launch_w8a16_kernelILi16ELb1EEEvNS_6ParamsE.kd");
         kt.draft_mlp_1l_m16_nonorm      = lk(e_dfm,"_ZN18mimo_draft_mlp_fp835mimo_draft_mlp_1launch_w8a16_kernelILi16ELb0EEEvNS_6ParamsE.kd");
         kt.verify_attn_full_m16_s1      = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_split_stage1ILi1ELi16ELi192ELi4ELb1EEEvNS_6ParamsE.kd");
@@ -1773,17 +1787,17 @@ extern "C" int full4g_init(
         kt.glue_chain16_combine         = lk(e_glue, "fluid_chain16_combine_kernel.kd");
         kt.glue_decode_gate_write       = lk(e_glue, "fluid_decode_gate_write_kernel.kd");
 
-        // Allocate HBM3e kernarg pool (4096 slots × 768B = 3.0 MB/GPU) & program op tables
+        // Allocate HBM3e kernarg pool and program op tables.
         (void)hipMalloc(&gf->d_exp_ops[g], 4096 * sizeof(AqlOpDesc));
         (void)hipMalloc(&gf->d_blk_ops[g], 1024 * sizeof(AqlOpDesc));
         (void)hipMalloc(&gf->d_ka_pool[g], 4096 * sizeof(KernArgSlot));
         (void)hipMemset(gf->d_ka_pool[g], 0, 4096 * sizeof(KernArgSlot));
         (void)hipMalloc(&gf->d_ar_ka[g],   sizeof(KernArgSlot));
         (void)hipMemset(gf->d_ar_ka[g], 0, sizeof(KernArgSlot));
-        // Verify AID-localized routing invariant: all 4 buckets (3 peers + 1 self/-1) have exactly 2 XCCs
+        // Exactly one bucket per rank, including the local (-1) bucket.
         {
-            int cnt[4] = {0, 0, 0, 0};
-            bool ok = (gf->plan.num_xccs == 8 && gf->plan.num_aids == 4);
+            int cnt[NGPU]{};
+            bool ok = gf->plan.num_xccs == 8 && (NGPU == 8 || gf->plan.num_aids == 4);
             for (int x = 0; x < 8 && ok; ++x) {
                 int p = gf->plan.xcc_peer_map[g][x];
                 int b = (p >= 0 && p < NGPU) ? p : g;
@@ -1791,29 +1805,29 @@ extern "C" int full4g_init(
                 cnt[b]++;
             }
             for (int b = 0; b < NGPU && ok; ++b) {
-                if (cnt[b] != 2) ok = false;
+                if (cnt[b] != 8 / NGPU) ok = false;
             }
             gf->aid_routing_valid[g] = ok;
         }
-        (void)hipMalloc(&gf->ctrl_bar[g],  128 * sizeof(uint32_t));
-        (void)hipMemset(gf->ctrl_bar[g],  0, 128 * sizeof(uint32_t));
+        (void)hipMalloc(&gf->ctrl_bar.p[g], 256 * sizeof(uint32_t));
+        (void)hipMemset(gf->ctrl_bar.p[g], 0, 256 * sizeof(uint32_t));
         (void)hipMalloc(&gf->d_tel[g],     sizeof(TelemetryFull));
 
-        // Allocate EP4 IPC ring for bs=64 Dual-Residency DP4+EP4 mode
+        // Allocate two IPC ring slots per rank for expert dispatch and combine.
         auto& b = gf->ep4_ipc[g];
-        (void)hipMalloc(&b.disp_fp8,   2ULL * 4 * MAX_LOCAL_M * H_DIM);
-        (void)hipMalloc(&b.disp_scale, 2ULL * 4 * MAX_LOCAL_M * 32 * sizeof(float));
-        (void)hipMalloc(&b.disp_ids,   2ULL * 4 * MAX_LOCAL_M * 8 * sizeof(int32_t));
-        (void)hipMalloc(&b.disp_tw,    2ULL * 4 * MAX_LOCAL_M * 8 * sizeof(float));
-        (void)hipMalloc(&b.disp_flags, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMalloc(&b.comb_bf16,  2ULL * 4 * MAX_LOCAL_M * H_DIM * sizeof(uint16_t));
-        (void)hipMalloc(&b.comb_fp8,   2ULL * 4 * MAX_LOCAL_M * H_DIM);
-        (void)hipMalloc(&b.comb_scale, 2ULL * 4 * MAX_LOCAL_M * 32 * sizeof(float));
-        (void)hipMalloc(&b.comb_flags, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMalloc(&b.local_bar,  128 * sizeof(uint32_t));
-        (void)hipMemset(b.disp_flags, 0, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMemset(b.comb_flags, 0, 2ULL * 4 * 16 * sizeof(uint32_t));
-        (void)hipMemset(b.local_bar,  0, 128 * sizeof(uint32_t));
+        (void)hipMalloc(&b.disp_fp8,   2ULL * NGPU * MAX_LOCAL_M * H_DIM);
+        (void)hipMalloc(&b.disp_scale, 2ULL * NGPU * MAX_LOCAL_M * 32 * sizeof(float));
+        (void)hipMalloc(&b.disp_ids,   2ULL * NGPU * MAX_LOCAL_M * 8 * sizeof(int32_t));
+        (void)hipMalloc(&b.disp_tw,    2ULL * NGPU * MAX_LOCAL_M * 8 * sizeof(float));
+        (void)hipMalloc(&b.disp_flags, 2ULL * NGPU * 16 * sizeof(uint32_t));
+        (void)hipMalloc(&b.comb_bf16,  2ULL * NGPU * MAX_LOCAL_M * H_DIM * sizeof(uint16_t));
+        (void)hipMalloc(&b.comb_fp8,   2ULL * NGPU * MAX_LOCAL_M * H_DIM);
+        (void)hipMalloc(&b.comb_scale, 2ULL * NGPU * MAX_LOCAL_M * 32 * sizeof(float));
+        (void)hipMalloc(&b.comb_flags, 2ULL * NGPU * 16 * sizeof(uint32_t));
+        (void)hipMalloc(&b.local_bar,  256 * sizeof(uint32_t));
+        (void)hipMemset(b.disp_flags, 0, 2ULL * NGPU * 16 * sizeof(uint32_t));
+        (void)hipMemset(b.comb_flags, 0, 2ULL * NGPU * 16 * sizeof(uint32_t));
+        (void)hipMemset(b.local_bar,  0, 256 * sizeof(uint32_t));
 
         gf->ka_used[g] = 0;
         gf->n_exp_ops[g] = 0;
@@ -1929,7 +1943,7 @@ extern "C" int full4g_add_op(
     uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg_x,
     int barrier, int acq_scope, int rel_scope) {
 
-    if (!gf || g < 0 || g >= NGPU || karg_bytes > 700 || gf->ka_used[g] >= 4096) return -1;
+    if (!gf || g < 0 || g >= NGPU || karg_bytes > 960 || gf->ka_used[g] >= 4096) return -1;
     KernelDesc kd = get_kd_by_id(gf->kt[g], kid);
     if (kd.obj == 0) {
         fprintf(stderr, "FATAL: kernel id %d not loaded on GPU %d\n", kid, g);
@@ -1939,7 +1953,7 @@ extern "C" int full4g_add_op(
     KernArgSlot host_slot{};
     if (karg_data && karg_bytes > 0) memcpy(host_slot.bytes, karg_data, karg_bytes);
     uint16_t dims = (gz > 1) ? 3u : ((gy > 1) ? 2u : 1u);
-    if (cov5_off > 0 && cov5_off + (int)sizeof(Cov5HiddenArgs) <= 768) {
+    if (cov5_off > 0 && static_cast<size_t>(cov5_off) + sizeof(Cov5HiddenArgs) <= sizeof(KernArgSlot)) {
         Cov5HiddenArgs h{};
         h.block_count_x = gx; h.block_count_y = gy; h.block_count_z = gz;
         h.group_size_x = wg_x; h.group_size_y = 1u; h.group_size_z = 1u;
@@ -1991,7 +2005,7 @@ extern "C" int full4g_run(
     if (!gf) return -1;
     for (int g = 0; g < NGPU; ++g) {
         (void)hipSetDevice(g);
-        (void)hipMemset(gf->ctrl_bar[g], 0, 128 * sizeof(uint32_t));
+        (void)hipMemset(gf->ctrl_bar.p[g], 0, 256 * sizeof(uint32_t));
         (void)hipMemset(gf->d_tel[g], 0, sizeof(TelemetryFull));
     }
     auto t_wall0 = std::chrono::steady_clock::now();
@@ -2002,7 +2016,7 @@ extern "C" int full4g_run(
             g, gf->dq_exp[g], gf->dq_blk[g],
             gf->d_exp_ops[g], gf->n_exp_ops[g],
             gf->d_blk_ops[g], gf->n_blk_ops[g], blk_burst_ops,
-            gf->ctrl_bar[0], gf->ctrl_bar[1], gf->ctrl_bar[2], gf->ctrl_bar[3],
+            gf->ctrl_bar,
             mode, n_steps, prefill_inject_step, prefill_chunks, gf->d_tel[g]);
     }
     for (int g = 0; g < NGPU; ++g) {
@@ -2011,7 +2025,7 @@ extern "C" int full4g_run(
         if (e != hipSuccess) { fprintf(stderr, "GPU %d sync err: %s\n", g, hipGetErrorString(e)); return -1; }
     }
     if (mode == 3) {
-        // Wait on HSA completion signals for all 4 GPUs (controller already exited -> 100% of all 304 CUs ran!)
+        // Wait on HSA completion signals for all ranks (the controller already exited).
         for (int g = 0; g < NGPU; ++g) {
             hsa_signal_wait_scacquire(gf->sig_exp[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
         }
@@ -2046,7 +2060,7 @@ extern "C" int full4g_run(
 //   - full4g_run_express_burst(n_steps): zero-CU fire-and-exit burst on the
 //     high-priority AQL ring (returns elapsed ms + dispatched ops).
 //   - full4g_submit_bulk_async(): enqueues the prepared low-priority bulk
-//     program on all 4 GPUs without blocking the host, so the scheduler can
+//     program on all ranks without blocking the host, so the scheduler can
 //     interleave high-priority express decode bursts while prefill runs!
 //   - full4g_bulk_done() / full4g_wait_bulk(): non-blocking poll & wait.
 //   - full4g_update_op_karg(g, op_idx, is_blk, data, bytes, cov5_off):
@@ -2054,13 +2068,13 @@ extern "C" int full4g_run(
 // ---------------------------------------------------------------------------
 extern "C" int full4g_update_op_karg(
     int g, int is_blk, int op_idx, const void* karg_data, int karg_bytes, int cov5_off) {
-    if (!gf || g < 0 || g >= NGPU || karg_bytes > 700) return -1;
+    if (!gf || g < 0 || g >= NGPU || karg_bytes > 960) return -1;
     auto& vec = is_blk ? gf->h_blk_ops[g] : gf->h_exp_ops[g];
     if (op_idx < 0 || op_idx >= (int)vec.size()) return -2;
     const AqlOpDesc& op = vec[op_idx];
     KernArgSlot host_slot{};
     if (karg_data && karg_bytes > 0) memcpy(host_slot.bytes, karg_data, karg_bytes);
-    if (cov5_off > 0 && cov5_off + (int)sizeof(Cov5HiddenArgs) <= 768) {
+    if (cov5_off > 0 && static_cast<size_t>(cov5_off) + sizeof(Cov5HiddenArgs) <= sizeof(KernArgSlot)) {
         Cov5HiddenArgs h{};
         h.block_count_x = op.gx; h.block_count_y = op.gy; h.block_count_z = op.gz;
         h.group_size_x = op.wg_x; h.group_size_y = 1u; h.group_size_z = 1u;
@@ -2211,16 +2225,15 @@ extern "C" int full4g_wait_bulk() {
 }
 
 // ---------------------------------------------------------------------------
-// Standalone 4-GPU 1-hop xGMI BF16 All-Reduce over the already-initialized
-// HSA/AQL Express queues & gf->ep4_ipc[0..3] (zero extra startup profiling!).
+// Standalone 1-hop xGMI BF16 All-Reduce over the already-initialized
+// HSA/AQL Express queues and per-rank EP IPC buffers (no extra startup profiling).
 //
-// - Uses p.epoch = 0 so `tp4_ar_bf16_xcc_kernel`'s `resolve_ep(p, 101)`
-//   auto-increments `ep4_ipc[g].local_bar[101]` monotonically across BOTH
+// - p.epoch = 0 uses the kernel's shared monotonic auto-epoch counter across both
 //   standalone prefill/decode calls AND K_XGMI_TP4_AR_BF16 ops inside
 //   Express AQL bursts — zero epoch or ring-slot collisions!
 // - Automatically chunks M > MAX_LOCAL_M (512) into <= 512-row slices.
 // - Supports in-place (in_ptrs[g] == out_ptrs[g]) and out-of-place buffers.
-// - Writes AMDGPU cov5 hidden kernargs at offset sizeof(Ep4Params) == 464.
+// - Writes AMDGPU cov5 hidden kernargs immediately after Ep4Params.
 // - Caller must ensure prior HIP stream work producing `in_ptrs` has completed
 //   (or pass non-null `hipStream_t*` via AqlRuntime::launch_tp4_ar_bf16).
 // ---------------------------------------------------------------------------
@@ -2236,7 +2249,7 @@ extern "C" int full4g_run_tp4_ar_bf16(
     }
 
     constexpr int kCov5Off = static_cast<int>(sizeof(Ep4Params));
-    static_assert(kCov5Off == 464, "Ep4Params cov5 hidden args offset mismatch");
+    static_assert(kCov5Off == (NGPU == 4 ? 464 : 816), "Ep4Params cov5 hidden args offset mismatch");
     static_assert(kCov5Off + static_cast<int>(sizeof(Cov5HiddenArgs)) <= static_cast<int>(sizeof(KernArgSlot)),
                   "Ep4Params + Cov5HiddenArgs exceeds KernArgSlot");
 
@@ -2244,7 +2257,7 @@ extern "C" int full4g_run_tp4_ar_bf16(
         const int chunk_m = std::min(MAX_LOCAL_M, M - row_off);
         const uint32_t gx = (chunk_m <= 32) ? 64u : 256u;
         const uint16_t wg_x = 256u;
-        // routing_mode=1 requires M > 16, (gx & 3) == 0, and balanced 2-XCC/AID peer mapping on all 4 GPUs.
+        // Both grid sizes are divisible by NGPU; routing also needs M > 16 and balanced buckets.
         const int rmode = (all_aid_ok && chunk_m > 16) ? 1 : 0;
         const size_t byte_off = static_cast<size_t>(row_off) * static_cast<size_t>(H_DIM) * sizeof(uint16_t);
 
@@ -2253,7 +2266,7 @@ extern "C" int full4g_run_tp4_ar_bf16(
             Ep4Params p{};
             p.rank = g;
             p.M_local = chunk_m;
-            p.epoch = 0u;  // monotonic auto-epoch via ep4_ipc[g].local_bar[101]
+            p.epoch = 0u;  // Use the kernel's monotonic auto-epoch.
             for (int q = 0; q < NGPU; ++q) {
                 p.fast_bw_xcc[q] = gf->plan.fast_bw_xcc[g][q];
                 p.fast_lat_xcc[q] = gf->plan.fast_lat_xcc[g][q];
@@ -2299,7 +2312,7 @@ extern "C" int full4g_run_tp4_ar_bf16(
             ops[g] = op;
         }
 
-        // Emit 1 AQL packet per GPU back-to-back so all 4 GPUs enter xGMI AR simultaneously
+        // Emit 1 AQL packet per GPU back-to-back so all ranks enter xGMI AR simultaneously.
         for (int g = 0; g < NGPU; ++g) {
             host_emit_aql_program(gf->q_exp[g], gf->sig_exp[g], &ops[g], 1, 1);
         }

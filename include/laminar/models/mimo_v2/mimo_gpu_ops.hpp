@@ -45,6 +45,13 @@ void dflash_qkv_norm_rope_kv(
     uint16_t* v_cache,            // [kv_cap, nkv, 128]
     int M, int nq, int nkv, float eps, float v_scale, hipStream_t stream);
 
+// Extract TP8 SWA K[192] and V[128] rows from TP4 QKV for sub-rank 0 or 1.
+// Both FP8 outputs are [320,4096]; their FP32 dequant scales are [3,32] and [320].
+void dequant_requant_swa_kv_tp8_gpu(
+    const uint8_t* tp4_fp8, const float* tp4_sq, int sub,
+    uint8_t* out_fp8_blk128, float* out_sq_blk128,
+    uint8_t* out_fp8_per_row, float* out_scale_per_row, hipStream_t stream);
+
 // MiMo-V2 MFMA / W8A16 / INT8 weight packing kernels (matching src/models/mimo_v2/kernels/* layouts)
 void pack_fp8_qkv_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
 void pack_fp8_dense_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
@@ -66,6 +73,6 @@ void reset_ipc_flags_fast(
     uint32_t* xo_router_flags, uint32_t* xo_qkv_cnt,
     uint32_t* dfm_rdy_x, uint32_t* dfm_rdy_inter, uint32_t* dfm_rdy_a,
     uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32,
-    hipStream_t stream);
+    hipStream_t stream, int tp = 4);
 
 }  // namespace laminar::mimo::ops

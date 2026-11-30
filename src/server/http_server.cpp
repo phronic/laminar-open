@@ -501,7 +501,7 @@ int HttpServer::start_async() {
     ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen);
     bound_port_ = ntohs(addr.sin_port);
 
-    if (::listen(listen_fd_, 512) != 0) {
+    if (::listen(listen_fd_, 1024) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
         throw std::runtime_error("listen() failed");

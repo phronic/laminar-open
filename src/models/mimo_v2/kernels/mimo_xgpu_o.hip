@@ -25,6 +25,7 @@ constexpr int TP = FURNACE_TILE_TP;
 static_assert(TP == 4 || TP == 8, "mimo_xgpu_o requires TP4 or TP8");
 constexpr int H = SPEC_HIDDEN;                     // 4096
 constexpr int KO = SPEC_HEADS * SPEC_VHEAD;        // 2048 (TP4) or 1024 (TP8)
+constexpr int I_LOC = SPEC_DENSE_I_TOTAL / TP;
 constexpr int TW = 16;                             // cols per o_proj producer WG (1 MFMA N-tile)
 constexpr int NTILE = H / TW;                      // 256 producer WGs
 constexpr int CW = 128;                            // cols per blk128 chunk (8 producer tiles)
@@ -3959,7 +3960,7 @@ __global__ void __launch_bounds__(512, 2) mimo_draft_gu_silu_bf16_kernel(
   const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
   const int kg = lane >> 4, c = lane & 15;
   const int is_up = wave >> 2, ks = wave & 3;
-  const int w_n16 = is_up * 256 + n16;
+  const int w_n16 = is_up * (I_LOC / 16) + n16;
   const int row_c = (c < M) ? c : 0;
   const int k_start = ks * 16;
 
@@ -4012,7 +4013,7 @@ __global__ void __launch_bounds__(512, 2) mimo_draft_gu_silu_bf16_kernel(
     const float gv = sm[0][m][col] + sm[1][m][col] + sm[2][m][col] + sm[3][m][col];
     const float uv = sm[4][m][col] + sm[5][m][col] + sm[6][m][col] + sm[7][m][col];
     const float y = (gv * __builtin_amdgcn_rcpf(1.f + exp2f(-(gv * 1.44269504088896340736f)))) * uv;
-    out[(size_t)m * 4096 + n16 * 16 + col] = (uint16_t)f2bf(y);
+    out[(size_t)m * I_LOC + n16 * 16 + col] = (uint16_t)f2bf(y);
   }
 }
 
@@ -4913,10 +4914,10 @@ extern "C" int mimo_xgpu_o_k4096_launch(const void* params_ptr, void* stream) {
   const auto& p = *reinterpret_cast<const mimo_xgpu_o::Params*>(params_ptr);
   if (p.M <= 0 || p.M > 16) return -1;
   if (p.M <= 8) {
-    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<4096, 4096, true, 16>),
+    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<mimo_xgpu_o::I_LOC, mimo_xgpu_o::I_LOC, true, 16>),
                        dim3(mimo_xgpu_o::GRID_16RED), dim3(256), 0, (hipStream_t)stream, p);
   } else {
-    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<4096, 4096, true, 32>),
+    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<mimo_xgpu_o::I_LOC, mimo_xgpu_o::I_LOC, true, 32>),
                        dim3(mimo_xgpu_o::GRID), dim3(256), 0, (hipStream_t)stream, p);
   }
   return (int)hipGetLastError();
@@ -4926,10 +4927,10 @@ extern "C" int mimo_xgpu_o_fc5120_launch(const void* params_ptr, void* stream) {
   const auto& p = *reinterpret_cast<const mimo_xgpu_o::Params*>(params_ptr);
   if (p.M <= 0 || p.M > 16) return -1;
   if (p.M <= 8) {
-    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<5120, 20480, false, 16>),
+    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<20480 / mimo_xgpu_o::TP, 20480, false, 16>),
                        dim3(mimo_xgpu_o::GRID_16RED), dim3(256), 0, (hipStream_t)stream, p);
   } else {
-    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<5120, 20480, false, 32>),
+    hipLaunchKernelGGL((mimo_xgpu_o::mimo_xgpu_o_fast16_kernel<20480 / mimo_xgpu_o::TP, 20480, false, 32>),
                        dim3(mimo_xgpu_o::GRID), dim3(256), 0, (hipStream_t)stream, p);
   }
   return (int)hipGetLastError();
@@ -4939,7 +4940,7 @@ extern "C" int mimo_draft_gu_silu_bf16_launch(
     const void* x, const void* w13_pack, void* out, int M, void* stream) {
   if (M <= 0 || M > 16) return -1;
   hipLaunchKernelGGL(
-      mimo_xgpu_o::mimo_draft_gu_silu_bf16_kernel, dim3(256), dim3(512), 0, (hipStream_t)stream,
+      mimo_xgpu_o::mimo_draft_gu_silu_bf16_kernel, dim3(mimo_xgpu_o::I_LOC / 16), dim3(512), 0, (hipStream_t)stream,
       reinterpret_cast<const uint16_t*>(x), reinterpret_cast<const uint16_t*>(w13_pack),
       reinterpret_cast<uint16_t*>(out), M);
   return (int)hipGetLastError();

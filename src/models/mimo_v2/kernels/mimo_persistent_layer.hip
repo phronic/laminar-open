@@ -494,23 +494,28 @@ __device__ __forceinline__ void reduce_o(const Params& p, __amdgpu_buffer_rsrc_t
   }
   __builtin_amdgcn_wave_barrier();
   const int base = par * SLOT_BYTES + (row * H + tid * 8) * 2;
-  v4i data[TP];
 #pragma unroll
-  for (int d = 0; d < TP; ++d) {
-    if (d < p.tp) {
-      int src = p.rank + d;
-      if (src >= p.tp) src -= p.tp;
-      const int off = base + src * PEER_STRIDE;
-      data[d] = d == 0 ? BLD(ipc, off, A_SC1) : BLD(ipc, off, A_SYS);
+  for (int grp = 0; grp < TP; grp += 4) {
+    v4i data[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int d = grp + k;
+      if (d < p.tp) {
+        int src = p.rank + d;
+        if (src >= p.tp) src -= p.tp;
+        const int off = base + src * PEER_STRIDE;
+        data[k] = (d == 0) ? BLD(ipc, off, A_SC1) : BLD(ipc, off, A_SYS);
+      }
     }
-  }
 #pragma unroll
-  for (int d = 0; d < TP; ++d) {
-    if (d < p.tp) {
+    for (int k = 0; k < 4; ++k) {
+      const int d = grp + k;
+      if (d < p.tp) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        lo[i] += bf2f((uint32_t)data[d][i] & 0xffffu);
-        hi[i] += bf2f((uint32_t)data[d][i] >> 16);
+        for (int i = 0; i < 4; ++i) {
+          lo[i] += bf2f((uint32_t)data[k][i] & 0xffffu);
+          hi[i] += bf2f((uint32_t)data[k][i] >> 16);
+        }
       }
     }
   }

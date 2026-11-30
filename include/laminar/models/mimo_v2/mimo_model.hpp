@@ -50,7 +50,7 @@ std::vector<int32_t> walk_greedy_spec_chain(
 /// Modular MiMo-V2.6-Flash-RL C++20/HIP ModelPackage:
 /// - All 48 real layers (Layer 0 Dense FP8/BF16 + 47 MXFP4 MoE layers across 64 mmap shards)
 /// - All 5 real DFlash speculative draft layers + trained mask_embedding.pt
-/// - 4-GPU HSA/AQL Packet Switch Zero-CU Burst (`spec_decode_step`, ~3.25 ms/step!)
+/// - 4-/8-GPU HSA/AQL Packet Switch Zero-CU Burst (`spec_decode_step`, ~3.25 ms/step!)
 /// - Direct MFMA SWA-128 prefill + paged Full/SWA attention + V17 MXFP4 MoE
 /// - Pure C++/HIP Vision ViT + Audio Tokenizer + Audio Projector
 class MiMoV2ModelPackage final : public ModelPackage {
@@ -134,6 +134,7 @@ public:
 
     Json runtime_info() const override;
 private:
+    static constexpr int kMaxGpus = 8;
     struct LayerWeights {
         bool is_dense = false;
         bool is_swa = false;
@@ -146,7 +147,7 @@ private:
         int n_qkv_loc = 0;
         int8_t* wo_p = nullptr;
         uint16_t* wo_s = nullptr;
-        uint8_t* wo_fp8 = nullptr;   // [4096, 2048] per-row FP8 E4M3FNUZ for 16K prefill hipBLASLt
+        uint8_t* wo_fp8 = nullptr;   // [4096, o_proj_k_tp] per-row FP8 E4M3FNUZ for 16K prefill hipBLASLt
         float* wo_fp8_s = nullptr;   // [4096] FP32
         uint16_t* sink = nullptr;
         // Dense L0
@@ -154,9 +155,9 @@ private:
         float* s13 = nullptr;
         uint8_t* w2_p = nullptr;
         float* s2 = nullptr;
-        uint8_t* gu_fp8 = nullptr;   // [8192, 4096] per-row FP8 for 16K prefill
-        float* gu_fp8_s = nullptr;   // [8192]
-        uint8_t* dn_fp8 = nullptr;   // [4096, 4096] per-row FP8 for 16K prefill
+        uint8_t* gu_fp8 = nullptr;   // [2*dense_inter_tp, 4096] per-row FP8 for 16K prefill
+        float* gu_fp8_s = nullptr;   // [2*dense_inter_tp]
+        uint8_t* dn_fp8 = nullptr;   // [4096, dense_inter_tp] per-row FP8 for 16K prefill
         float* dn_fp8_s = nullptr;   // [4096]
         // MoE L1..47
         uint16_t* router_w = nullptr;
@@ -166,7 +167,7 @@ private:
         uint8_t* w2_v14 = nullptr;
         // Dual-Topology DP4+EP4 weights (loaded when dp4_ep4_ready_ is enabled):
         // - Replicated full-head QKV/O/Sink/Dense-L0 weights (reconstructed on GPU from TP4 shards or loaded once)
-        // - EP4 I=2048 64-expert MXFP4 weights (rank r owns experts [r*64, (r+1)*64))
+        // - EP I=2048 MXFP4 weights, contiguous 256 / tp_size experts per rank
         uint8_t* dp_wq_fp8 = nullptr;   // [n_qkv_full, 4096] per-row FP8 (Q_all, K_all, V_all)
         float* dp_wq_fp8_s = nullptr;   // [n_qkv_full] FP32
         int n_qkv_full = 0;
@@ -177,29 +178,29 @@ private:
         float* dp_gu_fp8_s = nullptr;   // [32768] FP32
         uint8_t* dp_dn_fp8 = nullptr;   // [4096, 16384] per-row FP8 (Dense L0)
         float* dp_dn_fp8_s = nullptr;   // [4096] FP32
-        uint8_t* ep4_w13_v14 = nullptr; // [64, 2*2048, 2048+128] V14/V16-pair preshuffled EP4 experts
-        uint8_t* ep4_w2_v14 = nullptr;  // [64, 4096, 1024+64] V16-pair preshuffled EP4 experts
+        uint8_t* ep4_w13_v14 = nullptr; // [ep_experts_per_rank, 2*2048, 2048+128] V14/V16-pair preshuffled EP4 experts
+        uint8_t* ep4_w2_v14 = nullptr;  // [ep_experts_per_rank, 4096, 1024+64] V16-pair preshuffled EP4 experts
     };
     struct DraftLayerWeights {
         uint16_t* in_norm = nullptr;
         uint16_t* post_norm = nullptr;
         uint16_t* qkv_p = nullptr;
-        uint8_t* qkv_fp8 = nullptr;  // [2560, 4096] per-row FP8 for M>16 batched DFlash (bs=2..64!)
-        float* qkv_fp8_s = nullptr;  // [2560]
+        uint8_t* qkv_fp8 = nullptr;  // [df_qkv_n_tp, 4096] per-row FP8 for M>16 batched DFlash (bs=2..64!)
+        float* qkv_fp8_s = nullptr;  // [df_qkv_n_tp]
         uint16_t* q_norm = nullptr;
         uint16_t* k_norm = nullptr;
         int8_t* o_p = nullptr;
         uint16_t* o_s = nullptr;
-        uint8_t* o_fp8 = nullptr;    // [4096, 2048] per-row FP8 for M>=64 batched DFlash!
+        uint8_t* o_fp8 = nullptr;    // [4096, o_proj_k_tp] per-row FP8 for M>=64 batched DFlash!
         float* o_fp8_s = nullptr;    // [4096]
         uint16_t* sink = nullptr;
         int8_t* w13_p = nullptr;
         uint32_t* s13 = nullptr;
-        uint8_t* gu_fp8 = nullptr;   // [8192, 4096] per-row FP8 for M=129..512 (bs=17..64!)
-        float* gu_fp8_s = nullptr;   // [8192]
+        uint8_t* gu_fp8 = nullptr;   // [2*dense_inter_tp, 4096] per-row FP8 for M=129..512 (bs=17..64!)
+        float* gu_fp8_s = nullptr;   // [2*dense_inter_tp]
         int8_t* w2_p = nullptr;
         uint16_t* s2 = nullptr;
-        uint8_t* dn_fp8 = nullptr;   // [4096, 4096] per-row FP8 for M=129..512 (bs=17..64!)
+        uint8_t* dn_fp8 = nullptr;   // [4096, dense_inter_tp] per-row FP8 for M=129..512 (bs=17..64!)
         float* dn_fp8_s = nullptr;   // [4096]
         // DP4 full-head DFlash draft layer weights (zero TP4 AR!)
         uint8_t* dp_qkv_fp8 = nullptr;  // [10240, 4096] per-row FP8 (Q=8192, K=1024, V=1024*0.612)
@@ -353,11 +354,11 @@ private:
         uint16_t* df_hnorm = nullptr;
         uint16_t* df_norm = nullptr;
         uint16_t* df_flat_kv_p = nullptr;
-        uint16_t* df_fc_bf16 = nullptr;      // [4096, 5120] col-sharded BF16 for fast single-call M>16 prefill!
-        uint8_t* df_fc_fp8 = nullptr;        // [4096, 5120] per-row FP8 for fast M>=64 / 16K prefill!
+        uint16_t* df_fc_bf16 = nullptr;      // [4096, df_fc_k_tp] col-sharded BF16 for fast single-call M>16 prefill!
+        uint8_t* df_fc_fp8 = nullptr;        // [4096, df_fc_k_tp] per-row FP8 for fast M>=64 / 16K prefill!
         float* df_fc_fp8_s = nullptr;        // [4096]
-        uint8_t* df_flat_kv_fp8 = nullptr;   // [2560, 4096] per-row FP8
-        float* df_flat_kv_fp8_s = nullptr;   // [2560]
+        uint8_t* df_flat_kv_fp8 = nullptr;   // [df_flat_kv_n_tp, 4096] per-row FP8
+        float* df_flat_kv_fp8_s = nullptr;   // [df_flat_kv_n_tp]
         std::vector<DraftLayerWeights> df_layers;
 
         // KV cache slabs (void* because target KV may be BF16 uint16_t* or FP8 E4M3FNUZ uint8_t*!)
@@ -438,20 +439,20 @@ private:
         uint16_t* df_emb = nullptr;          // [512, 4096] supports bs=1..64!
         uint16_t* df_h = nullptr;            // [512, 4096]
         uint16_t* df_res = nullptr;          // [512, 4096]
-        uint16_t* df_qkv_tmp = nullptr;      // [512, 2560] BF16 temp for M>16 batched DFlash QKV
-        uint16_t* df_q = nullptr;            // [512, 16 * 128]
-        uint16_t* df_attn = nullptr;         // [512, 16 * 128]
+        uint16_t* df_qkv_tmp = nullptr;      // [512, df_qkv_n_tp] BF16 temp for M>16 batched DFlash QKV
+        uint16_t* df_q = nullptr;            // [512, nq_tp * 128]
+        uint16_t* df_attn = nullptr;         // [512, nq_tp * 128]
         int64_t* out_hist = nullptr;
         int32_t* acc_hist = nullptr;
         int32_t* step_cnt = nullptr;
         // High-throughput 16K Prefill 2-microbatch overlap buffers (zero per-layer alloc!)
-        uint8_t* pf_x_fp8 = nullptr;         // [16384, 5120] dynamic FP8 activation buffer (also fits DFlash fc K=5120!)
+        uint8_t* pf_x_fp8 = nullptr;         // [16384, max(H_DIM, df_fc_k_tp)]
         float* pf_x_fp8_s = nullptr;         // [16384] per-token FP8 scales
         uint8_t* pf_norm0_fp8 = nullptr;     // [16384, 4096] ping-pong fused FP8 input norm 0
         float* pf_norm0_fp8_s = nullptr;     // [16384]
         uint8_t* pf_norm1_fp8 = nullptr;     // [16384, 4096] ping-pong fused FP8 input norm 1
         float* pf_norm1_fp8_s = nullptr;     // [16384]
-        uint16_t* pf_qkv = nullptr;          // [16384, 3712] BF16 QKV output
+        uint16_t* pf_qkv = nullptr;          // [16384, n_qkv_swa_tp] BF16 QKV output
         uint16_t* pf_o_tmp = nullptr;        // [16384, 4096] BF16 o_proj partial
         uint16_t* pf_res0 = nullptr;         // [16384, 4096] ping-pong residual 0
         uint16_t* pf_res1 = nullptr;         // [16384, 4096] ping-pong residual 1
@@ -473,23 +474,23 @@ private:
         uint16_t* exp_resid_a = nullptr;     // [16, 4096]
         uint16_t* exp_resid_b = nullptr;     // [16, 4096]
         uint16_t* exp_norm_buf = nullptr;    // [16, 4096]
-        uint16_t* exp_q_buf = nullptr;       // [16, 16 * 192]
-        uint16_t* exp_attn_out = nullptr;    // [16, 16 * 128]
+        uint16_t* exp_q_buf = nullptr;       // [16, nq_tp * 192]
+        uint16_t* exp_attn_out = nullptr;    // [16, nq_tp * 128]
         uint16_t* exp_dense_out = nullptr;   // [16, 4096]
         uint16_t* exp_aux_cat = nullptr;     // [16, 5 * 4096]
         uint16_t* exp_df_ctx_h = nullptr;    // [16, 4096]
-        uint16_t* exp_df_flat_kv = nullptr;  // [16, 2560]
+        uint16_t* exp_df_flat_kv = nullptr;  // [16, df_flat_kv_n_tp]
         uint16_t* exp_df_emb = nullptr;      // [16, 4096]
         uint16_t* exp_df_h = nullptr;        // [16, 4096]
         uint16_t* exp_df_res = nullptr;      // [16, 4096]
-        uint16_t* exp_df_q = nullptr;        // [16, 16 * 128]
-        uint16_t* exp_df_attn = nullptr;     // [16, 16 * 128]
+        uint16_t* exp_df_q = nullptr;        // [16, nq_tp * 128]
+        uint16_t* exp_df_attn = nullptr;     // [16, nq_tp * 128]
         int32_t* exp_moe_ids = nullptr;      // [16 * 8]
         float* exp_moe_tw = nullptr;         // [16 * 8]
         uint16_t* exp_moe_down_buf = nullptr;// [16 * 8, 4096]
         // Dedicated Bulk Prefill persistent state (isolated from batched spec_decode_batch!)
-        uint16_t* bulk_q_buf = nullptr;      // [MAX_PREFILL_CHUNK, 16 * 192]
-        uint16_t* bulk_attn_out = nullptr;   // [MAX_PREFILL_CHUNK, 16 * 128]
+        uint16_t* bulk_q_buf = nullptr;      // [MAX_PREFILL_CHUNK, nq_tp * 192]
+        uint16_t* bulk_attn_out = nullptr;   // [MAX_PREFILL_CHUNK, nq_tp * 128]
         uint16_t* bulk_aux_cat = nullptr;    // [MAX_PREFILL_CHUNK, 5 * 4096]
         int64_t* bulk_tok_ids = nullptr;     // [MAX_PREFILL_CHUNK]
         int64_t* bulk_pos = nullptr;         // [MAX_PREFILL_CHUNK]
@@ -500,12 +501,12 @@ private:
         int32_t* bulk_kv_offsets = nullptr;  // [128]
         uint8_t* bulk_pfar_ipc_buf = nullptr;// Dedicated Bulk Prefill AR IPC ring
         uint32_t* bulk_pfar_ctl = nullptr;   // Dedicated Bulk Prefill AR ctl
-        uint8_t* bulk_x_fp8 = nullptr;       // [MAX_PREFILL_CHUNK, 5120]
+        uint8_t* bulk_x_fp8 = nullptr;       // [MAX_PREFILL_CHUNK, max(H_DIM, df_fc_k_tp)]
         float* bulk_x_fp8_s = nullptr;       // [MAX_PREFILL_CHUNK]
-        uint16_t* bulk_qkv = nullptr;        // [MAX_PREFILL_CHUNK, 3712]
+        uint16_t* bulk_qkv = nullptr;        // [MAX_PREFILL_CHUNK, n_qkv_swa_tp]
         uint16_t* bulk_o_tmp = nullptr;      // [MAX_PREFILL_CHUNK, 4096]
-        uint16_t* bulk_dense_gu_tmp = nullptr;  // [MAX_MOE_V17_ROWS, 8192]
-        uint16_t* bulk_dense_act_tmp = nullptr; // [MAX_MOE_V17_ROWS, 4096]
+        uint16_t* bulk_dense_gu_tmp = nullptr;  // [MAX_MOE_V17_ROWS, 2*dense_inter_tp]
+        uint16_t* bulk_dense_act_tmp = nullptr; // [MAX_MOE_V17_ROWS, dense_inter_tp]
         // Batched DFlash & Piggyback buffers (supports up to bs=64x8=512 + piggyback up to 1024 total tokens!)
         int32_t* batch_df_sel_idx = nullptr;   // [512]
         int64_t* batch_df_next = nullptr;      // [512]
@@ -523,10 +524,10 @@ private:
         int32_t* br_step_idx = nullptr;          // [1] burst step index 0..MAX_BURST-1
         uint8_t* br_ipc_buf = nullptr;           // xGMI IPC buffer for tp4_verify_reject_advance + tp4_draft_post_advance
         uint32_t* br_ctl = nullptr;              // [64] epoch ctl for br_ipc_buf
-        int32_t* br_ring_acc_lens = nullptr;     // [8 * 64] GPU output ring (all 4 ranks for DP4 Mega-Graph!)
-        int32_t* br_ring_tokens = nullptr;       // [8 * 64 * 8] GPU output ring (all 4 ranks!)
-        int32_t* br_final_drafts = nullptr;      // [64 * 7] GPU final drafts (all 4 ranks!)
-        float* br_ep_hist = nullptr;             // [64 * 4] online MoE EP-rank affinity histogram
+        int32_t* br_ring_acc_lens = nullptr;     // [8 * 64] GPU output ring (per DP rank)
+        int32_t* br_ring_tokens = nullptr;       // [8 * 64 * 8] GPU output ring (per DP rank)
+        int32_t* br_final_drafts = nullptr;      // [64 * 7] GPU final drafts (per DP rank)
+        float* br_ep_hist = nullptr;             // [64 * kMaxGpus] online MoE EP-rank affinity histogram
         uint64_t* br_hot_mask = nullptr;         // [64 * 4] online MoE 256-bit hot-expert mask
         hipEvent_t br_done_ev = nullptr;         // Completion event for async shadow streaming
         // Piggyback prefill metadata buffers
@@ -569,15 +570,15 @@ private:
         uint16_t* dp_lm_logits_bf16 = nullptr; // [512, vocab_size] BF16 (for fast FP8 DP4 local draft!)
         int32_t* dp_sync_slots = nullptr;      // [max_pos_] int32 scratch for P2P KV gather/scatter
         int32_t* dp_sync_dst_slots = nullptr;  // [max_pos_] int32 scratch for SWA ring <-> DP4 gather/scatter
-        // EP4 MoE I=2048 buffers (M_global up to 2048 = 4 * 512)
-        uint16_t* ep4_x_in = nullptr;          // [2048, 4096] BF16
-        int32_t* ep4_ids = nullptr;            // [2048, 8] int32 (masked to [0..63] else -1)
-        float* ep4_tw = nullptr;               // [2048, 8] FP32
-        uint16_t* ep4_y_out = nullptr;         // [2048, 4096] BF16
+        // EP MoE I=2048 buffers (M_global up to tp_size * 512)
+        uint16_t* ep4_x_in = nullptr;          // [M_global, 4096] BF16
+        int32_t* ep4_ids = nullptr;            // [M_global, 8] int32 (masked to rank-local IDs, else -1)
+        float* ep4_tw = nullptr;               // [M_global, 8] FP32
+        uint16_t* ep4_y_out = nullptr;         // [M_global, 4096] BF16
         uint16_t* ep4_local_out = nullptr;     // [512, 4096] BF16 (combined output for this DP rank)
-        uint32_t* ep4_inter_q = nullptr;       // [2048 * 8 * (2048 / 4)] uint32
-        float* ep4_inter_s = nullptr;          // [2048 * 8 * (2048 / 32)] float
-        uint16_t* ep4_down = nullptr;          // [1024 * 8 * 4096] BF16 (used when M_global <= 1024; M>1024 uses atomic_mode=3!)
+        uint32_t* ep4_inter_q = nullptr;       // [M_global * 8 * (2048 / 4)] uint32
+        float* ep4_inter_s = nullptr;          // [M_global * 8 * (2048 / 32)] float
+        uint16_t* ep4_down = nullptr;          // [1024 * 8 * 4096] BF16 (used when M_global <= 1024; larger batches use atomic accumulation)
     };
 
     void build_weight_arena_layout(rt::LamArenaLayout& layout, bool with_dflash, bool with_dp4_ep4) const;
@@ -653,13 +654,13 @@ private:
     void capture_or_launch_dp4_mega_step_graph(int B_local_pad, int block_size, int head_mode);
     void materialize_dp4_dflash_ctx_kv(int M_local, bool sync_after = true);
     void run_dp4_dflash_draft_batch(
-        const std::array<std::vector<GenerationRequest*>, 4>& rank_reqs,
-        const std::array<std::vector<int32_t>, 4>& rank_bonus,
-        const std::array<std::vector<int>, 4>& rank_new_prefs,
+        const std::array<std::vector<GenerationRequest*>, kMaxGpus>& rank_reqs,
+        const std::array<std::vector<int32_t>, kMaxGpus>& rank_bonus,
+        const std::array<std::vector<int>, kMaxGpus>& rank_new_prefs,
         int B_local_pad,
-        std::array<std::vector<std::vector<int32_t>>, 4>& out_drafts);
+        std::array<std::vector<std::vector<int32_t>>, kMaxGpus>& out_drafts);
     void sync_dp4_resident_batch_state(
-        const std::array<std::vector<GenerationRequest*>, 4>& rank_reqs,
+        const std::array<std::vector<GenerationRequest*>, kMaxGpus>& rank_reqs,
         const ElasticSpecPlan* elastic_plan,
         const std::unordered_map<const GenerationRequest*, int>& req_to_idx);
     std::unordered_map<std::string, StepOutput> spec_decode_batch_dp4_ep4(
@@ -686,6 +687,22 @@ private:
     int32_t bulk_swa_offs_[2]{0, 0};
     LaminarConfig cfg_;
     Json hf_cfg_;
+    // Full attention replicates its four KV heads on adjacent rank pairs in TP8.
+    const int tp_size_ = cfg_.tp_size == 8 ? 8 : 4;
+    const int nq_tp_ = 64 / tp_size_;
+    const int nkv_full_tp_ = 1;
+    const int kv_full_rep_ = tp_size_ / 4;
+    const int nkv_swa_tp_ = 8 / tp_size_;
+    const int nkv_df_tp_ = 8 / tp_size_;
+    const int n_qkv_full_tp_ = nq_tp_ * 192 + nkv_full_tp_ * (192 + 128);
+    const int n_qkv_swa_tp_ = nq_tp_ * 192 + nkv_swa_tp_ * (192 + 128);
+    const int o_proj_k_tp_ = 8192 / tp_size_;
+    const int dense_inter_tp_ = 16384 / tp_size_;
+    const int moe_inter_tp_ = 2048 / tp_size_;
+    const int ep_experts_per_rank_ = 256 / tp_size_;
+    const int df_fc_k_tp_ = 20480 / tp_size_;
+    const int df_flat_kv_n_tp_ = 5 * 2 * nkv_df_tp_ * 128;
+    const int df_qkv_n_tp_ = (nq_tp_ + 2 * nkv_df_tp_) * 128;
     BpeTokenizer tokenizer_;
     std::vector<int> hybrid_pattern_;
     int full_layer_map_[48]{};
@@ -716,21 +733,21 @@ private:
     std::unique_ptr<MiMoMultimodalEncoders> mm_enc_;
     std::shared_ptr<KVTransferBackend> kv_xfer_;
     std::shared_ptr<StateTransferBackend> swa_state_xfer_;
-    GpuState gpus_[4];
-    void* mq_ipc_ptrs_[4]{};
-    void* xo_ipc_ptrs_[4]{};
-    void* dh_ipc_ptrs_[4]{};
-    void* vdh_ipc_ptrs_[4]{};
-    void* edh_ipc_ptrs_[4]{};
-    void* tv_ipc_ptrs_[4]{};
-    uint8_t* pfar_ipc_ptrs_[4]{};
-    uint8_t* br_ipc_ptrs_[4]{};
-    uint8_t* bulk_pfar_ipc_ptrs_[4]{};
+    GpuState gpus_[kMaxGpus];
+    void* mq_ipc_ptrs_[kMaxGpus]{};
+    void* xo_ipc_ptrs_[kMaxGpus]{};
+    void* dh_ipc_ptrs_[kMaxGpus]{};
+    void* vdh_ipc_ptrs_[kMaxGpus]{};
+    void* edh_ipc_ptrs_[kMaxGpus]{};
+    void* tv_ipc_ptrs_[kMaxGpus]{};
+    uint8_t* pfar_ipc_ptrs_[kMaxGpus]{};
+    uint8_t* br_ipc_ptrs_[kMaxGpus]{};
+    uint8_t* bulk_pfar_ipc_ptrs_[kMaxGpus]{};
     // Per-bucket HIP Graph cache for bs=2..64 target verify + 5L DFlash (zero CPU launch overhead!)
     struct BatchGraphSlot {
         bool captured = false;
-        hipGraphExec_t exec[4]{};
-        hipGraph_t graph[4]{};
+        hipGraphExec_t exec[kMaxGpus]{};
+        hipGraph_t graph[kMaxGpus]{};
     };
     std::unordered_map<int, BatchGraphSlot> verify_graphs_;
     std::unordered_map<int, BatchGraphSlot> draft_graphs_;
@@ -742,19 +759,19 @@ private:
     // Pinned host staging & output buffers (zero pageable hipMemcpyAsync!)
     static constexpr int MAX_GPU_BURST = 8;
     struct PinnedBatchHostBuf {
-        int32_t* prefix_lens = nullptr;      // [4 * 64] (per-rank for DP4 Mega-Graph!)
-        int32_t* swa_ring_bases = nullptr;   // [4 * 64]
-        int32_t* cand_tokens = nullptr;      // [4 * 64 * 8]
-        gpu::GpuSamplingParam* sp = nullptr; // [4 * 64]
-        int32_t* active_b = nullptr;         // [4]
+        int32_t* prefix_lens = nullptr;      // [tp_size * 64] (per-rank for DP4 Mega-Graph!)
+        int32_t* swa_ring_bases = nullptr;   // [tp_size * 64]
+        int32_t* cand_tokens = nullptr;      // [tp_size * 64 * 8]
+        gpu::GpuSamplingParam* sp = nullptr; // [tp_size * 64]
+        int32_t* active_b = nullptr;         // [tp_size]
         int32_t* step_zero = nullptr;        // [1]
-        int32_t* slot_stage = nullptr;       // [4 * max_pos_] pinned scratch for zero-sync batched KV slot uploads
+        int32_t* slot_stage = nullptr;       // [tp_size * max_pos_] pinned scratch for zero-sync batched KV slot uploads
         size_t slot_stage_cap = 0;
-        int32_t* ring_acc_lens = nullptr;    // [4 * MAX_GPU_BURST * 64]
-        int32_t* ring_tokens = nullptr;      // [4 * MAX_GPU_BURST * 64 * 8]
-        int32_t* final_drafts = nullptr;     // [4 * 64 * 7]
-        float* ep_hist = nullptr;            // [4 * 64 * 4]
-        uint64_t* hot_mask = nullptr;        // [4 * 64 * 4]
+        int32_t* ring_acc_lens = nullptr;    // [tp_size * MAX_GPU_BURST * 64]
+        int32_t* ring_tokens = nullptr;      // [tp_size * MAX_GPU_BURST * 64 * 8]
+        int32_t* final_drafts = nullptr;     // [tp_size * 64 * 7]
+        float* ep_hist = nullptr;            // [tp_size * 64 * kMaxGpus]
+        uint64_t* hot_mask = nullptr;        // [tp_size * 64 * 4]
         // Pinned host output buffers for Solo Express AQL bursts (zero pageable sync copies!)
         int32_t* solo_step_cnt = nullptr;    // [1]
         int32_t* solo_acc_hist = nullptr;    // [128]
@@ -775,8 +792,8 @@ private:
     };
     ResidentSlotMeta resident_slots_[64];
     int resident_active_b_ = 0;
-    ResidentSlotMeta dp4_resident_slots_[4][64];
-    int dp4_resident_active_b_[4]{};
+    ResidentSlotMeta dp4_resident_slots_[kMaxGpus][64];
+    int dp4_resident_active_b_[kMaxGpus]{};
     uint64_t next_rng_stream_id_ = 1;
     // Zero-copy resident state for Solo Express AQL bursts (eliminates per-burst H2D + sync bubbles!)
     bool solo_res_synced_ = false;
@@ -803,20 +820,20 @@ private:
         std::vector<std::string> req_ids;
         std::vector<GenerationRequest*> req_ptrs;
         std::vector<int> start_prefix_lens;
-        std::array<std::vector<std::string>, 4> dp4_req_ids;
-        std::array<std::vector<GenerationRequest*>, 4> dp4_req_ptrs;
-        std::array<std::vector<int>, 4> dp4_start_prefix_lens;
+        std::array<std::vector<std::string>, kMaxGpus> dp4_req_ids;
+        std::array<std::vector<GenerationRequest*>, kMaxGpus> dp4_req_ptrs;
+        std::array<std::vector<int>, kMaxGpus> dp4_start_prefix_lens;
         std::chrono::steady_clock::time_point t0;
         std::vector<int> last_end_prefix_lens;
-        std::array<std::vector<int>, 4> dp4_last_end_prefix_lens;
+        std::array<std::vector<int>, kMaxGpus> dp4_last_end_prefix_lens;
         int last_B = 0;
         int last_B_pad = 0;
         int last_head_mode = 1;
         int last_block_size = 8;
         std::vector<std::string> last_req_ids;
         std::vector<GenerationRequest*> last_req_ptrs;
-        std::array<std::vector<std::string>, 4> dp4_last_req_ids;
-        std::array<std::vector<GenerationRequest*>, 4> dp4_last_req_ptrs;
+        std::array<std::vector<std::string>, kMaxGpus> dp4_last_req_ids;
+        std::array<std::vector<GenerationRequest*>, kMaxGpus> dp4_last_req_ptrs;
     } inflight_batch_;
     int max_pos_ = 32768;
     bool has_dflash_ = false;

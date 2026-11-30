@@ -960,21 +960,26 @@ void test_dp4_ep4_config_and_kv_state_invariants() {
     std::printf("  [PASS] test_dp4_ep4_config_and_kv_state_invariants (config, KV watermarks, on_request_finished sync)\n");
 }
 void test_fused_fp8_ar_and_v17_abi() {
-    // Verify C++ <-> HIP kernel struct ABI sizes and symbol availability for MiMo fused FP8-AR & V17 MoE!
-    static_assert(sizeof(mimo::PrefillArParams) == 176);
+    // Verify C++ <-> HIP kernel struct ABI sizes and symbol availability for BOTH TP4/EP4 and TP8/EP8!
+    static_assert(sizeof(mimo::PrefillArParams4) == 176);
+    static_assert(sizeof(mimo::PrefillArParams8) == 208);
     static_assert(sizeof(mimo::V17MoeParams) == 232);
-    static_assert(offsetof(mimo::PrefillArParams, fused_op) == 108);
-    static_assert(offsetof(mimo::PrefillArParams, in_is_f16_x4) == 112);
-    static_assert(offsetof(mimo::PrefillArParams, out_fp8) == 120);
-    static_assert(offsetof(mimo::PrefillArParams, out_fp8_s) == 128);
-    static_assert(offsetof(mimo::PrefillArParams, routing_mode) == 136);
-    static_assert(offsetof(mimo::PrefillArParams, xcc_peer_map) == 140);
+    static_assert(offsetof(mimo::PrefillArParams4, fused_op) == 108);
+    static_assert(offsetof(mimo::PrefillArParams4, in_is_f16_x4) == 112);
+    static_assert(offsetof(mimo::PrefillArParams4, out_fp8) == 120);
+    static_assert(offsetof(mimo::PrefillArParams4, out_fp8_s) == 128);
+    static_assert(offsetof(mimo::PrefillArParams4, routing_mode) == 136);
+    static_assert(offsetof(mimo::PrefillArParams4, xcc_peer_map) == 140);
+    static_assert(offsetof(mimo::PrefillArParams8, routing_mode) == 168);
     static_assert(offsetof(mimo::V17MoeParams, skip_quant_x) == 216);
     static_assert(offsetof(mimo::V17MoeParams, force_m_blk) == 220);
     static_assert(offsetof(mimo::V17MoeParams, yield_flag) == 224);
-    static_assert(sizeof(mimo::Ep4Params) == 464);
-    static_assert(sizeof(mimo::Ep4FusedParams) == 536);
-    static_assert(offsetof(mimo::Ep4FusedParams, ep_xq_eo_out) == 464);
+    static_assert(sizeof(mimo::Ep4Params4) == 464);
+    static_assert(sizeof(mimo::Ep8Params8) == 816);
+    static_assert(sizeof(mimo::Ep4FusedParams4) == 536);
+    static_assert(sizeof(mimo::Ep8FusedParams8) == 888);
+    static_assert(offsetof(mimo::Ep4FusedParams4, ep_xq_eo_out) == 464);
+    static_assert(offsetof(mimo::Ep8FusedParams8, ep_xq_eo_out) == 816);
     namespace fs = std::filesystem;
     fs::path kdir = fs::path("build") / "kernels";
     fs::path mimo_kdir = kdir / "mimo_v2";
@@ -984,7 +989,7 @@ void test_fused_fp8_ar_and_v17_abi() {
         assert(h_ar != nullptr);
         auto fn_ar_sz = reinterpret_cast<int(*)()>(dlsym(h_ar, "mimo_prefill_ar_params_size"));
         assert(fn_ar_sz != nullptr);
-        assert(fn_ar_sz() == static_cast<int>(sizeof(mimo::PrefillArParams)));
+        assert(fn_ar_sz() == static_cast<int>(sizeof(mimo::PrefillArParams4)));
         dlclose(h_ar);
 
         void* h_moe = dlopen((mimo_kdir / "liblaminar_tp4_moe.so").c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -994,14 +999,31 @@ void test_fused_fp8_ar_and_v17_abi() {
         assert(fn_moe_sz() == static_cast<int>(sizeof(mimo::V17MoeParams)));
         dlclose(h_moe);
     }
-    if (fs::exists(kdir / "liblaminar_xgmi.so")) {
-        void* h_xg = dlopen((kdir / "liblaminar_xgmi.so").c_str(), RTLD_NOW | RTLD_LOCAL);
-        assert(h_xg != nullptr);
-        assert(dlsym(h_xg, "ep4_xgmi_dispatch_fp8_eo") != nullptr);
-        assert(dlsym(h_xg, "ep4_xgmi_combine_f16_fp8") != nullptr);
-        dlclose(h_xg);
+    if (fs::exists(mimo_kdir / "liblaminar_prefill_ar_tp8.so") && fs::exists(mimo_kdir / "liblaminar_tp8_moe.so")) {
+        void* h_ar8 = dlopen((mimo_kdir / "liblaminar_prefill_ar_tp8.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        assert(h_ar8 != nullptr);
+        auto fn_ar8_sz = reinterpret_cast<int(*)()>(dlsym(h_ar8, "mimo_prefill_ar_params_size"));
+        assert(fn_ar8_sz != nullptr);
+        assert(fn_ar8_sz() == static_cast<int>(sizeof(mimo::PrefillArParams8)));
+        dlclose(h_ar8);
+
+        void* h_moe8 = dlopen((mimo_kdir / "liblaminar_tp8_moe.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        assert(h_moe8 != nullptr);
+        auto fn_moe8_sz = reinterpret_cast<int(*)()>(dlsym(h_moe8, "mimo_moe_v17_params_size"));
+        assert(fn_moe8_sz != nullptr);
+        assert(fn_moe8_sz() == static_cast<int>(sizeof(mimo::V17MoeParams)));
+        dlclose(h_moe8);
     }
-    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (PrefillArParams=176B, V17MoeParams=232B, Ep4FusedParams=536B exact ABI match)\n");
+    for (const char* xg_so : {"liblaminar_xgmi.so", "liblaminar_xgmi_tp8.so"}) {
+        if (fs::exists(kdir / xg_so)) {
+            void* h_xg = dlopen((kdir / xg_so).c_str(), RTLD_NOW | RTLD_LOCAL);
+            assert(h_xg != nullptr);
+            assert(dlsym(h_xg, "ep4_xgmi_dispatch_fp8_eo") != nullptr);
+            assert(dlsym(h_xg, "ep4_xgmi_combine_f16_fp8") != nullptr);
+            dlclose(h_xg);
+        }
+    }
+    std::printf("  [PASS] test_fused_fp8_ar_and_v17_abi (TP4: PrefillAr=176B/EpFused=536B, TP8: PrefillAr=208B/EpFused=888B, V17Moe=232B exact ABI match)\n");
 }
 
 void test_lam_binary_cache_format() {
@@ -2153,12 +2175,45 @@ void test_laminar3_execution_contract() {
             assert(out_mask[b * 4 + b] == 0xFFULL);
         }
 
+        // Also verify EP8 expert-affinity histogram (8 ranks, 32 experts/rank) + silu_mul_to_fp8_fnuz(inter=2048)!
+        float* d_ep8_hist = nullptr;
+        (void)hipMalloc(&d_ep8_hist, B_pad * 8 * sizeof(float));
+        std::vector<int32_t> h_mids8(B_pad * W * topk, 0);
+        row = 0;
+        for (int b = 0; b < 4; ++b) {
+            int target_ep = b + 4;  // Test upper EP8 ranks 4, 5, 6, 7!
+            for (int j = 0; j < req_ws[b]; ++j, ++row) {
+                for (int k = 0; k < topk; ++k) h_mids8[row * topk + k] = target_ep * 32 + k;
+            }
+        }
+        (void)hipMemcpy(d_moe_ids, h_mids8.data(), h_mids8.size() * 4, hipMemcpyHostToDevice);
+        gpu::accumulate_expert_affinity_gpu(d_moe_ids, d_qo, B_pad, W, topk, 256, /*ep_size=*/8, d_ep8_hist, d_hot_mask, nullptr);
+        float out_hist8[32]{};
+        (void)hipMemcpy(out_hist8, d_ep8_hist, sizeof(out_hist8), hipMemcpyDeviceToHost);
+        for (int b = 0; b < 4; ++b) {
+            assert(out_hist8[b * 8 + (b + 4)] > 0.99f);
+            assert(out_hist8[b * 8 + b] == 0.0f);
+        }
+        (void)hipFree(d_ep8_hist);
+
+        uint16_t* d_gu2048 = nullptr;
+        uint8_t* d_fp8_2048 = nullptr;
+        float* d_sc_2048 = nullptr;
+        (void)hipMalloc(&d_gu2048, 2 * 4096 * sizeof(uint16_t));
+        (void)hipMalloc(&d_fp8_2048, 2 * 2048);
+        (void)hipMalloc(&d_sc_2048, 2 * sizeof(float));
+        (void)hipMemset(d_gu2048, 0, 2 * 4096 * sizeof(uint16_t));
+        gpu::silu_mul_to_fp8_fnuz(d_gu2048, d_fp8_2048, d_sc_2048, 2, 2048, nullptr);
+        check_hip(hipDeviceSynchronize());
+        (void)hipFree(d_gu2048); (void)hipFree(d_fp8_2048); (void)hipFree(d_sc_2048);
+        assert(gpu::batch_verify_ipc_bytes(8) == 2 * gpu::batch_verify_ipc_bytes(4));
+
         (void)hipFree(d_r2t); (void)hipFree(d_pref); (void)hipFree(d_cand); (void)hipFree(d_act); (void)hipFree(d_vr);
         (void)hipFree(d_sp); (void)hipFree(d_tids); (void)hipFree(d_pos); (void)hipFree(d_loc); (void)hipFree(d_loc32);
         (void)hipFree(d_kvs); (void)hipFree(d_kvo); (void)hipFree(d_swas); (void)hipFree(d_swao); (void)hipFree(d_qo);
         (void)hipFree(d_moe_ids); (void)hipFree(d_ep_hist); (void)hipFree(d_hot_mask);
     }
-    std::printf("  [PASS] test_laminar3_execution_contract (Spatial Dual-Queue + Elastic-W ragged GPU + Expert-Affinity DP4/Weaving/GPU)\n");
+    std::printf("  [PASS] test_laminar3_execution_contract (Spatial Dual-Queue + Elastic-W ragged GPU + Expert-Affinity DP4/EP8/silu2048)\n");
 }
 
 void test_model_package_plugin_contract() {

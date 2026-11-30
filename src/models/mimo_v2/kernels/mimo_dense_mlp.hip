@@ -14,7 +14,7 @@
 #include <math.h>
 #include "megakernel_model_spec.cuh"
 #ifndef FURNACE_TILE_TP
-#define FURNACE_TILE_TP 4
+#define FURNACE_TILE_TP SPEC_TP
 #endif
 
 namespace mimo_dense_mlp {

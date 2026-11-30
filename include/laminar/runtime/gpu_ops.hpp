@@ -202,9 +202,8 @@ struct alignas(16) GpuSamplingParam {
 };
 static_assert(sizeof(GpuSamplingParam) == 32, "GpuSamplingParam must be 32 bytes");
 
-// IPC byte size per GPU for tp4_verify_reject_advance / tp4_draft_post_advance (2 parity banks x 4 ranks)
-size_t batch_verify_ipc_bytes();
-
+// IPC byte size per GPU for tp_verify_reject_advance / tp_draft_post_advance (2 parity banks x tp ranks)
+size_t batch_verify_ipc_bytes(int tp = 4);
 // Build all target-verify metadata buffers on GPU from persistent GPU-resident page table & batch state.
 void batch_build_verify_inputs_gpu(
     const int32_t* req_to_token,     // [64, max_pos_stride]
@@ -266,6 +265,39 @@ void tp4_verify_reject_advance_gpu(
     int32_t* out_ring_tokens,        // [MAX_BURST * 64 * 8] (non-null on rank 0)
     hipStream_t stream,
     const int32_t* dyn_q_offsets = nullptr);  // optional [B_pad+1] ragged verify row offsets for Elastic-W
+
+// Generalized TP4/TP8 Zero-CPU Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + Advance
+void tp_verify_reject_advance_gpu(
+    uint8_t* const* ipc_ptrs,        // [tp] peer IPC buffers (tp = 4 or 8)
+    int tp,
+    uint32_t* ctl,
+    int rank,
+    int B_pad,
+    int block_size,
+    int head_mode,
+    const int32_t* active_b_ptr,
+    const int64_t* pred_ids_i64,
+    const float* argmax_vals,
+    const int32_t* argmax_ids,
+    const float* stoch_top_vals,
+    const int32_t* stoch_top_ids,
+    const float* stoch_stats,
+    const int32_t* req_to_token,
+    int max_pos_stride,
+    int32_t* prefix_lens,
+    int32_t* cand_tokens,
+    GpuSamplingParam* sp,
+    int64_t* out_ctx_pos,
+    int64_t* out_ctx_loc,
+    int64_t* out_df_pos,
+    int64_t* out_df_loc,
+    int32_t* out_df_loc_i32,
+    int32_t* out_df_sel_idx,
+    const int32_t* step_idx_ptr,
+    int32_t* out_ring_acc_lens,
+    int32_t* out_ring_tokens,
+    hipStream_t stream,
+    const int32_t* dyn_q_offsets = nullptr);
 // Build 5L DFlash Draft inputs on GPU right after materialize_dflash_ctx_kv.
 void batch_build_draft_inputs_gpu(
     const int32_t* req_to_token,     // [64, max_pos_stride]
@@ -299,6 +331,25 @@ void tp4_draft_post_advance_gpu(
     GpuSamplingParam* sp,            // [64] in/out (sets has_draft bit)
     int32_t* step_idx_ptr,           // [1] incremented on all ranks (or rank 0)
     int32_t* out_final_drafts,       // [64 * 7] (non-null on rank 0)
+    hipStream_t stream);
+
+// Generalized TP4/TP8 Post-Draft argmax merge + update cand_tokens[b, 1..W-1] + advance burst step counter.
+void tp_draft_post_advance_gpu(
+    uint8_t* const* ipc_ptrs,        // [tp] peer IPC buffers (tp = 4 or 8)
+    int tp,
+    uint32_t* ctl,
+    int rank,
+    int B_pad,
+    int block_size,
+    bool use_pre_reduced_i64,
+    const int32_t* active_b_ptr,
+    const int64_t* draft_next_i64,
+    const float* argmax_vals,
+    const int32_t* argmax_ids,
+    int32_t* cand_tokens,
+    GpuSamplingParam* sp,
+    int32_t* step_idx_ptr,
+    int32_t* out_final_drafts,
     hipStream_t stream);
 
 // Single-GPU Local DP4+EP4 Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + Advance (ZERO xGMI IPC!).
@@ -350,7 +401,7 @@ void accumulate_expert_affinity_gpu(
     int topk,
     int num_experts,
     int ep_size,
-    float* out_ep_hist,              // [B, 4] float counts per EP rank (overwritten per call)
+    float* out_ep_hist,              // [B, ep_size] float counts per EP rank (overwritten per call)
     uint64_t* out_hot_mask,          // [B, 4] 256-bit hot-expert mask (overwritten per call)
     hipStream_t stream);
 void test_gpu_verify_sampler_single_gpu(
@@ -387,22 +438,35 @@ void rvq_encode_step(
     float* residual, const float* codebook, int32_t* out_codes,
     int T, int dim, int bins, hipStream_t stream);
 
-// 4-GPU P2P BF16 All-Reduce (sums 4 rank buffers on GPU0 and broadcasts back via xGMI P2P!)
+// Multi-GPU (TP4 or TP8) P2P BF16 All-Reduce (sums tp_size rank buffers on GPU0 and broadcasts back via xGMI P2P!)
+void tp_p2p_allreduce_bf16(
+    uint16_t* const* ptrs, int tp_size, uint16_t* scratch_g0, size_t num_elems, const hipStream_t* streams);
 void tp4_p2p_allreduce_bf16(
     uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]);
 
-// P2P xGMI KV head gather/scatter for seamless TP4 <-> DP4 hot-switching (runs on owning GPU!)
-// Gather: copies [count] slots from 4 peer TP4 KV slabs [kv_cap, nkv_tp4, D] -> local DP4 slab [kv_cap, 4*nkv_tp4, D]
+// P2P xGMI KV head gather/scatter for seamless TP <-> DP hot-switching (runs on owning GPU!)
+// Generalized Gather: copies [count] slots from `num_peers` (4 or 8) TP KV slabs [kv_cap, nkv_per_peer, D]
+// into local DP slab [kv_cap, num_peers*nkv_per_peer, D].
+// (For TP8 Full-Attn with 2x replicated KV heads, pass the 4 canonical peer pointers with num_peers=4.)
+void gather_kv_tp_to_dp_bf16(
+    const uint16_t* const* src_peers, int num_peers, uint16_t* dst_dp,
+    const int32_t* slots, int count, int nkv_per_peer, int head_dim, hipStream_t stream,
+    const int32_t* src_slots = nullptr, bool src_is_fp8 = false);
 void gather_kv_tp4_to_dp4_bf16(
     const uint16_t* const src_peers[4], uint16_t* dst_dp4,
     const int32_t* slots, int count, int nkv_tp4, int head_dim, hipStream_t stream,
     const int32_t* src_slots = nullptr, bool src_is_fp8 = false);
-// Scatter: copies head slice `dst_rank` from owner's DP4 KV slab [kv_cap, 4*nkv_tp4, D] -> local TP4 slab [kv_cap, nkv_tp4, D]
+// Generalized Scatter: copies head slice `src_slice_idx` (0..num_slices-1) from owner's DP KV slab
+// [kv_cap, num_slices*nkv_dst, D] into local TP slab [kv_cap, nkv_dst, D].
+// (For TP8 Full-Attn, pass num_slices=4, src_slice_idx=rank/2; for TP8 SWA/DFlash, pass num_slices=8, src_slice_idx=rank.)
+void scatter_kv_dp_to_tp_bf16(
+    const uint16_t* src_dp, uint16_t* dst_tp,
+    const int32_t* slots, int count, int num_slices, int src_slice_idx, int nkv_dst, int head_dim, hipStream_t stream,
+    const int32_t* dst_slots = nullptr, bool dst_is_fp8 = false);
 void scatter_kv_dp4_to_tp4_bf16(
     const uint16_t* src_dp4, uint16_t* dst_tp4,
     const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream,
     const int32_t* dst_slots = nullptr, bool dst_is_fp8 = false);
-// GPU-side Phase-Aware Dual-Queue Gate (zero host sync, system-coherent sc0+sc1):
 //   - `decode_gate_set`: Express stream sets *flag=1 at step entry, 0 at exit (<0.5 us).
 //   - `bulk_phase_gate_wait`: SpatialBulk stream waits ONLY before BW/xGMI-heavy phases (MoE/AR)
 //     while *flag!=0 (bounded by `max_spin_us` safety timeout); compute-bound FMHA/GEMMs skip gating!

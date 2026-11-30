@@ -709,7 +709,8 @@ bool LaminarScheduler::step_once() {
             (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
              has_no_penalties(reqs_raw[0]->sampling) && model_.supports_speculative());
         const int dec_n = static_cast<int>(reqs_raw.size());
-        const bool gpu_batch = !solo_greedy_aql && model_.supports_speculative() && dec_n <= 256 &&
+        const int max_spec_batch = std::max(64, caps.dp_ep_max_bs);
+        const bool gpu_batch = !solo_greedy_aql && model_.supports_speculative() && dec_n <= max_spec_batch &&
                                model_.supports_gpu_resident_batch(reqs_raw);
         ExecutionLane dec_lane = ExecutionLane::FullChip;
         if (spatial_enabled && bulk_running && (solo_greedy_aql || (gpu_batch && spatial_tp_batch(dec_n)))) {
@@ -744,7 +745,7 @@ bool LaminarScheduler::step_once() {
                 if (spatial_enabled || !bulk_running) dq_ctrl_.observe_decode(1, dec_lane, out.step_ms, mixed_decode);
             }
             handle_new_tokens(req->request_id, out);
-        } else if (model_.supports_speculative() && reqs_raw.size() <= 256) {
+        } else if (model_.supports_speculative() && dec_n <= max_spec_batch) {
             // Engine-Owned Slot-Sticky Expert-Affinity Queue Weaving:
             // Re-order ONLY when batch membership changes so steady-state GPU-resident page tables stay 100% zero-copy!
             if (cfg_.enable_expert_weaving && caps.expert_affinity_weaving && reqs_raw.size() >= 3 && reqs_raw.size() <= 64) {
@@ -787,7 +788,7 @@ bool LaminarScheduler::step_once() {
             // Engine-Owned Per-Request Ragged Elastic-W Plan (unified across TP4 bs=2..64 AND DP4+EP4 bs=65..256!):
             ElasticSpecPlan elastic_plan;
             const ElasticSpecPlan* elastic_ptr = nullptr;
-            if (cfg_.enable_elastic_spec && caps.elastic_ragged_spec && reqs_raw.size() <= 256) {
+            if (cfg_.enable_elastic_spec && caps.elastic_ragged_spec && dec_n <= max_spec_batch) {
                 const int B = static_cast<int>(reqs_raw.size());
                 double batch_ema_sum = 0.0;
                 int batch_ema_cnt = 0;
@@ -803,8 +804,8 @@ bool LaminarScheduler::step_once() {
                     int bw = select_per_request_spec_width(
                         B, cfg_.adaptive_spec, cfg_.spec_block_size,
                         batch_ema, batch_ema, 0.0f, bucket_cap);
-                    // Promote high-batch DP4 from W=4 -> W=6 only when whole-batch acceptance truly exceeds 3.75!
-                    if (B >= 65 && batch_ema >= 3.75) bw = std::max(bw, 6);
+                    // Promote high-batch DP+EP from W=4 -> W=6 only when whole-batch acceptance truly exceeds 3.75!
+                    if (B >= caps.dp_ep_min_bs && batch_ema >= 3.75) bw = std::max(bw, 6);
                     bucket_cap = std::clamp(bw, 2, bucket_cap);
                 }
                 int max_w = 2, min_w = 8;
@@ -1015,7 +1016,7 @@ bool LaminarScheduler::step_once() {
                     !pr.multimodal.empty() || rem <= 0 || rem > pf_batch_rem_cap) {
                     break;
                 }
-                int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, 256);
+                int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, std::max(256, model_.capabilities().dp_ep_max_bs));
                 if (static_cast<int>(batch_raw.size()) >= max_pf_batch || sum_toks + rem > 16384) break;
                 batch_sp.push_back(it->second.req);
                 batch_raw.push_back(it->second.req.get());
@@ -1282,12 +1283,16 @@ void LaminarScheduler::maybe_log_stats() {
         ? (100.0 * static_cast<double>(d_cached) / static_cast<double>(d_prompt))
         : (total_prompt > 0 ? (100.0 * static_cast<double>(total_cached) / static_cast<double>(total_prompt)) : 0.0);
 
+    const auto caps_log = model_.capabilities();
+    const bool is_tp8 = (cfg_.tp_size == 8) || (caps_log.ep_size == 8);
+    const bool is_dp_active = caps_log.dp_ep_gpu_resident && dec_n >= caps_log.dp_ep_min_bs;
     const char* mode_tag = "IDLE";
     if (!is_idle) {
         if (dq_mode != DualQueueMode::CooperativeFullChip && pf_n > 0 && dec_n > 0) mode_tag = "DUAL";
-        else if (dec_n >= 2) mode_tag = "TP4 ";
+        else if (is_dp_active) mode_tag = is_tp8 ? "DP8 " : "DP4 ";
+        else if (dec_n >= 2) mode_tag = is_tp8 ? "TP8 " : "TP4 ";
         else if (d_aql_steps > 0 && d_aql_steps * 2 >= d_spec_steps) mode_tag = "AQL ";
-        else if (d_comp > 0 || dec_n > 0) mode_tag = "TP4 ";
+        else if (d_comp > 0 || dec_n > 0) mode_tag = is_tp8 ? "TP8 " : "TP4 ";
         else mode_tag = "FILL";
     }
 

@@ -124,6 +124,60 @@ __global__ void capture_aux_slot_kernel(const uint16_t* resid, uint16_t* aux_cat
     for (int i = threadIdx.x; i < n_vec; i += blockDim.x) dst[i] = src[i];
 }
 
+__device__ __forceinline__ float4 swa_dequant4(uint32_t packed, float scale) {
+    // Match the runtime weight decoder's zero treatment of the FNUZ 0x80 sentinel.
+    packed &= ((packed & 0x7f7f7f7fu) + 0x7f7f7f7fu) | 0x7f7f7f7fu;
+    const auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(packed, false);
+    const auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(packed, true);
+    return make_float4(lo[0] * scale, lo[1] * scale, hi[0] * scale, hi[1] * scale);
+}
+
+// One CTA owns an entire scale group (one row or one 128x128 tile). Keep its
+// dequantized values in registers across the amax reduction; neither output
+// depends on the other's rounding and no temporary allocation is needed.
+template<bool PerRow>
+__global__ void requant_swa_kv_tp8_kernel(
+    const uint8_t* __restrict__ src, const float* __restrict__ sq, int sub,
+    uint8_t* __restrict__ dst, float* __restrict__ scales) {
+    const int tid = threadIdx.x;
+    const int row0 = PerRow ? blockIdx.x : blockIdx.y * 128 + tid / 32;
+    const int col0 = PerRow ? tid * 4 : blockIdx.x * 128 + (tid % 32) * 4;
+    constexpr int packs = PerRow ? 4 : 16;
+    constexpr int row_step = PerRow ? 0 : 8, col_step = PerRow ? 1024 : 0;
+    float4 values[packs];
+    float am = 0.0f;
+#pragma unroll
+    for (int i = 0; i < packs; ++i) {
+        const int row = row0 + i * row_step, col = col0 + i * col_step;
+        if (!PerRow && row >= 320) continue;  // final tile has only 64 rows
+        const int src_row = row < 192 ? 3072 + sub * 192 + row : 3456 + sub * 128 + (row - 192);
+        const uint32_t packed = *reinterpret_cast<const uint32_t*>(src + src_row * 4096 + col);
+        const float4 v = swa_dequant4(packed, sq[(src_row / 128) * 32 + col / 128]);
+        values[i] = v;
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    __shared__ float sm[4];
+    am = wave_max(am);
+    if ((tid & 63) == 0) sm[tid >> 6] = am;
+    __syncthreads();
+    if (tid == 0) {
+        const float peak = fmaxf(1e-10f, fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3])));
+        scales[blockIdx.y * 32 + blockIdx.x] = peak * (1.0f / 240.0f);
+        sm[0] = 240.0f / peak;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+#pragma unroll
+    for (int i = 0; i < packs; ++i) {
+        const int row = row0 + i * row_step, col = col0 + i * col_step;
+        if (!PerRow && row >= 320) continue;
+        const float4 v = values[i];
+        const int lo = __builtin_amdgcn_cvt_pk_fp8_f32(v.x * inv, v.y * inv, 0, false);
+        *reinterpret_cast<uint32_t*>(dst + row * 4096 + col) =
+            __builtin_amdgcn_cvt_pk_fp8_f32(v.z * inv, v.w * inv, lo, true);
+    }
+}
+
 // Pack FP8 QKV [N, K] -> [N/16, K/128, 2, 4, 16, 16]
 __global__ void pack_fp8_qkv_kernel(const uint8_t* src, uint8_t* dst, int N, int K) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -406,7 +460,7 @@ __global__ void reset_ipc_flags_fast_kernel(
     uint32_t* mq_ch_ready, uint32_t* xo_ss_tag,
     uint32_t* xo_router_flags, uint32_t* xo_qkv_cnt,
     uint32_t* dfm_rdy_x, uint32_t* dfm_rdy_inter, uint32_t* dfm_rdy_a,
-    uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32) {
+    uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32, int tp) {
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
@@ -419,7 +473,8 @@ __global__ void reset_ipc_flags_fast_kernel(
     constexpr size_t MQ_PAYLOAD = 512ull * 4096 * 2;
     constexpr size_t MQ_PEER_STRIDE = MQ_PAYLOAD + 512ull * 4;
     constexpr size_t MQ_FLAG_U32 = 512;
-    for (size_t i = tid; i < 8 * MQ_FLAG_U32; i += stride) {
+    const size_t n_slots = 2ull * static_cast<size_t>(tp);
+    for (size_t i = tid; i < n_slots * MQ_FLAG_U32; i += stride) {
         size_t slot = i / MQ_FLAG_U32;
         size_t off = i % MQ_FLAG_U32;
         uint32_t* fp = reinterpret_cast<uint32_t*>(mq_ipc + slot * MQ_PEER_STRIDE + MQ_PAYLOAD);
@@ -428,11 +483,11 @@ __global__ void reset_ipc_flags_fast_kernel(
 
     constexpr size_t XO_LEG_PAYLOAD = 144ull * 4096 * 2;
     constexpr size_t XO_LEG_PEER_STRIDE = XO_LEG_PAYLOAD + 256ull * 4;
-    constexpr size_t XO_LEG_SLOT_BYTES = 4ull * XO_LEG_PEER_STRIDE;
-    constexpr size_t XO_HI_IPC_OFF = (2ull * XO_LEG_SLOT_BYTES + 255ull) & ~255ull;
+    const size_t XO_LEG_SLOT_BYTES = static_cast<size_t>(tp) * XO_LEG_PEER_STRIDE;
+    const size_t XO_HI_IPC_OFF = (2ull * XO_LEG_SLOT_BYTES + 255ull) & ~255ull;
     constexpr size_t XO_HI_FLAG_OFF = 512ull * 4096 * 2;
     constexpr size_t XO_HI_PEER_STRIDE = XO_HI_FLAG_OFF + 256ull * 64;
-    for (size_t i = tid; i < 8 * 4096; i += stride) {
+    for (size_t i = tid; i < n_slots * 4096; i += stride) {
         size_t slot = i >> 12;
         size_t off = i & 4095;
         uint32_t* f_fast = reinterpret_cast<uint32_t*>(xo_ipc + slot * XO_LEG_PEER_STRIDE + 262144);
@@ -510,6 +565,16 @@ void dflash_qkv_norm_rope_kv(
         q_out, k_cache, v_cache, M, nq, nkv, eps, v_scale);
 }
 
+void dequant_requant_swa_kv_tp8_gpu(
+    const uint8_t* tp4_fp8, const float* tp4_sq, int sub,
+    uint8_t* out_fp8_blk128, float* out_sq_blk128,
+    uint8_t* out_fp8_per_row, float* out_scale_per_row, hipStream_t stream) {
+    hipLaunchKernelGGL(requant_swa_kv_tp8_kernel<false>, dim3(32, 3), dim3(256), 0, stream,
+                       tp4_fp8, tp4_sq, sub, out_fp8_blk128, out_sq_blk128);
+    hipLaunchKernelGGL(requant_swa_kv_tp8_kernel<true>, dim3(320), dim3(256), 0, stream,
+                       tp4_fp8, tp4_sq, sub, out_fp8_per_row, out_scale_per_row);
+}
+
 void pack_fp8_qkv_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream) {
     size_t tot = static_cast<size_t>(N) * K;
     hipLaunchKernelGGL(pack_fp8_qkv_kernel, dim3(static_cast<uint32_t>((tot + 255) / 256)), dim3(256), 0, stream, src, dst, N, K);
@@ -554,14 +619,14 @@ void reset_ipc_flags_fast(
     uint32_t* xo_router_flags, uint32_t* xo_qkv_cnt,
     uint32_t* dfm_rdy_x, uint32_t* dfm_rdy_inter, uint32_t* dfm_rdy_a,
     uint32_t* pflags, uint32_t* va_done_cnt, size_t va_done_u32,
-    hipStream_t stream) {
+    hipStream_t stream, int tp) {
     hipLaunchKernelGGL(
         reset_ipc_flags_fast_kernel, dim3(256), dim3(256), 0, stream,
         mq_ipc, xo_ipc, dh_ipc, dh_ipc_bytes / 4,
         static_cast<uint32_t*>(dh_part), dh_part_bytes / 4,
         mq_ctl, xo_ctl, dh_ctl,
         mq_ch_ready, xo_ss_tag, xo_router_flags, xo_qkv_cnt,
-        dfm_rdy_x, dfm_rdy_inter, dfm_rdy_a, pflags, va_done_cnt, va_done_u32);
+        dfm_rdy_x, dfm_rdy_inter, dfm_rdy_a, pflags, va_done_cnt, va_done_u32, tp);
 }
 
 }  // namespace laminar::mimo::ops

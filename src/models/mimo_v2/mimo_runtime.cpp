@@ -2,6 +2,7 @@
 #include "laminar/models/mimo_v2/mimo_runtime.hpp"
 
 #include <dlfcn.h>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 
@@ -72,52 +73,108 @@ struct __attribute__((packed)) FmhaV3GroupArgs {
     uint32_t s_descale_v_Hs; FmhaP3 _p40;
 };
 
-}  // namespace
+// Pack any TP8 host struct whose `ipc[TP]` sits at offset 0 into its exact TP4 ABI struct.
+template <typename T4, typename T8>
+inline T4 pack_ipc0_tp4(const T8& src) {
+    static_assert(sizeof(T8) - sizeof(T4) == 32, "Expected 4 extra void* IPC pointers (+32B)");
+    T4 dst{};
+    std::memcpy(&dst, &src, 32);
+    std::memcpy(reinterpret_cast<uint8_t*>(&dst) + 32,
+                reinterpret_cast<const uint8_t*>(&src) + 64,
+                sizeof(T4) - 32);
+    return dst;
+}
 
+inline Ep4Params4 pack_ep_tp4(const Ep4Params& src) {
+    Ep4Params4 dst{};
+    dst.rank = src.rank;
+    dst.M_local = src.M_local;
+    dst.epoch = src.epoch;
+    for (int i = 0; i < 4; ++i) {
+        dst.fast_bw_xcc[i] = src.fast_bw_xcc[i];
+        dst.fast_lat_xcc[i] = src.fast_lat_xcc[i];
+        dst.ipc[i] = src.ipc[i];
+    }
+    std::memcpy(dst.xcc_peer_map, src.xcc_peer_map, sizeof(dst.xcc_peer_map));
+    dst.routing_mode = src.routing_mode;
+    dst.x_local = src.x_local;
+    dst.ids_local = src.ids_local;
+    dst.tw_local = src.tw_local;
+    dst.ep_x_out = src.ep_x_out;
+    dst.ep_ids_out = src.ep_ids_out;
+    dst.ep_tw_out = src.ep_tw_out;
+    dst.ep_y_in = src.ep_y_in;
+    dst.y_local_out = src.y_local_out;
+    return dst;
+}
+
+inline Ep4FusedParams4 pack_ep_fused_tp4(const Ep4FusedParams& src) {
+    Ep4FusedParams4 dst{};
+    dst.base = pack_ep_tp4(src.base);
+    dst.ep_xq_eo_out = src.ep_xq_eo_out;
+    dst.ep_xs_eo_out = src.ep_xs_eo_out;
+    dst.ep_y_f16_inout = src.ep_y_f16_inout;
+    dst.resid_inout = src.resid_inout;
+    dst.norm_gamma = src.norm_gamma;
+    dst.out_fp8 = src.out_fp8;
+    dst.out_fp8_s = src.out_fp8_s;
+    dst.aux_cat = src.aux_cat;
+    dst.aux_slot = src.aux_slot;
+    dst.norm_eps = src.norm_eps;
+    return dst;
+}
+
+}  // namespace
 MiMoRuntime::~MiMoRuntime() {
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < num_gpus_; ++g) {
         (void)hipSetDevice(g);
         if (fmha_v3_mod_[g]) (void)hipModuleUnload(fmha_v3_mod_[g]);
     }
 }
 
-void MiMoRuntime::init(const std::string& kernel_dir) {
+void MiMoRuntime::init(const std::string& kernel_dir, int tp_size) {
     if (initialized_) return;
+    if (tp_size != 4 && tp_size != 8) {
+        throw std::invalid_argument("MiMoRuntime supports tp_size 4 or 8, got " + std::to_string(tp_size));
+    }
+    tp_size_ = tp_size;
+    const bool is_tp8 = (tp_size_ == 8);
     namespace fs = std::filesystem;
     fs::path dir(kernel_dir);
 
-    init_devices(4);
+    init_devices(tp_size_);
 
-    // MiMo-V2 empirically verified high-gain hipBLASLt autotune shapes on gfx942
+    // MiMo-V2 empirically verified high-gain hipBLASLt autotune shapes on gfx942 (TP4, TP8 & DP4/DP8)
     set_lt_tune_predicate([](bool bf16, int M, int N, int K) {
         return (bf16 && M <= 512 && (M % 16 == 0)) ||
-               (!bf16 && M == 256 && (N == 13568 || K == 16384 || N == 152576)) ||
-               (!bf16 && (M == 4096 || M == 8192) && (N == 3392 || N == 8192));
+               (!bf16 && M == 256 && (N == 13568 || N == 14848 || K == 16384 || N == 152576)) ||
+               (!bf16 && (M == 4096 || M == 8192) && (N == 3392 || N == 1856 || N == 8192 || N == 4096));
     });
 
     // Resolve model-specific kernels from `<kernel_dir>/mimo_v2` first, falling back to `<kernel_dir>`
-    // (shared runtime kernels like `liblaminar_xgmi.so` live in `<kernel_dir>`).
+    // (shared runtime kernels like `liblaminar_xgmi[_tp8].so` live in `<kernel_dir>`).
     auto resolve_k = [&](const std::string& fname) {
         fs::path p_pkg = dir / "mimo_v2" / fname;
         if (fs::exists(p_pkg)) return p_pkg.string();
         return (dir / fname).string();
     };
-    auto so = [&](const char* name) { return resolve_k(std::string("liblaminar_") + name + ".so"); };
-    auto elf = [&](const char* name) { return resolve_k(std::string("laminar_") + name + ".elf"); };
-    h_aql_ = must_dlopen(so("aql_switch"));
-    h_mq_ = must_dlopen(so("moear_qkv"));
-    h_va_ = must_dlopen(so("verify_attn"));
-    h_xo_ = must_dlopen(so("xgpu_o"));
-    h_dm_ = must_dlopen(so("dense_mlp"));
-    h_dh_ = must_dlopen(so("draft_head"));
-    h_dfm_ = must_dlopen(so("draft_mlp"));
-    h_moe_ = must_dlopen(so("tp4_moe"));
-    h_ep4_moe_ = must_dlopen(so("ep4_moe"));
-    h_xgmi_ = must_dlopen(so("xgmi"));
-    h_pfar_ = must_dlopen(so("prefill_ar"));
-    h_rkv_ = must_dlopen(so("rope_kv"));
-    h_pl_ = must_dlopen(so("persistent"));
+    auto so = [&](const std::string& name) { return resolve_k("liblaminar_" + name + ".so"); };
+    auto elf = [&](const std::string& name) { return resolve_k("laminar_" + name + ".elf"); };
+    auto tpn = [&](const char* base) -> std::string { return is_tp8 ? (std::string(base) + "_tp8") : std::string(base); };
 
+    h_aql_ = must_dlopen(so(tpn("aql_switch")));
+    h_mq_ = must_dlopen(so(tpn("moear_qkv")));
+    h_va_ = must_dlopen(so("verify_attn"));
+    h_xo_ = must_dlopen(so(tpn("xgpu_o")));
+    h_dm_ = must_dlopen(so(tpn("dense_mlp")));
+    h_dh_ = must_dlopen(so(tpn("draft_head")));
+    h_dfm_ = must_dlopen(so(tpn("draft_mlp")));
+    h_moe_ = must_dlopen(so(is_tp8 ? "tp8_moe" : "tp4_moe"));
+    h_ep4_moe_ = must_dlopen(so("ep4_moe"));  // I=2048 shared by both EP4 and EP8
+    h_xgmi_ = must_dlopen(so(tpn("xgmi")));
+    h_pfar_ = must_dlopen(so(tpn("prefill_ar")));
+    h_rkv_ = must_dlopen(so("rope_kv"));
+    h_pl_ = must_dlopen(so(tpn("persistent")));
     must_dlsym(h_aql_, "full4g_init", fn_full4g_init_);
     must_dlsym(h_aql_, "full4g_profile_ms", fn_full4g_profile_ms_);
     must_dlsym(h_aql_, "full4g_get_ep4_ipc", fn_full4g_get_ep4_ipc_);
@@ -167,7 +224,7 @@ void MiMoRuntime::init(const std::string& kernel_dir) {
     must_dlsym(h_rkv_, "mimo_rope_kv_launch_ex", fn_rkv_launch_ex_);
     must_dlsym(h_pl_, "mimo_persistent_layer_launch", fn_pl_launch_);
 
-    // Load MI300 FMHA v3 ASM hd192x128 causal group .co onto all 4 GPUs (pure C++, 0 Python!)
+    // Load MI300 FMHA v3 ASM hd192x128 causal group .co onto all TP GPUs (supports GQA 16:1 and 8:1!)
     fs::path fmha_co = dir / "mimo_v2" / "fmha_v3_hd192x128_causal_group.co";
     if (!fs::exists(fmha_co)) fmha_co = dir / "fmha_v3_hd192x128_causal_group.co";
     if (!fs::exists(fmha_co)) {
@@ -175,7 +232,7 @@ void MiMoRuntime::init(const std::string& kernel_dir) {
     }
     if (fs::exists(fmha_co)) {
         bool all_ok = true;
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < tp_size_; ++g) {
             (void)hipSetDevice(g);
             if (hipModuleLoad(&fmha_v3_mod_[g], fmha_co.c_str()) != hipSuccess ||
                 hipModuleGetFunction(&fmha_v3_fn_[g], fmha_v3_mod_[g],
@@ -188,34 +245,34 @@ void MiMoRuntime::init(const std::string& kernel_dir) {
         fmha_v3_ready_ = all_ok;
     }
 
-    std::string e_mq = elf("moear_qkv"), e_va = elf("verify_attn"), e_xo = elf("xgpu_o"),
-                e_dm = elf("dense_mlp"), e_pl = elf("persistent"), e_dfm = elf("draft_mlp"),
-                e_dh = elf("draft_head"), e_tp4 = elf("tp4_moe"), e_ep4 = elf("ep4_moe"),
-                e_xg = elf("xgmi"), e_gl = elf("aql_switch");
+    std::string e_mq = elf(tpn("moear_qkv")), e_va = elf("verify_attn"), e_xo = elf(tpn("xgpu_o")),
+                e_dm = elf(tpn("dense_mlp")), e_pl = elf(tpn("persistent")), e_dfm = elf(tpn("draft_mlp")),
+                e_dh = elf(tpn("draft_head")), e_tp_moe = elf(is_tp8 ? "tp8_moe" : "tp4_moe"), e_ep_moe = elf("ep4_moe"),
+                e_xg = elf(tpn("xgmi")), e_gl = elf(tpn("aql_switch"));
     int rc = fn_full4g_init_(
         e_mq.c_str(), e_va.c_str(), e_xo.c_str(), e_dm.c_str(), e_pl.c_str(),
-        e_dfm.c_str(), e_dh.c_str(), e_tp4.c_str(), e_ep4.c_str(), e_xg.c_str(), e_gl.c_str());
+        e_dfm.c_str(), e_dh.c_str(), e_tp_moe.c_str(), e_ep_moe.c_str(), e_xg.c_str(), e_gl.c_str());
     if (rc != 0) {
-        throw std::runtime_error("full4g_init failed with rc=" + std::to_string(rc));
+        throw std::runtime_error("full4g_init(tp=" + std::to_string(tp_size_) + ") failed with rc=" + std::to_string(rc));
     }
 
     profile_ms_ = fn_full4g_profile_ms_();
     bool all_aid_ok = true;
-    for (int g = 0; g < 4; ++g) {
+    const int expected_xccs_per_bucket = 8 / tp_size_;  // 2 for TP4, 1 for TP8 (7 peers + 1 self = 8 XCCs!)
+    for (int g = 0; g < tp_size_; ++g) {
         fn_full4g_get_ep4_ipc_(g, &ep4_ipcs_[g]);
         fn_full4g_get_xcc_peer_map_(g, xcc_maps_[g]);
-        int cnt[4] = {0, 0, 0, 0};
+        int cnt[kMaxGpus] = {};
         for (int x = 0; x < 8; ++x) {
             int p = xcc_maps_[g][x];
-            if (p < -1 || p >= 4 || p == g) { all_aid_ok = false; break; }
+            if (p < -1 || p >= tp_size_ || p == g) { all_aid_ok = false; break; }
             cnt[(p >= 0) ? p : g]++;
         }
-        for (int b = 0; b < 4; ++b) {
-            if (cnt[b] != 2) all_aid_ok = false;
+        for (int b = 0; b < tp_size_; ++b) {
+            if (cnt[b] != expected_xccs_per_bucket) all_aid_ok = false;
         }
     }
     ep4_aid_routing_valid_ = all_aid_ok;
-
     fn_full4g_get_decode_gate_ptrs_(d_decode_active_, d_gate_stats_);
 
     struct SpatialPlanAbi {
@@ -301,6 +358,82 @@ void MiMoRuntime::add_op(
     }
 }
 
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const MoearQkvParams& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ipc0_tp4<MoearQkvParams4>(p);
+        add_op(gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const XgpuOParams& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ipc0_tp4<XgpuOParams4>(p);
+        add_op(gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const PersistentLayerArgs& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    } else {
+        PersistentLayerArgs4 a4{};
+        a4.p = pack_ipc0_tp4<PersistentLayerParams4>(p.p);
+        a4.total_wgs = p.total_wgs;
+        a4._pad_tail = p._pad_tail;
+        add_op(gpu, kid, &a4, static_cast<int>(sizeof(a4)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const DraftMlpFp8Params& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ipc0_tp4<DraftMlpFp8Params4>(p);
+        add_op(gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const DraftHeadParams& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ipc0_tp4<DraftHeadParams4>(p);
+        add_op(gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const TvI8Params& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ipc0_tp4<TvI8Params4>(p);
+        add_op(gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, prog_sel, cov5_off, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::add_op_tp(
+    int gpu, int kid, const Ep4Params& p,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int prog_sel, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        int c5 = (cov5_off < 0) ? static_cast<int>(sizeof(p)) : cov5_off;
+        add_op(gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, prog_sel, c5, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ep_tp4(p);
+        int c5 = (cov5_off < 0) ? static_cast<int>(sizeof(p4)) : cov5_off;
+        add_op(gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, prog_sel, c5, barrier, acq, rel);
+    }
+}
+
 void MiMoRuntime::finalize_programs() {
     int rc = fn_full4g_finalize_();
     if (rc != 0) throw std::runtime_error("full4g_finalize_programs failed: rc=" + std::to_string(rc));
@@ -342,13 +475,13 @@ void MiMoRuntime::wait_bulk() {
 }
 
 int MiMoRuntime::launch_tp4_ar_bf16(
-    int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
-    hipStream_t const streams[4]) const {
+    int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs,
+    hipStream_t const* streams) const {
     if (!initialized_ || !in_ptrs || !out_ptrs || M < 0) return -1;
     if (M == 0) return 0;
 
     hipStream_t const* sts = streams ? streams : streams_;
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < tp_size_; ++g) {
         if (!in_ptrs[g] || !out_ptrs[g]) return -1;
         (void)hipSetDevice(g);
         if (sts[g]) {
@@ -357,9 +490,9 @@ int MiMoRuntime::launch_tp4_ar_bf16(
         }
     }
 
-    uint64_t in_u64[4];
-    uint64_t out_u64[4];
-    for (int g = 0; g < 4; ++g) {
+    uint64_t in_u64[kMaxGpus]{};
+    uint64_t out_u64[kMaxGpus]{};
+    for (int g = 0; g < tp_size_; ++g) {
         in_u64[g] = reinterpret_cast<uint64_t>(in_ptrs[g]);
         out_u64[g] = reinterpret_cast<uint64_t>(out_ptrs[g]);
     }
@@ -367,10 +500,9 @@ int MiMoRuntime::launch_tp4_ar_bf16(
 }
 
 int MiMoRuntime::run_tp4_ar_bf16(
-    int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4]) const {
+    int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs) const {
     return launch_tp4_ar_bf16(M, in_ptrs, out_ptrs, streams_);
 }
-
 size_t MiMoRuntime::moear_ipc_bytes() const { return fn_mq_ipc_(); }
 size_t MiMoRuntime::xgpu_o_ipc_bytes() const { return fn_xo_ipc_(); }
 size_t MiMoRuntime::draft_head_ipc_bytes() const { return fn_dh_ipc_(); }
@@ -378,12 +510,28 @@ size_t MiMoRuntime::draft_head_part_bytes() const { return fn_dh_part_(); }
 size_t MiMoRuntime::tv_i8_ipc_bytes() const { return fn_tv_ipc_(); }
 size_t MiMoRuntime::prefill_ar_ipc_bytes() const { return fn_pfar_ipc_(); }
 
-int MiMoRuntime::launch_moear_qkv(const MoearQkvParams& p, hipStream_t s) const { return fn_mq_launch_(&p, s); }
+int MiMoRuntime::launch_moear_qkv(const MoearQkvParams& p, hipStream_t s) const {
+    if (tp_size_ == 8) return fn_mq_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<MoearQkvParams4>(p);
+    return fn_mq_launch_(&p4, s);
+}
 int MiMoRuntime::launch_verify_attn(const VerifyAttnParams& p, hipStream_t s) const { return fn_va_launch_(&p, s); }
 int MiMoRuntime::launch_swa128_prefill(const SwaPrefillParams& p, hipStream_t s) const { return fn_swa_prefill_launch_(&p, s); }
-int MiMoRuntime::launch_xgpu_o(const XgpuOParams& p, hipStream_t s) const { return fn_xo_launch_(&p, s); }
-int MiMoRuntime::launch_persistent_layer(const PersistentLayerParams& p, hipStream_t s) const { return fn_pl_launch_(&p, s); }
-int MiMoRuntime::launch_fc5120(const XgpuOParams& p, hipStream_t s) const { return fn_fc5120_launch_(&p, s); }
+int MiMoRuntime::launch_xgpu_o(const XgpuOParams& p, hipStream_t s) const {
+    if (tp_size_ == 8) return fn_xo_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<XgpuOParams4>(p);
+    return fn_xo_launch_(&p4, s);
+}
+int MiMoRuntime::launch_persistent_layer(const PersistentLayerParams& p, hipStream_t s) const {
+    if (tp_size_ == 8) return fn_pl_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<PersistentLayerParams4>(p);
+    return fn_pl_launch_(&p4, s);
+}
+int MiMoRuntime::launch_fc5120(const XgpuOParams& p, hipStream_t s) const {
+    if (tp_size_ == 8) return fn_fc5120_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<XgpuOParams4>(p);
+    return fn_fc5120_launch_(&p4, s);
+}
 int MiMoRuntime::launch_draft_linear_k4096(const void* x, const void* w_pack, void* out, int M, int N, hipStream_t s) const {
     return fn_linear_k4096_launch_(x, w_pack, out, M, N, s);
 }
@@ -396,10 +544,14 @@ int MiMoRuntime::launch_draft_qkv_rope_kv(const DraftQkvArgs& a, hipStream_t s) 
         a.v_stride_tok, a.v_stride_head, a.bf16_table, a.pos_i64, a.loc_i64, s);
 }
 int MiMoRuntime::launch_draft_mlp_fp8(const DraftMlpFp8Params& p, hipStream_t s) const {
-    return fn_draft_mlp_launch_(&p, s);
+    if (tp_size_ == 8) return fn_draft_mlp_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<DraftMlpFp8Params4>(p);
+    return fn_draft_mlp_launch_(&p4, s);
 }
 int MiMoRuntime::launch_draft_head(const DraftHeadParams& p, hipStream_t s) const {
-    return fn_draft_head_launch_(&p, s);
+    if (tp_size_ == 8) return fn_draft_head_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<DraftHeadParams4>(p);
+    return fn_draft_head_launch_(&p4, s);
 }
 int MiMoRuntime::launch_dense_mlp(const DenseMlpParams& p, hipStream_t s) const { return fn_dm_launch_(&p, s); }
 int MiMoRuntime::launch_moe_v17(const V17MoeParams& p, hipStream_t s) const { return fn_moe_v17_launch_(&p, s); }
@@ -419,22 +571,34 @@ int MiMoRuntime::preshuffle_moe_router(const void* rw, void* rwp, hipStream_t s)
     return fn_moe_preshuffle_router_(rw, rwp, s);
 }
 int MiMoRuntime::launch_ep4_dispatch_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
-    return fn_ep4_disp_fp8_launch_(&p, grid_wgs, s);
+    if (tp_size_ == 8) return fn_ep4_disp_fp8_launch_(&p, grid_wgs, s);
+    auto p4 = pack_ep_tp4(p);
+    return fn_ep4_disp_fp8_launch_(&p4, grid_wgs, s);
 }
 int MiMoRuntime::launch_ep4_combine_bf16(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
-    return fn_ep4_comb_bf16_launch_(&p, grid_wgs, s);
+    if (tp_size_ == 8) return fn_ep4_comb_bf16_launch_(&p, grid_wgs, s);
+    auto p4 = pack_ep_tp4(p);
+    return fn_ep4_comb_bf16_launch_(&p4, grid_wgs, s);
 }
 int MiMoRuntime::launch_ep4_combine_fp8(const Ep4Params& p, int grid_wgs, hipStream_t s) const {
-    return fn_ep4_comb_fp8_launch_(&p, grid_wgs, s);
+    if (tp_size_ == 8) return fn_ep4_comb_fp8_launch_(&p, grid_wgs, s);
+    auto p4 = pack_ep_tp4(p);
+    return fn_ep4_comb_fp8_launch_(&p4, grid_wgs, s);
 }
 int MiMoRuntime::launch_ep4_dispatch_fp8_eo(const Ep4FusedParams& p, int grid_wgs, hipStream_t s) const {
-    return fn_ep4_disp_fp8_eo_launch_(&p, grid_wgs, s);
+    if (tp_size_ == 8) return fn_ep4_disp_fp8_eo_launch_(&p, grid_wgs, s);
+    auto p4 = pack_ep_fused_tp4(p);
+    return fn_ep4_disp_fp8_eo_launch_(&p4, grid_wgs, s);
 }
 int MiMoRuntime::launch_ep4_combine_f16_fp8(const Ep4FusedParams& p, int grid_wgs, hipStream_t s) const {
-    return fn_ep4_comb_f16_fp8_launch_(&p, grid_wgs, s);
+    if (tp_size_ == 8) return fn_ep4_comb_f16_fp8_launch_(&p, grid_wgs, s);
+    auto p4 = pack_ep_fused_tp4(p);
+    return fn_ep4_comb_f16_fp8_launch_(&p4, grid_wgs, s);
 }
 int MiMoRuntime::launch_prefill_ar(const PrefillArParams& p, hipStream_t s) const {
-    return fn_pfar_launch_(&p, s);
+    if (tp_size_ == 8) return fn_pfar_launch_(&p, s);
+    auto p4 = pack_ipc0_tp4<PrefillArParams4>(p);
+    return fn_pfar_launch_(&p4, s);
 }
 int MiMoRuntime::launch_rope_kv(
     const void* qkv, const void* positions, const void* cos_sin_cache, const void* locations,
@@ -465,7 +629,7 @@ int MiMoRuntime::launch_fmha_v3_causal_group(
     const int32_t* cu_seqlens_q, const int32_t* cu_seqlens_k,
     int bs, int max_seqlen_q, int max_seqlen_k, int nq, int nkv,
     float sm_scale, hipStream_t s) const {
-    if (!fmha_v3_ready_ || gpu < 0 || gpu >= 4 || !fmha_v3_fn_[gpu]) return -1;
+    if (!fmha_v3_ready_ || gpu < 0 || gpu >= tp_size_ || !fmha_v3_fn_[gpu]) return -1;
     constexpr uint32_t DQ = 192, DV = 128, TS_QO = 128;
     FmhaV3GroupArgs a{};
     a.ptr_o = out; a.ptr_q = q; a.ptr_k = k; a.ptr_v = v;

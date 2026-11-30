@@ -930,10 +930,20 @@ __global__ void sum4_bf16_kernel(uint16_t* a, const uint16_t* b, const uint16_t*
     }
 }
 
-struct KvPeerPtrs {
-    const uint16_t* p[4];
-};
+__global__ void sum_n_bf16_kernel(uint16_t* a, const uint16_t* peers_flat, int n_peers, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float acc = bf16_to_f32(a[i]);
+        for (int p = 0; p < n_peers; ++p) {
+            acc += bf16_to_f32(peers_flat[static_cast<size_t>(p) * n + i]);
+        }
+        a[i] = f32_to_bf16(acc);
+    }
+}
 
+struct KvPeerPtrs {
+    const uint16_t* p[8];
+};
 __device__ __forceinline__ uint16_t fp8_fnuz_to_bf16_u16(uint8_t b) {
     if (b == 0 || b == 0x80) return 0;
     const uint32_t sign = (static_cast<uint32_t>(b) >> 7) & 1u;
@@ -983,59 +993,59 @@ __device__ __forceinline__ uint8_t bf16_u16_to_fp8_fnuz(uint16_t h) {
     return static_cast<uint8_t>((sign << 7) | (static_cast<uint32_t>(e_fnuz) << 3) | m);
 }
 
-__global__ void gather_kv_tp4_to_dp4_kernel(
-    KvPeerPtrs peers, uint16_t* __restrict__ dst_dp4,
+__global__ void gather_kv_tp_to_dp_kernel(
+    KvPeerPtrs peers, int num_peers, uint16_t* __restrict__ dst_dp,
     const int32_t* __restrict__ dst_slots, const int32_t* __restrict__ src_slots,
-    int count, int nkv_tp4, int head_dim, int src_is_fp8) {
+    int count, int nkv_per_peer, int head_dim, int src_is_fp8) {
     const int idx = blockIdx.x;
     if (idx >= count) return;
     const int32_t dsl = dst_slots[idx];
     const int32_t ssl = src_slots ? src_slots[idx] : dsl;
     if (dsl < 0 || ssl < 0) return;
-    const size_t tp4_elems = static_cast<size_t>(nkv_tp4) * head_dim;
-    const size_t dp4_elems = 4ULL * tp4_elems;
-    uint16_t* dst = dst_dp4 + static_cast<size_t>(dsl) * dp4_elems;
+    const size_t tp_elems = static_cast<size_t>(nkv_per_peer) * head_dim;
+    const size_t dp_elems = static_cast<size_t>(num_peers) * tp_elems;
+    uint16_t* dst = dst_dp + static_cast<size_t>(dsl) * dp_elems;
     if (!src_is_fp8) {
-        for (int r = 0; r < 4; ++r) {
-            const uint16_t* src = peers.p[r] + static_cast<size_t>(ssl) * tp4_elems;
-            uint16_t* dr = dst + static_cast<size_t>(r) * tp4_elems;
-            const size_t n_vec = tp4_elems >> 3;
+        for (int r = 0; r < num_peers; ++r) {
+            const uint16_t* src = peers.p[r] + static_cast<size_t>(ssl) * tp_elems;
+            uint16_t* dr = dst + static_cast<size_t>(r) * tp_elems;
+            const size_t n_vec = tp_elems >> 3;
             for (size_t v = threadIdx.x; v < n_vec; v += blockDim.x) {
                 reinterpret_cast<uint4*>(dr)[v] = reinterpret_cast<const uint4*>(src)[v];
             }
         }
     } else {
-        for (int r = 0; r < 4; ++r) {
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(peers.p[r]) + static_cast<size_t>(ssl) * tp4_elems;
-            uint16_t* dr = dst + static_cast<size_t>(r) * tp4_elems;
-            for (size_t i = threadIdx.x; i < tp4_elems; i += blockDim.x) {
+        for (int r = 0; r < num_peers; ++r) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(peers.p[r]) + static_cast<size_t>(ssl) * tp_elems;
+            uint16_t* dr = dst + static_cast<size_t>(r) * tp_elems;
+            for (size_t i = threadIdx.x; i < tp_elems; i += blockDim.x) {
                 dr[i] = fp8_fnuz_to_bf16_u16(src[i]);
             }
         }
     }
 }
 
-__global__ void scatter_kv_dp4_to_tp4_kernel(
-    const uint16_t* __restrict__ src_dp4, uint16_t* __restrict__ dst_tp4,
+__global__ void scatter_kv_dp_to_tp_kernel(
+    const uint16_t* __restrict__ src_dp, uint16_t* __restrict__ dst_tp,
     const int32_t* __restrict__ src_slots, const int32_t* __restrict__ dst_slots,
-    int count, int dst_rank, int nkv_tp4, int head_dim, int dst_is_fp8) {
+    int count, int num_slices, int src_slice_idx, int nkv_dst, int head_dim, int dst_is_fp8) {
     const int idx = blockIdx.x;
     if (idx >= count) return;
     const int32_t ssl = src_slots[idx];
     const int32_t dsl = dst_slots ? dst_slots[idx] : ssl;
     if (ssl < 0 || dsl < 0) return;
-    const size_t tp4_elems = static_cast<size_t>(nkv_tp4) * head_dim;
-    const size_t dp4_elems = 4ULL * tp4_elems;
-    const uint16_t* src = src_dp4 + static_cast<size_t>(ssl) * dp4_elems + static_cast<size_t>(dst_rank) * tp4_elems;
+    const size_t tp_elems = static_cast<size_t>(nkv_dst) * head_dim;
+    const size_t dp_elems = static_cast<size_t>(num_slices) * tp_elems;
+    const uint16_t* src = src_dp + static_cast<size_t>(ssl) * dp_elems + static_cast<size_t>(src_slice_idx) * tp_elems;
     if (!dst_is_fp8) {
-        uint16_t* dst = dst_tp4 + static_cast<size_t>(dsl) * tp4_elems;
-        const size_t n_vec = tp4_elems >> 3;
+        uint16_t* dst = dst_tp + static_cast<size_t>(dsl) * tp_elems;
+        const size_t n_vec = tp_elems >> 3;
         for (size_t v = threadIdx.x; v < n_vec; v += blockDim.x) {
             reinterpret_cast<uint4*>(dst)[v] = reinterpret_cast<const uint4*>(src)[v];
         }
     } else {
-        uint8_t* dst = reinterpret_cast<uint8_t*>(dst_tp4) + static_cast<size_t>(dsl) * tp4_elems;
-        for (size_t i = threadIdx.x; i < tp4_elems; i += blockDim.x) {
+        uint8_t* dst = reinterpret_cast<uint8_t*>(dst_tp) + static_cast<size_t>(dsl) * tp_elems;
+        for (size_t i = threadIdx.x; i < tp_elems; i += blockDim.x) {
             dst[i] = bf16_u16_to_fp8_fnuz(src[i]);
         }
     }
@@ -1256,43 +1266,69 @@ void rvq_encode_step(float* residual, const float* codebook, int32_t* out_codes,
     hipLaunchKernelGGL(rvq_encode_kernel, dim3(T), dim3(256), 0, stream, residual, codebook, out_codes, T, dim, bins);
 }
 
-void tp4_p2p_allreduce_bf16(uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]) {
+void tp_p2p_allreduce_bf16(
+    uint16_t* const* ptrs, int tp_size, uint16_t* scratch_g0, size_t num_elems, const hipStream_t* streams) {
+    if (tp_size <= 1 || num_elems == 0) return;
     size_t bytes = num_elems * sizeof(uint16_t);
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < tp_size; ++r) {
         (void)hipSetDevice(r);
         (void)hipStreamSynchronize(streams[r]);
     }
     (void)hipSetDevice(0);
-    // Copy ranks 1,2,3 into GPU0 contiguous scratch [3, num_elems] via xGMI P2P
-    for (int r = 1; r < 4; ++r) {
-        (void)hipMemcpyPeerAsync(scratch_g0 + (r - 1) * num_elems, 0, ptrs[r], r, bytes, streams[0]);
+    for (int r = 1; r < tp_size; ++r) {
+        (void)hipMemcpyPeerAsync(scratch_g0 + static_cast<size_t>(r - 1) * num_elems, 0, ptrs[r], r, bytes, streams[0]);
     }
-    hipLaunchKernelGGL(
-        sum4_bf16_kernel, dim3(static_cast<uint32_t>((num_elems + 255) / 256)), dim3(256), 0, streams[0],
-        ptrs[0], scratch_g0, scratch_g0 + num_elems, scratch_g0 + 2 * num_elems, num_elems);
-    for (int r = 1; r < 4; ++r) {
+    if (tp_size == 4) {
+        hipLaunchKernelGGL(
+            sum4_bf16_kernel, dim3(static_cast<uint32_t>((num_elems + 255) / 256)), dim3(256), 0, streams[0],
+            ptrs[0], scratch_g0, scratch_g0 + num_elems, scratch_g0 + 2 * num_elems, num_elems);
+    } else {
+        hipLaunchKernelGGL(
+            sum_n_bf16_kernel, dim3(static_cast<uint32_t>((num_elems + 255) / 256)), dim3(256), 0, streams[0],
+            ptrs[0], scratch_g0, tp_size - 1, num_elems);
+    }
+    for (int r = 1; r < tp_size; ++r) {
         (void)hipMemcpyPeerAsync(ptrs[r], r, ptrs[0], 0, bytes, streams[0]);
     }
     (void)hipStreamSynchronize(streams[0]);
+}
+
+void tp4_p2p_allreduce_bf16(uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]) {
+    tp_p2p_allreduce_bf16(ptrs, 4, scratch_g0, num_elems, streams);
+}
+
+void gather_kv_tp_to_dp_bf16(
+    const uint16_t* const* src_peers, int num_peers, uint16_t* dst_dp,
+    const int32_t* slots, int count, int nkv_per_peer, int head_dim, hipStream_t stream,
+    const int32_t* src_slots, bool src_is_fp8) {
+    if (count <= 0 || num_peers <= 0 || num_peers > 8) return;
+    KvPeerPtrs p{};
+    for (int r = 0; r < num_peers; ++r) p.p[r] = src_peers[r];
+    hipLaunchKernelGGL(gather_kv_tp_to_dp_kernel, dim3(count), dim3(128), 0, stream,
+                       p, num_peers, dst_dp, slots, src_slots, count, nkv_per_peer, head_dim, src_is_fp8 ? 1 : 0);
 }
 
 void gather_kv_tp4_to_dp4_bf16(
     const uint16_t* const src_peers[4], uint16_t* dst_dp4,
     const int32_t* slots, int count, int nkv_tp4, int head_dim, hipStream_t stream,
     const int32_t* src_slots, bool src_is_fp8) {
-    if (count <= 0) return;
-    KvPeerPtrs p{{src_peers[0], src_peers[1], src_peers[2], src_peers[3]}};
-    hipLaunchKernelGGL(gather_kv_tp4_to_dp4_kernel, dim3(count), dim3(128), 0, stream,
-                       p, dst_dp4, slots, src_slots, count, nkv_tp4, head_dim, src_is_fp8 ? 1 : 0);
+    gather_kv_tp_to_dp_bf16(src_peers, 4, dst_dp4, slots, count, nkv_tp4, head_dim, stream, src_slots, src_is_fp8);
+}
+
+void scatter_kv_dp_to_tp_bf16(
+    const uint16_t* src_dp, uint16_t* dst_tp,
+    const int32_t* slots, int count, int num_slices, int src_slice_idx, int nkv_dst, int head_dim, hipStream_t stream,
+    const int32_t* dst_slots, bool dst_is_fp8) {
+    if (count <= 0 || num_slices <= 0) return;
+    hipLaunchKernelGGL(scatter_kv_dp_to_tp_kernel, dim3(count), dim3(128), 0, stream,
+                       src_dp, dst_tp, slots, dst_slots, count, num_slices, src_slice_idx, nkv_dst, head_dim, dst_is_fp8 ? 1 : 0);
 }
 
 void scatter_kv_dp4_to_tp4_bf16(
     const uint16_t* src_dp4, uint16_t* dst_tp4,
     const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream,
     const int32_t* dst_slots, bool dst_is_fp8) {
-    if (count <= 0) return;
-    hipLaunchKernelGGL(scatter_kv_dp4_to_tp4_kernel, dim3(count), dim3(128), 0, stream,
-                       src_dp4, dst_tp4, slots, dst_slots, count, dst_rank, nkv_tp4, head_dim, dst_is_fp8 ? 1 : 0);
+    scatter_kv_dp_to_tp_bf16(src_dp4, dst_tp4, slots, count, 4, dst_rank, nkv_tp4, head_dim, stream, dst_slots, dst_is_fp8);
 }
 // ---------------------------------------------------------------------------
 // Fast FP8 E4M3FNUZ Dynamic Per-Token Quant & Block-128 -> Per-Row Requant
@@ -1501,6 +1537,48 @@ __global__ void __launch_bounds__(256, 4) rmsnorm_to_fp8_fnuz_4096_kernel(
     }
     pk = make_uint4(q[0], q[1], q[2], q[3]);
     *reinterpret_cast<uint4*>(out_fp8 + base) = pk;
+}
+
+__global__ void __launch_bounds__(256, 4) silu_mul_to_fp8_fnuz_2048_kernel(
+    const uint16_t* __restrict__ gu, uint8_t* __restrict__ out_fp8, float* __restrict__ scale, int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const size_t g_base = static_cast<size_t>(m) * 4096 + static_cast<size_t>(tid) * 8;
+    const uint4 g0 = *reinterpret_cast<const uint4*>(gu + g_base);
+    const uint4 u0 = *reinterpret_cast<const uint4*>(gu + g_base + 2048);
+    const uint32_t gs[4] = {g0.x, g0.y, g0.z, g0.w};
+    const uint32_t us[4] = {u0.x, u0.y, u0.z, u0.w};
+    float v[8];
+    float am = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float ga = bf16_to_f32(gs[i] & 0xffffu);
+        float gb = bf16_to_f32(gs[i] >> 16);
+        float ua = bf16_to_f32(us[i] & 0xffffu);
+        float ub = bf16_to_f32(us[i] >> 16);
+        float ya = (ga * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(ga * 1.44269504088896340736f)))) * ua;
+        float yb = (gb * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-(gb * 1.44269504088896340736f)))) * ub;
+        v[2 * i] = ya;
+        v[2 * i + 1] = yb;
+        am = fmaxf(am, fmaxf(fabsf(ya), fabsf(yb)));
+    }
+    am = wave_max(am);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) sm[tid >> 6] = am;
+    __syncthreads();
+    const float tot_am = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    const float am_s = fmaxf(tot_am, 1e-10f);
+    const float inv = 240.0f / am_s;
+    if (tid == 0) scale[m] = am_s * (1.0f / 240.0f);
+    uint32_t q[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i] * inv, v[4 * i + 1] * inv, 0, false);
+        q[i] = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * i + 2] * inv, v[4 * i + 3] * inv, lo, true);
+    }
+    *reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(m) * 2048 + static_cast<size_t>(tid) * 8) =
+        make_uint2(q[0], q[1]);
 }
 
 __global__ void __launch_bounds__(256, 4) silu_mul_to_fp8_fnuz_4096_kernel(
@@ -2131,6 +2209,11 @@ void rmsnorm_to_fp8_fnuz(
 void silu_mul_to_fp8_fnuz(
     const uint16_t* gate_up_bf16, uint8_t* out_fp8, float* scale_f32, int M, int inter, hipStream_t stream) {
     if (M <= 0 || inter <= 0) return;
+    if (inter == 2048) {
+        hipLaunchKernelGGL(silu_mul_to_fp8_fnuz_2048_kernel, dim3(M), dim3(256), 0, stream,
+                           gate_up_bf16, out_fp8, scale_f32, M);
+        return;
+    }
     if (inter == 4096) {
         hipLaunchKernelGGL(silu_mul_to_fp8_fnuz_4096_kernel, dim3(M), dim3(256), 0, stream,
                            gate_up_bf16, out_fp8, scale_f32, M);
@@ -2141,7 +2224,7 @@ void silu_mul_to_fp8_fnuz(
                            gate_up_bf16, out_fp8, scale_f32, M);
         return;
     }
-    throw std::runtime_error("silu_mul_to_fp8_fnuz only supports inter=4096 or 16384");
+    throw std::runtime_error("silu_mul_to_fp8_fnuz only supports inter=2048, 4096, or 16384");
 }
 
 void requant_fp8_blk128_to_per_row(
@@ -2253,9 +2336,12 @@ constexpr size_t BV_IDS_OFF = 2048ull;
 constexpr size_t BV_STATS_OFF = 4096ull;
 constexpr size_t BV_FLAG_OFF = 4224ull;
 constexpr size_t BV_RANK_STRIDE = static_cast<size_t>(BV_MAX_B) * BV_SLOT_BYTES;
-constexpr size_t BV_BANK_BYTES = 4ull * BV_RANK_STRIDE;
-constexpr size_t BV_IPC_TOTAL_BYTES = 2ull * BV_BANK_BYTES;
-
+struct BvIpcPtrs {
+    uint8_t* p[8];
+};
+__host__ __device__ __forceinline__ size_t bv_bank_bytes(int tp) {
+    return static_cast<size_t>(tp) * BV_RANK_STRIDE;
+}
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t bv_rsrc(const void* p) {
     const unsigned long long a = reinterpret_cast<unsigned long long>(p);
     const unsigned lo = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(a));
@@ -2312,28 +2398,26 @@ __device__ __forceinline__ bool bv_cand_better(float va, int32_t ida, float vb, 
 // Device helper: 256-thread collaborative merge + exact top_k/min_p/top_p + Philox4x32 rejection sampling
 // for ONE row `j` of request `b` using preloaded 4-shard top-64 arrays in LDS or global memory.
 // sm_v[512], sm_id[512], sm_p[258], sm_wsum[4] are shared across the 256 threads.
+template <int NUM_RANKS = 4>
 __device__ void bv_sample_row_256t(
     int tid,
-    const float* vals_4x64,     // [4 * 64]
-    const int32_t* ids_4x64,    // [4 * 64]
-    const float* stats_4x4,     // [4 * 4]
+    const float* vals_nx64,     // [NUM_RANKS * 64]
+    const int32_t* ids_nx64,    // [NUM_RANKS * 64]
+    const float* stats_nx4,     // [NUM_RANKS * 4]
     const GpuSamplingParam& sp,
     int32_t dtok,
     bool do_reject,
     uint32_t rand_acc_u32,
     uint32_t rand_samp_u32,
-    float* sm_v,                // [512]
-    int32_t* sm_id,             // [512]
-    float* sm_p,                // [260]
+    float* sm_v,                // [NUM_RANKS * 128] (512 or 1024)
+    int32_t* sm_id,             // [NUM_RANKS * 128] (512 or 1024)
+    float* sm_p,                // [NUM_RANKS * 64 + 4] (260 or 516)
     int32_t* sm_out_tok,        // [1]
     int32_t* sm_out_acc) {      // [1]
-    // Load 256 candidates from 4 shards into sm_v[0..255], sm_id[0..255]
-    const float lv = vals_4x64[tid];
-    const int32_t lid = ids_4x64[tid];
-    sm_v[tid] = (lid >= 0) ? lv : -1e30f;
-    sm_id[tid] = lid;
-    sm_v[tid + 256] = -1e30f;
-    sm_id[tid + 256] = -1;
+    constexpr int N_IN = NUM_RANKS * 64;      // 256 (TP4) or 512 (TP8)
+    constexpr int N_SORT = NUM_RANKS * 128;   // 512 (TP4) or 1024 (TP8)
+    constexpr int PAIRS = N_SORT / 512;       // 1 (TP4) or 2 (TP8)
+
     __shared__ int sm_dtok_found;
     __shared__ float sm_gmax;
     __shared__ float sm_total_z;
@@ -2341,27 +2425,36 @@ __device__ void bv_sample_row_256t(
     if (tid == 0) sm_dtok_found = 0;
     __syncthreads();
 
-    if (do_reject && dtok >= 0 && lid == dtok) {
-        atomicExch(&sm_dtok_found, 1);
+#pragma unroll
+    for (int p = 0; p < PAIRS; ++p) {
+        const int idx = tid + p * 256;
+        const float lv = vals_nx64[idx];
+        const int32_t lid = ids_nx64[idx];
+        sm_v[idx] = (lid >= 0) ? lv : -1e30f;
+        sm_id[idx] = lid;
+        sm_v[idx + N_IN] = -1e30f;
+        sm_id[idx + N_IN] = -1;
+        if (do_reject && dtok >= 0 && lid == dtok) {
+            atomicExch(&sm_dtok_found, 1);
+        }
     }
     __syncthreads();
 
     if (tid == 0) {
         float gmax = -1e30f;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            gmax = fmaxf(gmax, stats_4x4[r * 4 + 0]);
+        for (int r = 0; r < NUM_RANKS; ++r) {
+            gmax = fmaxf(gmax, stats_nx4[r * 4 + 0]);
         }
         sm_gmax = gmax;
 
         if ((sp.flags & 1u) != 0u) {
-            // Per-request greedy inside a mixed stochastic batch
             float bv = -1e30f;
             int32_t bi = 0;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const float v = vals_4x64[r * 64];
-                const int32_t id = ids_4x64[r * 64];
+            for (int r = 0; r < NUM_RANKS; ++r) {
+                const float v = vals_nx64[r * 64];
+                const int32_t id = ids_nx64[r * 64];
                 if (id >= 0 && (v > bv || (v == bv && id < bi))) {
                     bv = v;
                     bi = id;
@@ -2374,71 +2467,81 @@ __device__ void bv_sample_row_256t(
             float dtok_val = -1e30f;
             bool has_dtok_val = false;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const float rm = stats_4x4[r * 4 + 0];
-                const float rs = stats_4x4[r * 4 + 1];
+            for (int r = 0; r < NUM_RANKS; ++r) {
+                const float rm = stats_nx4[r * 4 + 0];
+                const float rs = stats_nx4[r * 4 + 1];
                 if (rs > 0.0f && rm > -1e29f) {
                     total_z += static_cast<double>(rs) * exp(static_cast<double>(rm - gmax));
                 }
-                if (stats_4x4[r * 4 + 3] > 0.5f) {
-                    dtok_val = stats_4x4[r * 4 + 2];
+                if (stats_nx4[r * 4 + 3] > 0.5f) {
+                    dtok_val = stats_nx4[r * 4 + 2];
                     has_dtok_val = true;
                 }
             }
             sm_total_z = static_cast<float>(total_z);
             if (do_reject && dtok >= 0 && has_dtok_val && sm_dtok_found == 0) {
-                sm_v[256] = dtok_val;
-                sm_id[256] = dtok;
+                sm_v[N_IN] = dtok_val;
+                sm_id[N_IN] = dtok;
             }
         }
     }
     __syncthreads();
     if ((sp.flags & 1u) != 0u) return;
 
-    // 512-element bitonic sort (256 threads = 1 compare-exchange pair per thread per stage!)
-    for (int k = 2; k <= 512; k <<= 1) {
+    // N_SORT-element bitonic sort (256 threads x PAIRS compare-exchange pairs per stage)
+    for (int k = 2; k <= N_SORT; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
-            const int blk = tid / j;
-            const int rem = tid - blk * j;
-            const int i = blk * (j << 1) + rem;
-            const int ixj = i + j;
-            const bool desc = ((i & k) == 0);
-            const float vi = sm_v[i];
-            const int32_t idi = sm_id[i];
-            const float vj = sm_v[ixj];
-            const int32_t idj = sm_id[ixj];
-            const bool swap = desc ? bv_cand_better(vj, idj, vi, idi) : bv_cand_better(vi, idi, vj, idj);
-            if (swap) {
-                sm_v[i] = vj;
-                sm_id[i] = idj;
-                sm_v[ixj] = vi;
-                sm_id[ixj] = idi;
+#pragma unroll
+            for (int p = 0; p < PAIRS; ++p) {
+                const int t = tid + p * 256;
+                const int blk = t / j;
+                const int rem = t - blk * j;
+                const int i = blk * (j << 1) + rem;
+                const int ixj = i + j;
+                const bool desc = ((i & k) == 0);
+                const float vi = sm_v[i];
+                const int32_t idi = sm_id[i];
+                const float vj = sm_v[ixj];
+                const int32_t idj = sm_id[ixj];
+                const bool swap = desc ? bv_cand_better(vj, idj, vi, idi) : bv_cand_better(vi, idi, vj, idj);
+                if (swap) {
+                    sm_v[i] = vj;
+                    sm_id[i] = idj;
+                    sm_v[ixj] = vi;
+                    sm_id[ixj] = idi;
+                }
             }
             __syncthreads();
         }
     }
 
-    // Count valid candidates (max 257) and compute exp(v - gmax) in parallel
+    // Count valid candidates (max N_IN + 1) and compute exp(v - gmax) in parallel
     const float gmax = sm_gmax;
-    int my_valid = (sm_id[tid] >= 0) ? 1 : 0;
-    float my_w = (my_valid && (sp.top_k <= 0 || tid < sp.top_k)) ? __expf(sm_v[tid] - gmax) : 0.0f;
-    sm_p[tid] = my_w;
-    float ws = wave_sum(my_w);
+    float my_w_sum = 0.0f;
+#pragma unroll
+    for (int p = 0; p < PAIRS; ++p) {
+        const int idx = tid + p * 256;
+        const int valid = (sm_id[idx] >= 0) ? 1 : 0;
+        const float w = (valid && (sp.top_k <= 0 || idx < sp.top_k)) ? __expf(sm_v[idx] - gmax) : 0.0f;
+        sm_p[idx] = w;
+        my_w_sum += w;
+    }
+    float ws = wave_sum(my_w_sum);
     if ((tid & 63) == 0) sm_red[tid >> 6] = ws;
     __syncthreads();
 
     if (tid == 0) {
         int nc = 0;
-        while (nc < 257 && sm_id[nc] >= 0) ++nc;
+        while (nc < (N_IN + 1) && sm_id[nc] >= 0) ++nc;
         if (nc == 0) {
             *sm_out_tok = 0;
             *sm_out_acc = 0;
         } else {
             float top_z = sm_red[0] + sm_red[1] + sm_red[2] + sm_red[3];
-            if (nc == 257 && (sp.top_k <= 0 || 256 < sp.top_k)) {
-                float p256 = __expf(sm_v[256] - gmax);
-                sm_p[256] = p256;
-                top_z += p256;
+            if (nc == (N_IN + 1) && (sp.top_k <= 0 || N_IN < sp.top_k)) {
+                float p_last = __expf(sm_v[N_IN] - gmax);
+                sm_p[N_IN] = p_last;
+                top_z += p_last;
             }
             const int k_lim = (sp.top_k > 0 && sp.top_k < nc) ? sp.top_k : nc;
             const float denom = (sp.top_k > 0 && sp.top_k < nc) ? top_z : fmaxf(sm_total_z, top_z);
@@ -2676,8 +2779,9 @@ __global__ void batch_copy_verify_kv_slots_kernel(
         }
     }
 }
-__global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
-    uint8_t* ipc0, uint8_t* ipc1, uint8_t* ipc2, uint8_t* ipc3,
+template <int TP>
+__global__ void __launch_bounds__(256, 2) tp_verify_reject_advance_kernel(
+    BvIpcPtrs ipcs_arg,
     uint32_t* __restrict__ ctl,
     int rank,
     int B_pad,
@@ -2714,22 +2818,23 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
     const int Kb = max(0, wb - 1);
     const int K = W - 1;
     const bool need_xgmi = (head_mode == 2) || (head_mode == 1 && (B_pad * W) > 64);
-    uint8_t* ipcs[4] = {ipc0, ipc1, ipc2, ipc3};
+    uint8_t* ipcs[TP];
+#pragma unroll
+    for (int p = 0; p < TP; ++p) ipcs[p] = ipcs_arg.p[p];
     unsigned ep = 0u;
     size_t bank_off = 0ull;
     if (need_xgmi) {
         ep = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bv_ld1(bv_rsrc(ctl), 0, BV_A_SC1)));
-        bank_off = static_cast<size_t>(ep & 1u) * BV_BANK_BYTES;
+        bank_off = static_cast<size_t>(ep & 1u) * bv_bank_bytes(TP);
         const size_t my_slot_off = bank_off + static_cast<size_t>(rank) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
 
         if (head_mode == 1) {
-            // Greedy M_pad > 64: push wb argmax (val, id) to all 3 peers
             if (tid < wb) {
                 const int row = qo_b + tid;
                 const int v_bits = __float_as_int(argmax_vals[row]);
                 const int id_bits = argmax_ids[row];
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
+                for (int p = 0; p < TP; ++p) {
                     if (p == rank) continue;
                     const auto r_dst = bv_rsrc(ipcs[p] + my_slot_off);
                     bv_st1(v_bits, r_dst, tid * 4, BV_A_SYS);
@@ -2737,7 +2842,6 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
                 }
             }
         } else {
-            // Stochastic: push wb*64 vals, wb*64 ids, wb*4 stats to all 3 peers (wb <= 8 -> wb*16 <= 128 v4i)
             const v4i* src_v = reinterpret_cast<const v4i*>(stoch_top_vals + static_cast<size_t>(qo_b) * 64);
             const v4i* src_i = reinterpret_cast<const v4i*>(stoch_top_ids + static_cast<size_t>(qo_b) * 64);
             const v4i* src_s = reinterpret_cast<const v4i*>(stoch_stats + static_cast<size_t>(qo_b) * 4);
@@ -2751,7 +2855,7 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
                 vs = src_s[tid];
             }
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            for (int p = 0; p < TP; ++p) {
                 if (p == rank) continue;
                 const auto r_dst = bv_rsrc(ipcs[p] + my_slot_off);
                 if (tid < n_v4) {
@@ -2767,16 +2871,15 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         __syncthreads();
         if (tid == 0) {
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            for (int p = 0; p < TP; ++p) {
                 if (p == rank) continue;
                 const auto r_dst = bv_rsrc(ipcs[p] + my_slot_off);
                 bv_st1(static_cast<int>(ep), r_dst, static_cast<int>(BV_FLAG_OFF), BV_A_SYS);
             }
         }
-        // Poll all 3 peers' flags in our local IPC bank using a single uniform descriptor + lane-varying voffset
         {
             const auto r_loc_bank = bv_rsrc(ipcs[rank] + bank_off);
-            if (tid < 4 && tid != rank) {
+            if (tid < TP && tid != rank) {
                 const int foff = static_cast<int>(static_cast<size_t>(tid) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES + BV_FLAG_OFF);
                 unsigned f = static_cast<unsigned>(bv_ld1(r_loc_bank, foff, BV_A_SYS));
                 for (int spin = 0; f != ep && spin < (1 << 24); ++spin) {
@@ -2788,7 +2891,6 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         }
         __syncthreads();
     }
-
     if (b == 0 && dyn_q_offsets != nullptr) {
         // Mask out trailing compacted rows [dyn_q_offsets[B_pad] .. B_pad*W) so dflash_ctx_kv_scatter skips them!
         const int tail_beg = dyn_q_offsets[B_pad];
@@ -2819,7 +2921,7 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
                 for (int j = 0; j < wb; ++j) {
                     float bv = argmax_vals[qo_b + j];
                     int32_t bi = argmax_ids[qo_b + j];
-                    for (int src = 0; src < 4; ++src) {
+                    for (int src = 0; src < TP; ++src) {
                         if (src == rank) continue;
                         const size_t soff = bank_off + static_cast<size_t>(src) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
                         const auto r_src = bv_rsrc(ipcs[rank] + soff);
@@ -2873,13 +2975,13 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
             }
         }
     } else {
-        // Stochastic TP4 Top-64 + Exact LSE + Philox4x32 Rejection Sampling
-        __shared__ float sm_v[512];
-        __shared__ int32_t sm_id[512];
-        __shared__ float sm_p[260];
-        __shared__ float sm_row_vals[256];
-        __shared__ int32_t sm_row_ids[256];
-        __shared__ float sm_row_stats[16];
+        // Stochastic TP4/TP8 Top-64 + Exact LSE + Philox4x32 Rejection Sampling
+        __shared__ float sm_v[TP * 128];
+        __shared__ int32_t sm_id[TP * 128];
+        __shared__ float sm_p[TP * 64 + 4];
+        __shared__ float sm_row_vals[TP * 64];
+        __shared__ int32_t sm_row_ids[TP * 64];
+        __shared__ float sm_row_stats[TP * 4];
         __shared__ int32_t sm_tok;
         __shared__ int32_t sm_acc;
         __shared__ int32_t sm_chain[8];
@@ -2891,21 +2993,26 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
         __syncthreads();
 
         auto load_row_to_lds = [&](int j) {
-            const int r_src = tid >> 6;   // 0..3
-            const int k_loc = tid & 63;   // 0..63
-            if (r_src == rank) {
-                sm_row_vals[tid] = stoch_top_vals[(static_cast<size_t>(qo_b) + j) * 64 + k_loc];
-                sm_row_ids[tid] = stoch_top_ids[(static_cast<size_t>(qo_b) + j) * 64 + k_loc];
-                if (k_loc < 4) {
-                    sm_row_stats[r_src * 4 + k_loc] = stoch_stats[(static_cast<size_t>(qo_b) + j) * 4 + k_loc];
-                }
-            } else {
-                const size_t soff = bank_off + static_cast<size_t>(r_src) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
-                const auto r_loc = bv_rsrc(ipcs[rank] + soff);
-                sm_row_vals[tid] = __int_as_float(bv_ld1(r_loc, static_cast<int>(BV_VALS_OFF) + (j * 64 + k_loc) * 4, BV_A_SYS));
-                sm_row_ids[tid] = bv_ld1(r_loc, static_cast<int>(BV_IDS_OFF) + (j * 64 + k_loc) * 4, BV_A_SYS);
-                if (k_loc < 4) {
-                    sm_row_stats[r_src * 4 + k_loc] = __int_as_float(bv_ld1(r_loc, static_cast<int>(BV_STATS_OFF) + (j * 4 + k_loc) * 4, BV_A_SYS));
+            constexpr int CHUNKS = TP / 4;  // 1 (TP4) or 2 (TP8)
+#pragma unroll
+            for (int c = 0; c < CHUNKS; ++c) {
+                const int idx = tid + c * 256;
+                const int r_src = idx >> 6;   // 0..TP-1
+                const int k_loc = idx & 63;   // 0..63
+                if (r_src == rank) {
+                    sm_row_vals[idx] = stoch_top_vals[(static_cast<size_t>(qo_b) + j) * 64 + k_loc];
+                    sm_row_ids[idx] = stoch_top_ids[(static_cast<size_t>(qo_b) + j) * 64 + k_loc];
+                    if (k_loc < 4) {
+                        sm_row_stats[r_src * 4 + k_loc] = stoch_stats[(static_cast<size_t>(qo_b) + j) * 4 + k_loc];
+                    }
+                } else {
+                    const size_t soff = bank_off + static_cast<size_t>(r_src) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
+                    const auto r_loc = bv_rsrc(ipcs[rank] + soff);
+                    sm_row_vals[idx] = __int_as_float(bv_ld1(r_loc, static_cast<int>(BV_VALS_OFF) + (j * 64 + k_loc) * 4, BV_A_SYS));
+                    sm_row_ids[idx] = bv_ld1(r_loc, static_cast<int>(BV_IDS_OFF) + (j * 64 + k_loc) * 4, BV_A_SYS);
+                    if (k_loc < 4) {
+                        sm_row_stats[r_src * 4 + k_loc] = __int_as_float(bv_ld1(r_loc, static_cast<int>(BV_STATS_OFF) + (j * 4 + k_loc) * 4, BV_A_SYS));
+                    }
                 }
             }
             __syncthreads();
@@ -2918,8 +3025,8 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
             const uint4 r4 = bv_philox4x32_10(
                 make_uint4(sp.rng_ctr, static_cast<uint32_t>(j), static_cast<uint32_t>(b), 0u),
                 make_uint2(sp.rng_key0, sp.rng_key1));
-            bv_sample_row_256t(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, dtok, has_draft,
-                               r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
+            bv_sample_row_256t<TP>(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, dtok, has_draft,
+                                   r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
             if (tid == 0) {
                 sm_chain[sm_al++] = sm_tok;
             }
@@ -2934,8 +3041,8 @@ __global__ void __launch_bounds__(256, 2) tp4_verify_reject_advance_kernel(
             const uint4 r4 = bv_philox4x32_10(
                 make_uint4(sp.rng_ctr, static_cast<uint32_t>(Kb), static_cast<uint32_t>(b), 0u),
                 make_uint2(sp.rng_key0, sp.rng_key1));
-            bv_sample_row_256t(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, -1, false,
-                               r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
+            bv_sample_row_256t<TP>(tid, sm_row_vals, sm_row_ids, sm_row_stats, sp, -1, false,
+                                   r4.x, r4.y, sm_v, sm_id, sm_p, &sm_tok, &sm_acc);
             if (tid == 0) sm_chain[sm_al++] = sm_tok;
             __syncthreads();
         }
@@ -3050,8 +3157,9 @@ __global__ void batch_copy_draft_kv_slots_kernel(
     }
 }
 
-__global__ void tp4_draft_post_advance_kernel(
-    uint8_t* ipc0, uint8_t* ipc1, uint8_t* ipc2, uint8_t* ipc3,
+template <int TP>
+__global__ void tp_draft_post_advance_kernel(
+    BvIpcPtrs ipcs_arg,
     uint32_t* __restrict__ ctl,
     int rank,
     int B_pad,
@@ -3070,20 +3178,22 @@ __global__ void tp4_draft_post_advance_kernel(
     const int tid = threadIdx.x;
     const int active_b = *active_b_ptr;
     const int K = W - 1;
-    uint8_t* ipcs[4] = {ipc0, ipc1, ipc2, ipc3};
+    uint8_t* ipcs[TP];
+#pragma unroll
+    for (int p = 0; p < TP; ++p) ipcs[p] = ipcs_arg.p[p];
     unsigned ep = 0u;
     size_t bank_off = 0ull;
 
     if (!use_pre_reduced_i64) {
         ep = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bv_ld1(bv_rsrc(ctl), 0, BV_A_SC1)));
-        bank_off = static_cast<size_t>(ep & 1u) * BV_BANK_BYTES;
+        bank_off = static_cast<size_t>(ep & 1u) * bv_bank_bytes(TP);
         const size_t my_slot_off = bank_off + static_cast<size_t>(rank) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
         if (tid < K) {
             const int row = b * W + tid + 1;
             const int v_bits = __float_as_int(argmax_vals[row]);
             const int id_bits = argmax_ids[row];
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            for (int p = 0; p < TP; ++p) {
                 if (p == rank) continue;
                 const auto r_dst = bv_rsrc(ipcs[p] + my_slot_off);
                 bv_st1(v_bits, r_dst, tid * 4, BV_A_SYS);
@@ -3094,7 +3204,7 @@ __global__ void tp4_draft_post_advance_kernel(
         __syncthreads();
         if (tid == 0) {
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            for (int p = 0; p < TP; ++p) {
                 if (p == rank) continue;
                 const auto r_dst = bv_rsrc(ipcs[p] + my_slot_off);
                 bv_st1(static_cast<int>(ep), r_dst, static_cast<int>(BV_FLAG_OFF), BV_A_SYS);
@@ -3102,7 +3212,7 @@ __global__ void tp4_draft_post_advance_kernel(
         }
         {
             const auto r_loc_bank = bv_rsrc(ipcs[rank] + bank_off);
-            if (tid < 4 && tid != rank) {
+            if (tid < TP && tid != rank) {
                 const int foff = static_cast<int>(static_cast<size_t>(tid) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES + BV_FLAG_OFF);
                 unsigned f = static_cast<unsigned>(bv_ld1(r_loc_bank, foff, BV_A_SYS));
                 for (int spin = 0; f != ep && spin < (1 << 24); ++spin) {
@@ -3123,7 +3233,7 @@ __global__ void tp4_draft_post_advance_kernel(
             const int row = b * W + tid + 1;
             float bv = argmax_vals[row];
             int32_t bi = argmax_ids[row];
-            for (int src = 0; src < 4; ++src) {
+            for (int src = 0; src < TP; ++src) {
                 if (src == rank) continue;
                 const size_t soff = bank_off + static_cast<size_t>(src) * BV_RANK_STRIDE + static_cast<size_t>(b) * BV_SLOT_BYTES;
                 const auto r_src = bv_rsrc(ipcs[rank] + soff);
@@ -3512,18 +3622,20 @@ __global__ void accumulate_expert_affinity_kernel(
         }
     }
     __syncthreads();
+    const int ep_n = min(8, max(1, ep_size));
+    if (tid < ep_n) {
+        out_ep_hist[b * ep_n + tid] = static_cast<float>(sm_rcnt[tid]);
+    }
     if (tid < 4) {
-        out_ep_hist[b * 4 + tid] = static_cast<float>(sm_rcnt[tid]);
         out_hot_mask[b * 4 + tid] = static_cast<uint64_t>(sm_mask[tid]);
     }
 }
 
 }  // namespace
 
-size_t batch_verify_ipc_bytes() {
-    return BV_IPC_TOTAL_BYTES;
+size_t batch_verify_ipc_bytes(int tp) {
+    return 2ull * bv_bank_bytes(tp == 8 ? 8 : 4);
 }
-
 void batch_build_verify_inputs_gpu(
     const int32_t* req_to_token, int max_pos_stride,
     const int32_t* prefix_lens, const int32_t* cand_tokens,
@@ -3551,6 +3663,41 @@ void batch_build_verify_inputs_gpu(
         dyn_kv_offsets, dyn_swa_offsets, dyn_kv_slots, dyn_swa_slots);
 }
 
+void tp_verify_reject_advance_gpu(
+    uint8_t* const* ipc_ptrs, int tp,
+    uint32_t* ctl, int rank, int B_pad, int block_size, int head_mode,
+    const int32_t* active_b_ptr,
+    const int64_t* pred_ids_i64, const float* argmax_vals, const int32_t* argmax_ids,
+    const float* stoch_top_vals, const int32_t* stoch_top_ids, const float* stoch_stats,
+    const int32_t* req_to_token, int max_pos_stride,
+    int32_t* prefix_lens, int32_t* cand_tokens, GpuSamplingParam* sp,
+    int64_t* out_ctx_pos, int64_t* out_ctx_loc,
+    int64_t* out_df_pos, int64_t* out_df_loc, int32_t* out_df_loc_i32,
+    int32_t* out_df_sel_idx,
+    const int32_t* step_idx_ptr, int32_t* out_ring_acc_lens, int32_t* out_ring_tokens,
+    hipStream_t stream, const int32_t* dyn_q_offsets) {
+    if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
+    BvIpcPtrs ipcs{};
+    for (int i = 0; i < tp && i < 8; ++i) ipcs.p[i] = ipc_ptrs[i];
+    if (tp == 8) {
+        hipLaunchKernelGGL(
+            (tp_verify_reject_advance_kernel<8>), dim3(B_pad), dim3(256), 0, stream,
+            ipcs, ctl, rank, B_pad, block_size, head_mode, active_b_ptr,
+            pred_ids_i64, argmax_vals, argmax_ids, stoch_top_vals, stoch_top_ids, stoch_stats,
+            req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp,
+            out_ctx_pos, out_ctx_loc, out_df_pos, out_df_loc, out_df_loc_i32, out_df_sel_idx,
+            step_idx_ptr, out_ring_acc_lens, out_ring_tokens, dyn_q_offsets);
+    } else {
+        hipLaunchKernelGGL(
+            (tp_verify_reject_advance_kernel<4>), dim3(B_pad), dim3(256), 0, stream,
+            ipcs, ctl, rank, B_pad, block_size, head_mode, active_b_ptr,
+            pred_ids_i64, argmax_vals, argmax_ids, stoch_top_vals, stoch_top_ids, stoch_stats,
+            req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp,
+            out_ctx_pos, out_ctx_loc, out_df_pos, out_df_loc, out_df_loc_i32, out_df_sel_idx,
+            step_idx_ptr, out_ring_acc_lens, out_ring_tokens, dyn_q_offsets);
+    }
+}
+
 void tp4_verify_reject_advance_gpu(
     uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
     uint32_t* ctl, int rank, int B_pad, int block_size, int head_mode,
@@ -3564,17 +3711,14 @@ void tp4_verify_reject_advance_gpu(
     int32_t* out_df_sel_idx,
     const int32_t* step_idx_ptr, int32_t* out_ring_acc_lens, int32_t* out_ring_tokens,
     hipStream_t stream, const int32_t* dyn_q_offsets) {
-    if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
-    hipLaunchKernelGGL(
-        tp4_verify_reject_advance_kernel, dim3(B_pad), dim3(256), 0, stream,
-        ipc_0, ipc_1, ipc_2, ipc_3, ctl, rank, B_pad, block_size, head_mode, active_b_ptr,
-        pred_ids_i64, argmax_vals, argmax_ids,
-        stoch_top_vals, stoch_top_ids, stoch_stats,
+    uint8_t* ptrs[4] = {ipc_0, ipc_1, ipc_2, ipc_3};
+    tp_verify_reject_advance_gpu(
+        ptrs, 4, ctl, rank, B_pad, block_size, head_mode, active_b_ptr,
+        pred_ids_i64, argmax_vals, argmax_ids, stoch_top_vals, stoch_top_ids, stoch_stats,
         req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp,
         out_ctx_pos, out_ctx_loc, out_df_pos, out_df_loc, out_df_loc_i32, out_df_sel_idx,
-        step_idx_ptr, out_ring_acc_lens, out_ring_tokens, dyn_q_offsets);
+        step_idx_ptr, out_ring_acc_lens, out_ring_tokens, stream, dyn_q_offsets);
 }
-
 void batch_build_draft_inputs_gpu(
     const int32_t* req_to_token, int max_pos_stride,
     const int32_t* prefix_lens, const int32_t* cand_tokens,
@@ -3593,6 +3737,31 @@ void batch_build_draft_inputs_gpu(
         dyn_kv_offsets, dyn_kv_slots);
 }
 
+void tp_draft_post_advance_gpu(
+    uint8_t* const* ipc_ptrs, int tp,
+    uint32_t* ctl, int rank, int B_pad, int block_size, bool use_pre_reduced_i64,
+    const int32_t* active_b_ptr,
+    const int64_t* draft_next_i64, const float* argmax_vals, const int32_t* argmax_ids,
+    int32_t* cand_tokens, GpuSamplingParam* sp,
+    int32_t* step_idx_ptr, int32_t* out_final_drafts, hipStream_t stream) {
+    if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
+    BvIpcPtrs ipcs{};
+    for (int i = 0; i < tp && i < 8; ++i) ipcs.p[i] = ipc_ptrs[i];
+    if (tp == 8) {
+        hipLaunchKernelGGL(
+            (tp_draft_post_advance_kernel<8>), dim3(B_pad), dim3(64), 0, stream,
+            ipcs, ctl, rank, B_pad, block_size, use_pre_reduced_i64 ? 1 : 0,
+            active_b_ptr, draft_next_i64, argmax_vals, argmax_ids,
+            cand_tokens, sp, step_idx_ptr, out_final_drafts);
+    } else {
+        hipLaunchKernelGGL(
+            (tp_draft_post_advance_kernel<4>), dim3(B_pad), dim3(64), 0, stream,
+            ipcs, ctl, rank, B_pad, block_size, use_pre_reduced_i64 ? 1 : 0,
+            active_b_ptr, draft_next_i64, argmax_vals, argmax_ids,
+            cand_tokens, sp, step_idx_ptr, out_final_drafts);
+    }
+}
+
 void tp4_draft_post_advance_gpu(
     uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
     uint32_t* ctl, int rank, int B_pad, int block_size, bool use_pre_reduced_i64,
@@ -3600,14 +3769,11 @@ void tp4_draft_post_advance_gpu(
     const int64_t* draft_next_i64, const float* argmax_vals, const int32_t* argmax_ids,
     int32_t* cand_tokens, GpuSamplingParam* sp,
     int32_t* step_idx_ptr, int32_t* out_final_drafts, hipStream_t stream) {
-    if (B_pad <= 0 || block_size < 2 || block_size > 8) return;
-    hipLaunchKernelGGL(
-        tp4_draft_post_advance_kernel, dim3(B_pad), dim3(64), 0, stream,
-        ipc_0, ipc_1, ipc_2, ipc_3, ctl, rank, B_pad, block_size, use_pre_reduced_i64 ? 1 : 0,
-        active_b_ptr, draft_next_i64, argmax_vals, argmax_ids,
-        cand_tokens, sp, step_idx_ptr, out_final_drafts);
+    uint8_t* ptrs[4] = {ipc_0, ipc_1, ipc_2, ipc_3};
+    tp_draft_post_advance_gpu(
+        ptrs, 4, ctl, rank, B_pad, block_size, use_pre_reduced_i64, active_b_ptr,
+        draft_next_i64, argmax_vals, argmax_ids, cand_tokens, sp, step_idx_ptr, out_final_drafts, stream);
 }
-
 void dp4_verify_reject_advance_gpu(
     int B_pad, int block_size, int head_mode,
     const int32_t* active_b_ptr,

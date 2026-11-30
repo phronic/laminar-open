@@ -104,10 +104,15 @@ enum KernelId : int {
 };
 
 // ---------------------------------------------------------------------------
-// Exact MiMo-V2 Kernel Parameter ABI Structs (static_assert verified at compile time!)
+// Exact MiMo-V2 Kernel Parameter ABI Structs (TP4 & TP8 verified at compile time!)
+//
+// Host callers construct the `TP=8` capacity aliases (`MoearQkvParams`, `XgpuOParams`, ...),
+// populating `ipc[0..tp-1]`. `MiMoRuntime` passes them directly when `tp == 8`, or
+// packs the exact `TP=4` ABI layout on the stack when `tp == 4`.
 // ---------------------------------------------------------------------------
-struct MoearQkvParams {
-    void* ipc[4];
+template <int TP>
+struct MoearQkvParamsT {
+    void* ipc[TP];
     const void* x_partial;
     const void* moe_ids;
     const void* resid;
@@ -139,7 +144,10 @@ struct MoearQkvParams {
     float swa_sm_scale;
     int swa_mode;
 };
-static_assert(sizeof(MoearQkvParams) == 304);
+using MoearQkvParams4 = MoearQkvParamsT<4>;
+using MoearQkvParams8 = MoearQkvParamsT<8>;
+using MoearQkvParams = MoearQkvParamsT<8>;
+static_assert(sizeof(MoearQkvParams4) == 304 && sizeof(MoearQkvParams8) == 336);
 
 struct VerifyAttnParams {
     const void* q;
@@ -181,8 +189,9 @@ struct SwaPrefillParams {
 };
 static_assert(sizeof(SwaPrefillParams) == 120);
 
-struct XgpuOParams {
-    void* ipc[4];
+template <int TP>
+struct XgpuOParamsT {
+    void* ipc[TP];
     const void* attn_out;
     const void* w_pack;
     const void* w_scale;
@@ -198,7 +207,10 @@ struct XgpuOParams {
     int rank, tp, M;
     float eps;
 };
-static_assert(sizeof(XgpuOParams) == 144);
+using XgpuOParams4 = XgpuOParamsT<4>;
+using XgpuOParams8 = XgpuOParamsT<8>;
+using XgpuOParams = XgpuOParamsT<8>;
+static_assert(sizeof(XgpuOParams4) == 144 && sizeof(XgpuOParams8) == 176);
 
 struct DenseMlpParams {
     const void* x;
@@ -216,8 +228,9 @@ struct DenseMlpParams {
 };
 static_assert(sizeof(DenseMlpParams) == 96);
 
-struct PersistentLayerParams {
-    void* ipc[4];
+template <int TP>
+struct PersistentLayerParamsT {
+    void* ipc[TP];
     const void* attn_out;
     const void* wo_pack;
     const void* wo_scale;
@@ -251,16 +264,25 @@ struct PersistentLayerParams {
     float eps;
     int router_packed, _pad;
 };
-static_assert(sizeof(PersistentLayerParams) == 288);
+using PersistentLayerParams4 = PersistentLayerParamsT<4>;
+using PersistentLayerParams8 = PersistentLayerParamsT<8>;
+using PersistentLayerParams = PersistentLayerParamsT<8>;
+static_assert(sizeof(PersistentLayerParams4) == 288 && sizeof(PersistentLayerParams8) == 320);
 
-struct PersistentLayerArgs {
-    PersistentLayerParams p;
+template <int TP>
+struct PersistentLayerArgsT {
+    PersistentLayerParamsT<TP> p;
     int total_wgs;
     int _pad_tail;
 };
+using PersistentLayerArgs4 = PersistentLayerArgsT<4>;
+using PersistentLayerArgs8 = PersistentLayerArgsT<8>;
+using PersistentLayerArgs = PersistentLayerArgsT<8>;
+static_assert(sizeof(PersistentLayerArgs4) == 296 && sizeof(PersistentLayerArgs8) == 328);
 
-struct DraftMlpFp8Params {
-    void* ipc[4];
+template <int TP>
+struct DraftMlpFp8ParamsT {
+    void* ipc[TP];
     const void* x;
     const void* w13_pack;
     const void* s13;
@@ -284,10 +306,14 @@ struct DraftMlpFp8Params {
     int rank, tp, M;
     float eps;
 };
-static_assert(sizeof(DraftMlpFp8Params) == 208);
+using DraftMlpFp8Params4 = DraftMlpFp8ParamsT<4>;
+using DraftMlpFp8Params8 = DraftMlpFp8ParamsT<8>;
+using DraftMlpFp8Params = DraftMlpFp8ParamsT<8>;
+static_assert(sizeof(DraftMlpFp8Params4) == 208 && sizeof(DraftMlpFp8Params8) == 240);
 
-struct DraftHeadParams {
-    void* ipc[4];
+template <int TP>
+struct DraftHeadParamsT {
+    void* ipc[TP];
     const void* hidden;
     const void* select_index;
     const void* w_pack;
@@ -304,10 +330,14 @@ struct DraftHeadParams {
     const void* norm_w;
     float norm_eps;
 };
-static_assert(sizeof(DraftHeadParams) == 160);
+using DraftHeadParams4 = DraftHeadParamsT<4>;
+using DraftHeadParams8 = DraftHeadParamsT<8>;
+using DraftHeadParams = DraftHeadParamsT<8>;
+static_assert(sizeof(DraftHeadParams4) == 160 && sizeof(DraftHeadParams8) == 192);
 
-struct TvI8Params {
-    void* ipc[4];
+template <int TP>
+struct TvI8ParamsT {
+    void* ipc[TP];
     const void* x_in;
     const void* res_in;
     const void* gamma;
@@ -334,8 +364,10 @@ struct TvI8Params {
     int n16_total, nvalid, rank, tp, M;
     float eps;
 };
-static_assert(sizeof(TvI8Params) == 240);
-
+using TvI8Params4 = TvI8ParamsT<4>;
+using TvI8Params8 = TvI8ParamsT<8>;
+using TvI8Params = TvI8ParamsT<8>;
+static_assert(sizeof(TvI8Params4) == 240 && sizeof(TvI8Params8) == 272);
 struct DflashPreDraftParams {
     const void* bonus_tokens;
     const void* prefix_lens;
@@ -453,8 +485,9 @@ struct V17MoeParams {
 };
 static_assert(sizeof(V17MoeParams) == 232);
 
-struct PrefillArParams {
-    uint8_t* ipc[4];
+template <int TP>
+struct PrefillArParamsT {
+    uint8_t* ipc[TP];
     const uint16_t* x;
     uint16_t* out;
     const uint16_t* resid;
@@ -469,7 +502,10 @@ struct PrefillArParams {
     int routing_mode;
     int xcc_peer_map[8];
 };
-static_assert(sizeof(PrefillArParams) == 176);
+using PrefillArParams4 = PrefillArParamsT<4>;
+using PrefillArParams8 = PrefillArParamsT<8>;
+using PrefillArParams = PrefillArParamsT<8>;
+static_assert(sizeof(PrefillArParams4) == 176 && sizeof(PrefillArParams8) == 208);
 
 struct DecodeGateArgs {
     uint32_t* flag;
@@ -490,13 +526,15 @@ struct Ep4IpcBuf {
     uint32_t* comb_flags;
     uint32_t* local_bar;
 };
+static_assert(sizeof(Ep4IpcBuf) == 80);
 
-struct Ep4Params {
+template <int EP>
+struct EpParamsT {
     int rank;
     int M_local;
     uint32_t epoch;
-    int fast_bw_xcc[4];
-    int fast_lat_xcc[4];
+    int fast_bw_xcc[EP];
+    int fast_lat_xcc[EP];
     int xcc_peer_map[8];
     int routing_mode;
     const uint16_t* x_local;
@@ -507,15 +545,18 @@ struct Ep4Params {
     float* ep_tw_out;
     const uint16_t* ep_y_in;
     uint16_t* y_local_out;
-    Ep4IpcBuf ipc[4];
+    Ep4IpcBuf ipc[EP];
 };
-static_assert(sizeof(Ep4IpcBuf) == 80);
-static_assert(sizeof(Ep4Params) == 464);
+using Ep4Params4 = EpParamsT<4>;
+using Ep8Params8 = EpParamsT<8>;
+using Ep4Params = EpParamsT<8>;
+static_assert(sizeof(Ep4Params4) == 464 && sizeof(Ep8Params8) == 816);
 constexpr int EP4_MAX_LOCAL_M = 512;
-constexpr int EP4_COV5_OFF = static_cast<int>(sizeof(Ep4Params));
+inline constexpr int ep_cov5_off(int tp) { return (tp == 8) ? static_cast<int>(sizeof(Ep8Params8)) : static_cast<int>(sizeof(Ep4Params4)); }
 
-struct Ep4FusedParams {
-    Ep4Params base;
+template <int EP>
+struct EpFusedParamsT {
+    EpParamsT<EP> base;
     uint32_t* ep_xq_eo_out;
     float*    ep_xs_eo_out;
     uint16_t* ep_y_f16_inout;
@@ -527,8 +568,10 @@ struct Ep4FusedParams {
     int       aux_slot;
     float     norm_eps;
 };
-static_assert(sizeof(Ep4FusedParams) == 536);
-
+using Ep4FusedParams4 = EpFusedParamsT<4>;
+using Ep8FusedParams8 = EpFusedParamsT<8>;
+using Ep4FusedParams = EpFusedParamsT<8>;
+static_assert(sizeof(Ep4FusedParams4) == 536 && sizeof(Ep8FusedParams8) == 888);
 struct EmbedGatherArgs { const int64_t* token_ids; const uint16_t* embed_w; uint16_t* out; int M; int H; };
 struct AuxCaptureArgs { const uint16_t* resid; uint16_t* aux_concat; int slot_idx; int M; };
 struct DraftNormArgs { const uint16_t* x; const uint16_t* gamma; uint16_t* out; int M; float eps; };
@@ -626,7 +669,7 @@ struct StepAdvanceArgs {
     int max_seq;
 };
 
-/// MiMo-V2 model-specific kernel & 4-GPU HSA/AQL packet-switch runtime built on top of generic `GpuRuntime`.
+/// MiMo-V2 model-specific kernel & multi-GPU (TP4 / TP8) HSA/AQL packet-switch runtime built on top of `GpuRuntime`.
 class MiMoRuntime final : public rt::GpuRuntime {
 public:
     MiMoRuntime() = default;
@@ -635,9 +678,10 @@ public:
     MiMoRuntime(const MiMoRuntime&) = delete;
     MiMoRuntime& operator=(const MiMoRuntime&) = delete;
 
-    /// Initialize 4 GPUs, dlopen MiMo-V2 `.so`/`.elf` modules from `kernel_dir`, and boot 4-GPU HSA/AQL Switch.
-    void init(const std::string& kernel_dir);
+    /// Initialize `tp_size` (4 or 8) GPUs, dlopen MiMo-V2 `.so`/`.elf` modules, and boot HSA/AQL Switch.
+    void init(const std::string& kernel_dir, int tp_size = 4);
 
+    int tp_size() const { return tp_size_; }
     double profile_ms() const { return profile_ms_; }
     const Ep4IpcBuf* ep4_ipcs() const { return ep4_ipcs_; }
     const int* xcc_peer_map(int gpu) const { return xcc_maps_[gpu]; }
@@ -651,6 +695,14 @@ public:
         uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256,
         int prog_sel = 0, int cov5_off = 0, bool barrier = true,
         int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    // Typed AQL add_op overloads for TP-dependent ABI structs (auto-packs TP4 vs TP8 layout!)
+    void add_op_tp(int gpu, int kid, const MoearQkvParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void add_op_tp(int gpu, int kid, const XgpuOParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void add_op_tp(int gpu, int kid, const PersistentLayerArgs& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void add_op_tp(int gpu, int kid, const DraftMlpFp8Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void add_op_tp(int gpu, int kid, const DraftHeadParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void add_op_tp(int gpu, int kid, const TvI8Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void add_op_tp(int gpu, int kid, const Ep4Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = -1, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
     void finalize_programs();
     double run_express_burst(int n_steps = 1, ExecutionLane lane = ExecutionLane::FullChip);
     void update_op_karg(
@@ -661,10 +713,9 @@ public:
     void wait_bulk();
 
     int launch_tp4_ar_bf16(
-        int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
-        hipStream_t const streams[4] = nullptr) const;
-    int run_tp4_ar_bf16(int M, uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4]) const;
-
+        int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs,
+        hipStream_t const* streams = nullptr) const;
+    int run_tp4_ar_bf16(int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs) const;
     size_t moear_ipc_bytes() const;
     size_t xgpu_o_ipc_bytes() const;
     size_t draft_head_ipc_bytes() const;
@@ -790,14 +841,15 @@ private:
         const void*, const void*, const void*, const void*,
         void*, void*, void*, void*, void*, const void*,
         int, int, int, int, int64_t, int64_t, float, int, int, float, float, void*) = nullptr;
+    int tp_size_ = 4;
     double profile_ms_ = 0.0;
-    Ep4IpcBuf ep4_ipcs_[4]{};
-    int xcc_maps_[4][8]{};
+    Ep4IpcBuf ep4_ipcs_[kMaxGpus]{};
+    int xcc_maps_[kMaxGpus][8]{};
     bool ep4_aid_routing_valid_ = false;
-    uint32_t* d_decode_active_[4]{};
-    uint64_t* d_gate_stats_[4]{};
-    hipModule_t fmha_v3_mod_[4]{};
-    hipFunction_t fmha_v3_fn_[4]{};
+    uint32_t* d_decode_active_[kMaxGpus]{};
+    uint64_t* d_gate_stats_[kMaxGpus]{};
+    hipModule_t fmha_v3_mod_[kMaxGpus]{};
+    hipFunction_t fmha_v3_fn_[kMaxGpus]{};
     bool fmha_v3_ready_ = false;
     bool initialized_ = false;
 };

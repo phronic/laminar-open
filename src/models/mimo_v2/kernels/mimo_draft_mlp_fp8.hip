@@ -642,7 +642,7 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
     if (lane == 0) ep = (unsigned)BLD1(rsrc(p.ctl), 0, A_SC1);
 
     const auto r_w2  = rsrc(p.w2_pack + (size_t)n16 * NCH_DN * 2048);
-    const auto r_s2  = rsrc(p.s2 + (size_t)n16 * 8 * 16 * 4);
+    const auto r_s2  = rsrc(p.s2 + (size_t)n16 * 8 * 16 * DN_KB_PER_WAVE);
     const auto r_int = rsrc(p.inter);
     constexpr int INT_AUX = (IN_STRIDE == I_LOC) ? A_SC0 : 0;
 
@@ -652,7 +652,9 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
       v4i w2_0[2], w2_1[2];
       w2_0[0] = BLD(r_w2, (kb0 + 0) * 2048 + lane * 16, A_W);
       w2_1[0] = BLD(r_w2, (kb0 + 0) * 2048 + 1024 + lane * 16, A_W);
-      const v2i s2_4 = BLD2(r_s2, (wave * 16 + c) * 8, 0);
+      const v2i s2_4 = (DN_KB_PER_WAVE == 4)
+          ? BLD2(r_s2, (wave * 16 + c) * 8, 0)
+          : (v2i){(int)BLD1(r_s2, (wave * 16 + c) * 4, 0), 0};
       v4i y0 = BLD(r_int, x_base + kb0 * 256 + 0, INT_AUX);
       v4i y1 = BLD(r_int, x_base + kb0 * 256 + 64, INT_AUX);
       v4i y2 = BLD(r_int, x_base + kb0 * 256 + 128, INT_AUX);
@@ -739,12 +741,14 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_down_xgpu_w8a16_kernel(Para
     }
 
     // Multi-tile Down path (MT in {2, 4, 8} for M <= 32, 64, 128; uses standard PAYLOAD_BYTES + n16*4 flags!)
-    const v2i s2_4 = BLD2(r_s2, (wave * 16 + c) * 8, 0);
+    const v2i s2_4 = (DN_KB_PER_WAVE == 4)
+        ? BLD2(r_s2, (wave * 16 + c) * 8, 0)
+        : (v2i){(int)BLD1(r_s2, (wave * 16 + c) * 4, 0), 0};
     ep = __builtin_amdgcn_readfirstlane(ep);
     const int par = (int)(ep & 1u);
-    // Reuse each decoded weight over the full M32/M64 block. Cap TP4 at
-    // four row tiles so the wider M128 specialization stays register-bounded.
-    constexpr int MT_BLK = (TP == 8 || MT <= 4) ? MT : 2;
+    // Reuse each decoded weight over the full M32/M64 block. Cap M128 at
+    // 2 row tiles so both TP4 and TP8 stay register-bounded with zero spills.
+    constexpr int MT_BLK = (MT <= 4) ? MT : 2;
     __shared__ float red[8][16][16];
     __shared__ v4i sy[8][16][17];
 #pragma clang loop unroll(disable)
@@ -1154,9 +1158,10 @@ __global__ void __launch_bounds__(512, 1) mimo_draft_mlp_1launch_w8a16_kernel(Pa
       w2_0[i] = BLD(rw, off, A_W);
       w2_1[i] = BLD(rw, off + 1024, A_W);
     }
-    const auto r_s2 = rsrc(p.s2 + (size_t)n16 * 8 * 16 * 4);
-    const v2i s2_4 = BLD2(r_s2, (wave * 16 + c) * 8, 0);
-
+    const auto r_s2 = rsrc(p.s2 + (size_t)n16 * 8 * 16 * DN_KB_PER_WAVE);
+    const v2i s2_4 = (DN_KB_PER_WAVE == 4)
+        ? BLD2(r_s2, (wave * 16 + c) * 8, 0)
+        : (v2i){(int)BLD1(r_s2, (wave * 16 + c) * 4, 0), 0};
     // Each wave waits only for the input K chunk it consumes.
     if (lane == 0) {
       const unsigned* fptr = p.rdy_inter + (16 + wave) * 16;
@@ -1600,7 +1605,7 @@ __global__ void __launch_bounds__(256, 2) mimo_draft_hi_down_rs_w8a8_kernel(Para
 #pragma unroll
   for (int nt = 0; nt < NW_T; nt++) {
     rw[nt] = rsrc(p.w2_pack + (size_t)(n16_base + nt) * KB_TOT * 2048);
-    ws_p[nt] = p.s2 + (size_t)(n16_base + nt) * 8 * 16 * 4;
+    ws_p[nt] = p.s2 + (size_t)(n16_base + nt) * 8 * 16 * DN_KB_PER_WAVE;
   }
 
   v4f acc[MT_W][NW_T];
@@ -1641,7 +1646,7 @@ __global__ void __launch_bounds__(256, 2) mimo_draft_hi_down_rs_w8a8_kernel(Para
     const int nxt_buf = buf ^ 1;
     const int w8_idx = kb >> 1;
     const int sub_s = kb & 1;
-    const int ws_off = (w8_idx * 16 + c) * 4 + sub_s;
+    const int ws_off = (w8_idx * 16 + c) * DN_KB_PER_WAVE + sub_s;
     float ws[NW_T];
 #pragma unroll
     for (int nt = 0; nt < NW_T; nt++) ws[nt] = bf2f((uint32_t)ws_p[nt][ws_off]);
