@@ -103,6 +103,9 @@ private:
     int64_t last_log_completion_tokens_ = 0;
     int64_t last_log_spec_steps_ = 0;
     int64_t last_log_spec_accepted_ = 0;
+    int64_t last_log_aql_steps_ = 0;
+    double log_gen_hist_[6]{};
+    int log_gen_hist_n_ = 0;
     bool last_log_was_idle_ = true;
     DualQueueController dq_ctrl_;
     std::vector<std::string> last_woven_batch_ids_;
