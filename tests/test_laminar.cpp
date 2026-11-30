@@ -2162,7 +2162,9 @@ void test_laminar3_execution_contract() {
 void test_model_package_plugin_contract() {
     namespace fs = std::filesystem;
     fs::path plugin_so = fs::path("build") / "models" / "liblaminar_model_mimo_v2.so";
+    fs::path manifest_json = fs::path("build") / "models" / "mimo_v2.manifest.json";
     assert(fs::exists(plugin_so));
+    assert(fs::exists(manifest_json));
 
     // 1. Verify ABI version rejection directly via exported C symbol
     void* h = dlopen(plugin_so.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -2174,15 +2176,43 @@ void test_model_package_plugin_contract() {
     assert(temp_reg.list_packages().empty());
     assert(init_fn(&temp_reg, MODEL_PACKAGE_ABI_VERSION) == 0);
     assert(temp_reg.has_package("mimo_v2"));
+    assert(temp_reg.architecture_table().at("MiMoV2ForCausalLM") == "mimo_v2");
+    assert(temp_reg.model_type_table().at("mimo_v2") == "mimo_v2");
     dlclose(h);
 
-    // 2. Verify ModelRegistry::load_plugins_from_dir discovers & registers mimo_v2 cleanly and idempotently
+    // 2. Verify lazy manifest indexing -> HF architecture lookup selects & dlopens ONLY the matching plugin!
+    ModelRegistry lazy_reg;
+    int n_idx = lazy_reg.index_manifests_from_dir((fs::path("build") / "models").string());
+    assert(n_idx >= 1);
+    assert(lazy_reg.registrations().empty());  // Manifest indexed WITHOUT dlopen!
+
+    Json cfg_by_arch = Json::parse(R"({"architectures": ["MiMoV2ForCausalLM"], "model_type": "other"})");
+    auto res_arch = lazy_reg.resolve(cfg_by_arch);
+    assert(res_arch.package_name == "mimo_v2");
+    assert(res_arch.matched_by == "architecture:MiMoV2ForCausalLM");
+    assert(lazy_reg.has_package("mimo_v2"));   // Lazy-loaded on demand!
+
+    // 3. Fallback by model_type when architectures[] is absent
+    Json cfg_by_mt = Json::parse(R"({"model_type": "mimo_v2"})");
+    auto res_mt = lazy_reg.resolve(cfg_by_mt);
+    assert(res_mt.package_name == "mimo_v2");
+    assert(res_mt.matched_by == "model_type:mimo_v2");
+
+    // 4. Unknown HF architecture throws informative error listing known lookup table
+    bool threw = false;
+    try {
+        (void)lazy_reg.resolve(Json::parse(R"({"architectures": ["UnknownArchForCausalLM"], "model_type": "unknown"})"));
+    } catch (const std::exception& e) {
+        threw = (std::string(e.what()).find("MiMoV2ForCausalLM->mimo_v2") != std::string::npos);
+    }
+    assert(threw);
+
+    // 5. Idempotent plugin directory loading
     ModelRegistry& global_reg = ModelRegistry::instance();
-    int n1 = global_reg.load_plugins_from_dir((fs::path("build") / "models").string());
+    (void)global_reg.load_plugins_from_dir((fs::path("build") / "models").string(), /*eager=*/true);
     assert(global_reg.has_package("mimo_v2"));
-    int n2 = global_reg.load_plugin(plugin_so.string());
-    assert(n1 >= 0 && n2 == 0);  // Idempotent on second load
-    std::printf("  [PASS] test_model_package_plugin_contract (ABI v%u dynamic plugin discovery, mismatch guard, idempotent dlopen)\n",
+    assert(global_reg.load_plugin(plugin_so.string()) == 0);
+    std::printf("  [PASS] test_model_package_plugin_contract (ABI v%u HF-arch lookup table, lazy manifest dlopen, fallback & mismatch guards)\n",
                 MODEL_PACKAGE_ABI_VERSION);
 }
 

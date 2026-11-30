@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <stdexcept>
@@ -20,14 +21,37 @@ void ModelRegistry::register_package(ModelPackageRegistration reg) {
     for (const auto& existing : regs_) {
         if (existing.name == reg.name) return;
     }
+    const std::string pkg_name = reg.name;
+    for (const auto& arch : reg.hf_architectures) {
+        if (!arch.empty()) arch_to_pkg_[arch] = pkg_name;
+    }
+    for (const auto& mt : reg.hf_model_types) {
+        if (!mt.empty()) model_type_to_pkg_[mt] = pkg_name;
+    }
     regs_.push_back(std::move(reg));
 }
 
 bool ModelRegistry::has_package(const std::string& name) const {
+    return find_package_by_name(name) != nullptr;
+}
+
+const ModelPackageRegistration* ModelRegistry::find_package_by_name(const std::string& name) const {
     for (const auto& r : regs_) {
-        if (r.name == name) return true;
+        if (r.name == name) return &r;
     }
-    return false;
+    return nullptr;
+}
+
+const ModelPluginManifest* ModelRegistry::find_manifest_for_arch(const std::string& arch) const {
+    auto it = arch_to_manifest_.find(arch);
+    if (it == arch_to_manifest_.end() || it->second >= manifests_.size()) return nullptr;
+    return &manifests_[it->second];
+}
+
+const ModelPluginManifest* ModelRegistry::find_manifest_for_model_type(const std::string& mt) const {
+    auto it = model_type_to_manifest_.find(mt);
+    if (it == model_type_to_manifest_.end() || it->second >= manifests_.size()) return nullptr;
+    return &manifests_[it->second];
 }
 
 std::vector<std::string> ModelRegistry::list_packages() const {
@@ -35,6 +59,65 @@ std::vector<std::string> ModelRegistry::list_packages() const {
     names.reserve(regs_.size());
     for (const auto& r : regs_) names.push_back(r.name);
     return names;
+}
+
+int ModelRegistry::index_manifests_from_dir(const std::string& dir) {
+    namespace fs = std::filesystem;
+    if (dir.empty()) return 0;
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec) && !entry.is_symlink(ec)) continue;
+        std::string fname = entry.path().filename().string();
+        constexpr const char* kSuffix = ".manifest.json";
+        const size_t slen = std::strlen(kSuffix);
+        if (fname.size() > slen && fname.compare(fname.size() - slen, slen, kSuffix) == 0) {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+
+    int indexed = 0;
+    for (const auto& mf_path : files) {
+        Json j = Json::parse_file(mf_path.string());
+        if (!j.is_object()) continue;
+        ModelPluginManifest m;
+        m.name = j.contains("name") ? j.at("name").as_string() : "";
+        std::string plugin_rel = j.contains("plugin") ? j.at("plugin").as_string() : "";
+        if (m.name.empty() || plugin_rel.empty()) continue;
+        fs::path so_path = fs::path(plugin_rel).is_absolute()
+                               ? fs::path(plugin_rel)
+                               : (mf_path.parent_path() / plugin_rel);
+        fs::path canon = fs::weakly_canonical(so_path, ec);
+        m.plugin_path = ec ? so_path.string() : canon.string();
+        if (j.contains("abi_version")) {
+            m.abi_version = static_cast<uint32_t>(j.at("abi_version").as_int(MODEL_PACKAGE_ABI_VERSION));
+        }
+        if (j.contains("architectures") && j.at("architectures").is_array()) {
+            for (const auto& a : j.at("architectures").as_array()) {
+                if (a.is_string() && !a.as_string().empty()) m.hf_architectures.push_back(a.as_string());
+            }
+        }
+        if (j.contains("model_types") && j.at("model_types").is_array()) {
+            for (const auto& mt : j.at("model_types").as_array()) {
+                if (mt.is_string() && !mt.as_string().empty()) m.hf_model_types.push_back(mt.as_string());
+            }
+        }
+        bool dup = false;
+        for (const auto& ex : manifests_) {
+            if (ex.name == m.name) { dup = true; break; }
+        }
+        if (dup) continue;
+        const size_t idx = manifests_.size();
+        for (const auto& a : m.hf_architectures) arch_to_manifest_[a] = idx;
+        for (const auto& mt : m.hf_model_types) model_type_to_manifest_[mt] = idx;
+        manifests_.push_back(std::move(m));
+        ++indexed;
+    }
+    return indexed;
 }
 
 int ModelRegistry::load_plugin(const std::string& so_path) {
@@ -72,11 +155,16 @@ int ModelRegistry::load_plugin(const std::string& so_path) {
     return static_cast<int>(regs_.size() - before);
 }
 
-int ModelRegistry::load_plugins_from_dir(const std::string& dir) {
+int ModelRegistry::load_plugins_from_dir(const std::string& dir, bool eager) {
     namespace fs = std::filesystem;
     if (dir.empty()) return 0;
     std::error_code ec;
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+
+    int indexed = index_manifests_from_dir(dir);
+
+    std::unordered_set<std::string> manifested_plugins;
+    for (const auto& m : manifests_) manifested_plugins.insert(m.plugin_path);
 
     std::vector<fs::path> plugins;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -90,40 +178,110 @@ int ModelRegistry::load_plugins_from_dir(const std::string& dir) {
     }
     std::sort(plugins.begin(), plugins.end());
 
-    int total = 0;
+    int loaded = 0;
     for (const auto& so : plugins) {
-        total += load_plugin(so.string());
+        fs::path canon = fs::weakly_canonical(so, ec);
+        std::string cpath = ec ? so.string() : canon.string();
+        if (eager || !manifested_plugins.count(cpath)) {
+            loaded += load_plugin(cpath);
+        }
     }
-    return total;
+    return indexed + loaded;
 }
 
-std::unique_ptr<ModelPackage> ModelRegistry::create(const LaminarConfig& cfg) const {
+ModelPackageResolution ModelRegistry::resolve(const Json& hf_cfg) {
+    std::vector<std::string> archs;
+    if (hf_cfg.contains("architectures") && hf_cfg.at("architectures").is_array()) {
+        for (const auto& a : hf_cfg.at("architectures").as_array()) {
+            if (a.is_string() && !a.as_string().empty()) archs.push_back(a.as_string());
+        }
+    }
+    std::string mt = hf_cfg.contains("model_type") ? hf_cfg.at("model_type").as_string() : "";
+
+    // 1. Primary lookup: HuggingFace `architectures[]` in already-loaded packages
+    for (const auto& arch : archs) {
+        auto it = arch_to_pkg_.find(arch);
+        if (it != arch_to_pkg_.end()) {
+            if (const auto* r = find_package_by_name(it->second)) {
+                return {r->name, "architecture:" + arch, r->plugin_path, r};
+            }
+        }
+    }
+    // 2. Primary lookup (lazy): HuggingFace `architectures[]` in manifest lookup table -> dlopen ONLY that plugin!
+    for (const auto& arch : archs) {
+        if (const auto* mf = find_manifest_for_arch(arch)) {
+            load_plugin(mf->plugin_path);
+            if (const auto* r = find_package_by_name(mf->name)) {
+                return {r->name, "architecture:" + arch, r->plugin_path, r};
+            }
+            auto it = arch_to_pkg_.find(arch);
+            if (it != arch_to_pkg_.end()) {
+                if (const auto* r = find_package_by_name(it->second)) {
+                    return {r->name, "architecture:" + arch, r->plugin_path, r};
+                }
+            }
+        }
+    }
+    // 3. Fallback lookup: HuggingFace `model_type` in loaded packages or indexed manifests
+    if (!mt.empty()) {
+        auto it = model_type_to_pkg_.find(mt);
+        if (it != model_type_to_pkg_.end()) {
+            if (const auto* r = find_package_by_name(it->second)) {
+                return {r->name, "model_type:" + mt, r->plugin_path, r};
+            }
+        }
+        if (const auto* mf = find_manifest_for_model_type(mt)) {
+            load_plugin(mf->plugin_path);
+            if (const auto* r = find_package_by_name(mf->name)) {
+                return {r->name, "model_type:" + mt, r->plugin_path, r};
+            }
+        }
+    }
+    // 4. Optional custom predicate fallback (for packages with disambiguation beyond arch/model_type)
+    for (const auto& r : regs_) {
+        if (r.matches && r.matches(hf_cfg)) {
+            return {r.name, "custom_matcher", r.plugin_path, &r};
+        }
+    }
+
+    std::string arch_str = "[";
+    for (size_t i = 0; i < archs.size(); ++i) {
+        if (i > 0) arch_str += ", ";
+        arch_str += archs[i];
+    }
+    arch_str += "]";
+    std::string known;
+    std::unordered_set<std::string> seen;
+    for (const auto& [a, p] : arch_to_pkg_) {
+        if (seen.insert(a).second) known += (known.empty() ? "" : ", ") + a + "->" + p;
+    }
+    for (const auto& [a, idx] : arch_to_manifest_) {
+        if (seen.insert(a).second) known += (known.empty() ? "" : ", ") + a + "->" + manifests_[idx].name;
+    }
+    throw std::runtime_error(
+        "No Laminar model package matched HF architectures=" + arch_str +
+        " model_type='" + mt + "' (known lookup table: [" + known + "])");
+}
+
+std::unique_ptr<ModelPackage> ModelRegistry::create(const LaminarConfig& cfg) {
     namespace fs = std::filesystem;
     fs::path cfg_path = fs::path(cfg.model_path) / "config.json";
     if (!fs::exists(cfg_path)) {
         throw std::runtime_error("Model config.json not found: " + cfg_path.string());
     }
     Json hf_cfg = Json::parse_file(cfg_path.string());
-    for (const auto& r : regs_) {
-        if (r.matches(hf_cfg)) {
-            return r.create(cfg, hf_cfg);
-        }
-    }
-    std::string avail;
-    for (size_t i = 0; i < regs_.size(); ++i) {
-        if (i > 0) avail += ", ";
-        avail += regs_[i].name;
-    }
-    throw std::runtime_error(
-        "No registered Laminar model package matched model_type='" +
-        hf_cfg.at("model_type").as_string() + "' (loaded packages: [" + avail + "])");
+    ModelPackageResolution res = resolve(hf_cfg);
+    std::fprintf(stderr, "[laminar] Selected model package '%s' via %s (%s)\n",
+                 res.package_name.c_str(), res.matched_by.c_str(),
+                 res.plugin_path.empty() ? "static" : res.plugin_path.c_str());
+    return res.registration->create(cfg, hf_cfg);
 }
 
-int load_default_model_plugins(const std::string& plugin_dir) {
+int load_default_model_plugins(const std::string& plugin_dir, bool eager) {
     namespace fs = std::filesystem;
     int loaded = 0;
     if (!plugin_dir.empty()) {
-        loaded += ModelRegistry::instance().load_plugins_from_dir(plugin_dir);
+        loaded += ModelRegistry::instance().load_plugins_from_dir(plugin_dir, eager);
     } else {
         // Resolve `<exe_dir>/models` via /proc/self/exe (works regardless of cwd!)
         char exe_buf[4096];
@@ -131,11 +289,11 @@ int load_default_model_plugins(const std::string& plugin_dir) {
         if (n > 0) {
             exe_buf[n] = '\0';
             fs::path exe_models = fs::path(exe_buf).parent_path() / "models";
-            loaded += ModelRegistry::instance().load_plugins_from_dir(exe_models.string());
+            loaded += ModelRegistry::instance().load_plugins_from_dir(exe_models.string(), eager);
         }
     }
     if (const char* env_dir = std::getenv("LAMINAR_MODEL_PLUGIN_DIR"); env_dir && env_dir[0] != '\0') {
-        loaded += ModelRegistry::instance().load_plugins_from_dir(env_dir);
+        loaded += ModelRegistry::instance().load_plugins_from_dir(env_dir, eager);
     }
     return loaded;
 }

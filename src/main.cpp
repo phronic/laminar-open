@@ -107,16 +107,42 @@ int main(int argc, char** argv) {
             else if (a == "--model-plugin" && i + 1 < argc) extra_plugins.push_back(argv[++i]);
         }
         try {
-            laminar::load_default_model_plugins(plugin_dir);
+            laminar::load_default_model_plugins(plugin_dir, /*eager=*/false);
             for (const auto& p : extra_plugins) laminar::ModelRegistry::instance().load_plugin(p);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[laminar] Error loading model plugins: %s\n", e.what());
             return 1;
         }
-        std::printf("Registered Laminar model packages (ABI v%u):\n", laminar::MODEL_PACKAGE_ABI_VERSION);
-        for (const auto& reg : laminar::ModelRegistry::instance().registrations()) {
-            std::printf("  - %s (%s)\n", reg.name.c_str(),
-                        reg.plugin_path.empty() ? "static" : reg.plugin_path.c_str());
+        auto& reg = laminar::ModelRegistry::instance();
+        std::printf("Laminar HF Architecture Lookup Table (Plugin ABI v%u):\n", laminar::MODEL_PACKAGE_ABI_VERSION);
+        std::unordered_set<std::string> shown_pkgs;
+        for (const auto& r : reg.registrations()) {
+            shown_pkgs.insert(r.name);
+            std::printf("  %-14s [loaded]   archs=", r.name.c_str());
+            for (size_t i = 0; i < r.hf_architectures.size(); ++i) {
+                std::printf("%s%s", i ? "," : "", r.hf_architectures[i].c_str());
+            }
+            if (!r.hf_model_types.empty()) {
+                std::printf("  model_types=");
+                for (size_t i = 0; i < r.hf_model_types.size(); ++i) {
+                    std::printf("%s%s", i ? "," : "", r.hf_model_types[i].c_str());
+                }
+            }
+            std::printf("  (%s)\n", r.plugin_path.empty() ? "static" : r.plugin_path.c_str());
+        }
+        for (const auto& m : reg.manifests()) {
+            if (shown_pkgs.count(m.name)) continue;
+            std::printf("  %-14s [manifest] archs=", m.name.c_str());
+            for (size_t i = 0; i < m.hf_architectures.size(); ++i) {
+                std::printf("%s%s", i ? "," : "", m.hf_architectures[i].c_str());
+            }
+            if (!m.hf_model_types.empty()) {
+                std::printf("  model_types=");
+                for (size_t i = 0; i < m.hf_model_types.size(); ++i) {
+                    std::printf("%s%s", i ? "," : "", m.hf_model_types[i].c_str());
+                }
+            }
+            std::printf("  (%s)\n", m.plugin_path.c_str());
         }
         return 0;
     }

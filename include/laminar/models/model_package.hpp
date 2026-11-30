@@ -263,38 +263,84 @@ public:
         return j;
     }
 };
-
 struct ModelPackageRegistration {
-    std::string name;
-    std::function<bool(const Json& hf_config)> matches;
+    std::string name;                          // Canonical package ID (e.g. "mimo_v2")
+    std::vector<std::string> hf_architectures; // Primary lookup keys: HF `config.json` `architectures[]` (e.g. "MiMoV2ForCausalLM")
+    std::vector<std::string> hf_model_types;   // Fallback lookup keys: HF `config.json` `model_type` (e.g. "mimo_v2")
     std::function<std::unique_ptr<ModelPackage>(const LaminarConfig&, const Json& hf_config)> create;
-    std::string plugin_path;  // Empty if statically linked; populated when loaded via dlopen
+    std::function<bool(const Json& hf_config)> matches;  // Optional custom disambiguator predicate
+    std::string plugin_path;                   // Empty if statically linked; populated when loaded via dlopen
 };
 
-/// Global modular model package registry (populated dynamically via `load_plugin()` / `load_plugins_from_dir()`
-/// or statically via `register_package()`).
+/// Lightweight manifest entry parsed from `<plugin_dir>/<pkg>.manifest.json` so the engine can
+/// map HuggingFace `architectures[]` -> plugin `.so` and lazy-load ONLY the matching package!
+struct ModelPluginManifest {
+    std::string name;
+    std::string plugin_path;
+    uint32_t abi_version = MODEL_PACKAGE_ABI_VERSION;
+    std::vector<std::string> hf_architectures;
+    std::vector<std::string> hf_model_types;
+};
+
+/// Result of resolving a HuggingFace `config.json` against the ModelRegistry lookup tables.
+struct ModelPackageResolution {
+    std::string package_name;
+    std::string matched_by;    // e.g. "architecture:MiMoV2ForCausalLM" or "model_type:mimo_v2"
+    std::string plugin_path;
+    const ModelPackageRegistration* registration = nullptr;
+};
+
+/// Global modular model package registry keyed by HuggingFace architecture name (`architectures[]`)
+/// with `model_type` fallback and lazy manifest-driven plugin loading.
 class ModelRegistry {
 public:
     static ModelRegistry& instance();
 
+    /// Register a package and index its `hf_architectures` and `hf_model_types` into O(1) lookup tables.
     void register_package(ModelPackageRegistration reg);
     bool has_package(const std::string& name) const;
     std::vector<std::string> list_packages() const;
     const std::vector<ModelPackageRegistration>& registrations() const { return regs_; }
+    const std::unordered_map<std::string, std::string>& architecture_table() const { return arch_to_pkg_; }
+    const std::unordered_map<std::string, std::string>& model_type_table() const { return model_type_to_pkg_; }
+    const std::vector<ModelPluginManifest>& manifests() const { return manifests_; }
+
+    /// Index `<dir>/*.manifest.json` files into the HF architecture -> plugin `.so` lookup table
+    /// WITHOUT calling `dlopen` yet. If a directory has `liblaminar_model_*.so` plugins without a
+    /// manifest, `load_plugins_from_dir()` can still eagerly load them.
+    int index_manifests_from_dir(const std::string& dir);
 
     /// Load a single standalone model package shared library (`liblaminar_model_<arch>.so`).
     /// Verifies `MODEL_PACKAGE_ABI_VERSION` and invokes its `laminar_model_plugin_init` symbol.
     /// Returns the number of newly registered packages (0 if already loaded).
     int load_plugin(const std::string& so_path);
 
-    /// Scan `dir` for all `liblaminar_model_*.so` plugins (sorted by filename) and load each.
-    /// Returns total number of plugins loaded. Non-existent directories return 0 cleanly.
-    int load_plugins_from_dir(const std::string& dir);
+    /// Scan `dir` for `*.manifest.json` (indexed lazily) and any un-manifested `liblaminar_model_*.so`
+    /// (loaded eagerly). Pass `eager = true` to `dlopen` all discovered plugins immediately.
+    int load_plugins_from_dir(const std::string& dir, bool eager = false);
 
-    std::unique_ptr<ModelPackage> create(const LaminarConfig& cfg) const;
+    /// Resolve a HuggingFace `config.json` via the lookup table:
+    ///   1. Exact `architectures[]` match in loaded packages
+    ///   2. Exact `architectures[]` match in indexed manifests -> lazy `dlopen` ONLY that plugin!
+    ///   3. Exact `model_type` match in loaded packages or indexed manifests (lazy `dlopen`)
+    ///   4. Optional custom `matches(hf_config)` fallback
+    ModelPackageResolution resolve(const Json& hf_cfg);
+
+    /// Parse `<cfg.model_path>/config.json`, resolve via HF architecture lookup table (lazy-loading
+    /// the matching plugin if needed), and instantiate the `ModelPackage`.
+    std::unique_ptr<ModelPackage> create(const LaminarConfig& cfg);
 
 private:
+    const ModelPackageRegistration* find_package_by_name(const std::string& name) const;
+    const ModelPluginManifest* find_manifest_for_arch(const std::string& arch) const;
+    const ModelPluginManifest* find_manifest_for_model_type(const std::string& mt) const;
+
     std::vector<ModelPackageRegistration> regs_;
+    std::unordered_map<std::string, std::string> arch_to_pkg_;        // HF architecture -> package name
+    std::unordered_map<std::string, std::string> model_type_to_pkg_;  // HF model_type   -> package name
+    std::vector<ModelPluginManifest> manifests_;
+    std::unordered_map<std::string, size_t> arch_to_manifest_;        // HF architecture -> manifest index
+    std::unordered_map<std::string, size_t> model_type_to_manifest_;  // HF model_type   -> manifest index
     std::unordered_set<std::string> loaded_plugin_paths_;
     std::vector<void*> dl_handles_;
 };
@@ -314,8 +360,8 @@ using ModelPluginInitFn = int (*)(ModelRegistry* registry, uint32_t engine_abi_v
         return 0;                                                                                   \
     }
 
-/// Discover and load model package plugins from `plugin_dir` (defaults to `<exe_dir>/models`
+/// Discover model package manifests/plugins from `plugin_dir` (defaults to `<exe_dir>/models`
 /// when empty, plus any paths in `LAMINAR_MODEL_PLUGIN_DIR`).
-int load_default_model_plugins(const std::string& plugin_dir = "");
+int load_default_model_plugins(const std::string& plugin_dir = "", bool eager = false);
 
 }  // namespace laminar

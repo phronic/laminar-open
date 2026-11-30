@@ -10707,20 +10707,14 @@ Json MiMoV2ModelPackage::runtime_info() const {
 namespace laminar::mimo {
 
 void register_mimo_v2_package(ModelRegistry& registry) {
-    registry.register_package({
-        "mimo_v2",
-        [](const Json& hf) {
-            if (hf.at("model_type").as_string() == "mimo_v2") return true;
-            for (const auto& a : hf.at("architectures").as_array()) {
-                if (a.as_string() == "MiMoV2ForCausalLM") return true;
-            }
-            return false;
-        },
-        [](const LaminarConfig& cfg, const Json& hf) -> std::unique_ptr<ModelPackage> {
-            return std::make_unique<MiMoV2ModelPackage>(cfg, hf);
-        },
-        /*plugin_path=*/"",
-    });
+    ModelPackageRegistration reg;
+    reg.name = "mimo_v2";
+    reg.hf_architectures = {"MiMoV2ForCausalLM"};
+    reg.hf_model_types = {"mimo_v2"};
+    reg.create = [](const LaminarConfig& cfg, const Json& hf) -> std::unique_ptr<ModelPackage> {
+        return std::make_unique<MiMoV2ModelPackage>(cfg, hf);
+    };
+    registry.register_package(std::move(reg));
 }
 
 }  // namespace laminar::mimo

@@ -1,0 +1,11 @@
+{
+  "name": "mimo_v2",
+  "plugin": "liblaminar_model_mimo_v2.so",
+  "abi_version": 1,
+  "architectures": [
+    "MiMoV2ForCausalLM"
+  ],
+  "model_types": [
+    "mimo_v2"
+  ]
+}

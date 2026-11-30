@@ -21,19 +21,19 @@ MIMO_V2_HIP_SRCS := \
 MIMO_V2_CPP_OBJS := $(patsubst src/%.cpp,$(OBJ)/%.o,$(MIMO_V2_CPP_SRCS))
 MIMO_V2_HIP_OBJS := $(patsubst src/%.hip,$(OBJ)/%.o,$(MIMO_V2_HIP_SRCS))
 MIMO_V2_PLUGIN   := $(MDIR)/liblaminar_model_mimo_v2.so
+MIMO_V2_MANIFEST := $(MDIR)/mimo_v2.manifest.json
 
 MIMO_V2_KERNEL_NAMES := moear_qkv verify_attn xgpu_o dense_mlp persistent draft_mlp draft_head tp4_moe ep4_moe aql_switch prefill_ar rope_kv
 MIMO_V2_KERNEL_SOS   := $(patsubst %,$(MIMO_V2_KOUT)/liblaminar_%.so,$(MIMO_V2_KERNEL_NAMES))
 MIMO_V2_KERNEL_ELFS  := $(patsubst %,$(MIMO_V2_KOUT)/laminar_%.elf,$(filter-out prefill_ar rope_kv,$(MIMO_V2_KERNEL_NAMES)))
 MIMO_V2_FMHA_COS     := $(MIMO_V2_KOUT)/fmha_v3_hd192x128_causal_group.co $(MIMO_V2_KOUT)/fmha_v3_hd192x128_causal.co
 
-MODEL_PLUGINS        += $(MIMO_V2_PLUGIN)
+MODEL_PLUGINS        += $(MIMO_V2_PLUGIN) $(MIMO_V2_MANIFEST)
 MODEL_KERNEL_TARGETS += $(MIMO_V2_KERNEL_SOS) $(MIMO_V2_KERNEL_ELFS) $(MIMO_V2_FMHA_COS)
 MODEL_DEPS           += $(MIMO_V2_CPP_OBJS:.o=.d)
 
 .PHONY: model-mimo_v2
-model-mimo_v2: $(MIMO_V2_PLUGIN) $(MIMO_V2_KERNEL_SOS) $(MIMO_V2_KERNEL_ELFS) $(MIMO_V2_FMHA_COS)
-
+model-mimo_v2: $(MIMO_V2_PLUGIN) $(MIMO_V2_MANIFEST) $(MIMO_V2_KERNEL_SOS) $(MIMO_V2_KERNEL_ELFS) $(MIMO_V2_FMHA_COS)
 $(MIMO_V2_KOUT):
 	mkdir -p $@
 
@@ -45,6 +45,9 @@ $(MIMO_V2_PLUGIN): $(MIMO_V2_CPP_OBJS) $(MIMO_V2_HIP_OBJS) $(CORE_LIB) | $(MDIR)
 	$(HIPCC) --offload-arch=$(ARCH) -std=c++20 -shared -fPIC $(MIMO_V2_CPP_OBJS) $(MIMO_V2_HIP_OBJS) \
 	    -L$(BUILD) -Wl,-rpath,'$$ORIGIN/..' -llaminar_core $(LDFLAGS) -o $@
 
+
+$(MIMO_V2_MANIFEST): $(MIMO_V2_DIR)/manifest.json | $(MDIR)
+	cp -f $< $@
 # MiMo-V2 kernel shared libraries (built in parallel with `make -j16`)
 $(MIMO_V2_KOUT)/liblaminar_moear_qkv.so: $(MIMO_V2_KSRC)/mimo_moear_qkv.hip $(MIMO_V2_KSRC)/megakernel_model_spec.cuh | $(MIMO_V2_KOUT)
 	$(HIPCC) $(HIPFLAGS) -I$(MIMO_V2_KSRC) $< -o $@

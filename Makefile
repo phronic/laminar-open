@@ -93,12 +93,11 @@ $(CORE_LIB): $(CORE_CPP_OBJS) $(CORE_HIP_OBJS) | $(BUILD)
 # Main CLI binary: linked STRICTLY against liblaminar_core.so (loads model plugins dynamically!)
 $(BUILD)/laminar: $(OBJ)/main.o $(CORE_LIB) | $(BUILD)
 	$(CXX) -std=c++20 $(OBJ)/main.o -L$(BUILD) -Wl,-rpath,'$$ORIGIN' -llaminar_core $(LDFLAGS) -o $@
-
 # Full test suite (tests core + dynamically loaded plugins + package unit contracts)
 $(BUILD)/laminar_tests: $(OBJ)/tests/test_laminar.o $(CORE_LIB) $(MODEL_PLUGINS) | $(BUILD)
 	$(CXX) -std=c++20 $(OBJ)/tests/test_laminar.o \
 	    -L$(BUILD) -L$(MDIR) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/models' \
-	    -llaminar_core $(patsubst $(MDIR)/lib%.so,-l%,$(MODEL_PLUGINS)) $(LDFLAGS) -o $@
+	    -llaminar_core $(patsubst $(MDIR)/lib%.so,-l%,$(filter %.so,$(MODEL_PLUGINS))) $(LDFLAGS) -o $@
 
 test: all $(BUILD)/laminar_tests
 	./$(BUILD)/laminar_tests
