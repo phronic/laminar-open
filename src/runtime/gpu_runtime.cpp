@@ -10,12 +10,15 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
 #include <fcntl.h>
 #include <limits>
 #include <stdexcept>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace laminar::rt {
 
@@ -130,6 +133,137 @@ void GpuRuntime::apply_spatial_plan(const SpatialPartitionPlan& plan) {
         spatial_plan_.valid = true;
         spatial_plan_.wide_valid = wide_ok;
     }
+}
+
+namespace {
+// Exact mirror of `RuntimeHwPlan` from `kernels/runtime/hw_profiler.hpp` for ABI-safe dlopen bridge.
+struct RuntimeHwPlanAbi {
+    int ndev = 0;
+    int n_cus = 0;
+    int num_xccs = 0;
+    int cus_per_xcc = 0;
+    int num_aids = 0;
+    int aid_of_xcc[8][8] = {};
+    int fast_lat_xcc[8][8] = {};
+    int fast_bw_xcc[8][8] = {};
+    int worst_lat_xcc[8][8] = {};
+    int xcc_peer_map[8][8] = {};
+    double lat_ns[8][8][8] = {};
+    double bw_gbs[8][8][8] = {};
+    uint32_t express_xcc_mask[8] = {};
+    uint32_t compute_xcc_mask[8] = {};
+    bool spatial_cu_mask_valid = false;
+    int spatial_cu_mask_words = 0;
+    int spatial_decode_cus = 0;
+    int spatial_bulk_cus = 0;
+    uint32_t spatial_decode_mask[16] = {};
+    uint32_t spatial_bulk_mask[16] = {};
+    uint32_t spatial_decode_mask_per_gpu[8][16] = {};
+    uint32_t spatial_bulk_mask_per_gpu[8][16] = {};
+    double spatial_decode_overhead = 1.0;
+    double spatial_overlap_ratio = 1.0;
+    bool spatial_wide_valid = false;
+    int spatial_wide_decode_cus = 0;
+    int spatial_wide_bulk_cus = 0;
+    uint32_t spatial_wide_decode_mask_per_gpu[8][16] = {};
+    uint32_t spatial_wide_bulk_mask_per_gpu[8][16] = {};
+    double spatial_wide_decode_overhead = 1.0;
+    double spatial_wide_overlap_ratio = 1.0;
+    double spatial_compute_dec_ovh = 1.0;
+    double spatial_hbm_dec_ovh = 1.0;
+    double spatial_hbm_nt_dec_ovh = 1.0;
+    double spatial_xgmi_dec_ovh = 1.0;
+    bool nt_bypass_helps_mall = false;
+    bool gate_hbm_phase_during_decode = false;
+    bool gate_xgmi_phase_during_decode = false;
+    double profile_ms = 0.0;
+};
+}  // namespace
+
+bool GpuRuntime::run_hardware_autoprofile(const std::string& kernel_dir) {
+    if (!devices_initialized_ || num_gpus_ <= 0) return false;
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    const std::string soname = (num_gpus_ == 8) ? "liblaminar_xgmi_tp8.so" : "liblaminar_xgmi.so";
+    if (!kernel_dir.empty()) {
+        candidates.push_back(fs::path(kernel_dir) / soname);
+        candidates.push_back(fs::path(kernel_dir) / "liblaminar_xgmi.so");
+    }
+    char exe_buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        fs::path kdir = fs::path(exe_buf).parent_path() / "kernels";
+        candidates.push_back(kdir / soname);
+        candidates.push_back(kdir / "liblaminar_xgmi.so");
+    }
+    void* h = nullptr;
+    for (const auto& p : candidates) {
+        std::error_code ec;
+        if (fs::exists(p, ec)) {
+            h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (h) break;
+        }
+    }
+    if (!h) return false;
+    using AutoProfFn = int (*)(int, RuntimeHwPlanAbi*);
+    auto fn = reinterpret_cast<AutoProfFn>(dlsym(h, "laminar_hw_autoprofile"));
+    if (!fn) {
+        dlclose(h);
+        return false;
+    }
+    RuntimeHwPlanAbi raw{};
+    int rc = fn(num_gpus_, &raw);
+    dlclose(h);
+    if (rc != 0 || raw.ndev != num_gpus_) return false;
+
+    HardwareTopologyPlan out{};
+    out.valid = true;
+    out.num_gpus = raw.ndev;
+    out.n_cus = raw.n_cus;
+    out.num_xccs = raw.num_xccs;
+    out.cus_per_xcc = raw.cus_per_xcc;
+    out.num_aids = raw.num_aids;
+    out.profile_ms = raw.profile_ms;
+    std::memcpy(out.aid_of_xcc, raw.aid_of_xcc, sizeof(out.aid_of_xcc));
+    std::memcpy(out.fast_lat_xcc, raw.fast_lat_xcc, sizeof(out.fast_lat_xcc));
+    std::memcpy(out.fast_bw_xcc, raw.fast_bw_xcc, sizeof(out.fast_bw_xcc));
+    std::memcpy(out.xcc_peer_map, raw.xcc_peer_map, sizeof(out.xcc_peer_map));
+    out.aid_routing_valid = (raw.num_xccs == 8 && raw.num_aids >= 2);
+
+    SpatialPartitionPlan sp{};
+    sp.valid = raw.spatial_cu_mask_valid;
+    sp.total_cus = raw.n_cus;
+    sp.decode_cus = raw.spatial_decode_cus;
+    sp.bulk_cus = raw.spatial_bulk_cus;
+    sp.mask_words = raw.spatial_cu_mask_words;
+    std::memcpy(sp.decode_mask, raw.spatial_decode_mask, sizeof(sp.decode_mask));
+    std::memcpy(sp.bulk_mask, raw.spatial_bulk_mask, sizeof(sp.bulk_mask));
+    std::memcpy(sp.decode_mask_per_gpu, raw.spatial_decode_mask_per_gpu, sizeof(sp.decode_mask_per_gpu));
+    std::memcpy(sp.bulk_mask_per_gpu, raw.spatial_bulk_mask_per_gpu, sizeof(sp.bulk_mask_per_gpu));
+    sp.decode_overhead = raw.spatial_decode_overhead;
+    sp.overlap_ratio = raw.spatial_overlap_ratio;
+    sp.wide_valid = raw.spatial_wide_valid;
+    sp.wide_decode_cus = raw.spatial_wide_decode_cus;
+    sp.wide_bulk_cus = raw.spatial_wide_bulk_cus;
+    std::memcpy(sp.wide_decode_mask_per_gpu, raw.spatial_wide_decode_mask_per_gpu, sizeof(sp.wide_decode_mask_per_gpu));
+    std::memcpy(sp.wide_bulk_mask_per_gpu, raw.spatial_wide_bulk_mask_per_gpu, sizeof(sp.wide_bulk_mask_per_gpu));
+    sp.wide_decode_overhead = raw.spatial_wide_decode_overhead;
+    sp.wide_overlap_ratio = raw.spatial_wide_overlap_ratio;
+    sp.compute_dec_ovh = raw.spatial_compute_dec_ovh;
+    sp.hbm_dec_ovh = raw.spatial_hbm_dec_ovh;
+    sp.hbm_nt_dec_ovh = raw.spatial_hbm_nt_dec_ovh;
+    sp.xgmi_dec_ovh = raw.spatial_xgmi_dec_ovh;
+    sp.nt_bypass_helps_mall = raw.nt_bypass_helps_mall;
+    sp.gate_hbm_phase_during_decode = raw.gate_hbm_phase_during_decode;
+    sp.gate_xgmi_phase_during_decode = raw.gate_xgmi_phase_during_decode;
+    out.spatial = sp;
+
+    hw_plan_ = out;
+    if (sp.valid) {
+        apply_spatial_plan(sp);
+    }
+    return true;
 }
 
 namespace {

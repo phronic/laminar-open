@@ -12,6 +12,7 @@
 #include "laminar/models/mimo_v2/mimo_model.hpp"
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
+#include "laminar/runtime/gpu_runtime.hpp"
 #include "laminar/runtime/lam_cache.hpp"
 #include "laminar/runtime/hf_hub.hpp"
 #include "laminar/server/http_server.hpp"
@@ -2472,6 +2473,294 @@ void test_cli_parser_and_topology_contract() {
     std::printf("  [PASS] test_cli_parser_and_topology_contract (declarative CliParser + enforced 4&8-GPU / 8-only-if->4-GPU policy)\n");
 }
 
+void test_second_architecture_public_contract_and_conformance() {
+    // Proves a completely distinct second architecture (e.g. GLM/DeepSeek-style MTP-4 MoE + recurrent hybrid state,
+    // max_spec_block=4, buckets={2,3,4}, non-AQL `used_spec_decode=true`, custom `plan_elastic_spec()`,
+    // layer-sliced prefill, shadow streaming, DP+EP finish hook, and `effective_state_pool_slots()`) works
+    // end-to-end strictly against Laminar's public headers with ZERO MiMo assumptions!
+    class SyntheticMtp4HybridModel final : public ModelPackage {
+    public:
+        SyntheticMtp4HybridModel() { eos_.insert(2); }
+        std::string model_type() const override { return "synthetic_mtp4_moe"; }
+        std::string hf_architecture() const override { return "SyntheticMtp4MoeForCausalLM"; }
+        int vocab_size() const override { return 4096; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        int num_layers() const override { return 24; }
+        int hidden_size() const override { return 6144; }
+        int max_position_embeddings() const override { return 131072; }
+        ModelTopologySpec topology_spec() const override {
+            return ModelTopologySpec{{4, 8}, true, 240, true, ""};
+        }
+        EngineCapabilities capabilities() const override {
+            EngineCapabilities c{};
+            c.num_layers = 24;
+            c.num_experts = 128;
+            c.ep_size = 8;
+            c.max_spec_block = 4;               // MTP-3 -> verify width W=4 (NOT 8!)
+            c.max_batch_size = 32;
+            c.max_spec_burst_steps = 3;
+            c.dp_ep_min_bs = 33;
+            c.dp_ep_max_bs = 128;
+            c.spatial_max_tp_bs = 16;
+            c.piggyback_max_decode_seqs = 16;
+            c.piggyback_max_total_tokens = 1024;
+            c.spec_width_buckets = {2, 3, 4};   // Architecture-specific graph buckets!
+            c.elastic_ragged_spec = true;
+            c.expert_affinity_weaving = true;
+            c.gpu_resident_burst = true;
+            c.dp_ep_gpu_resident = true;
+            return c;
+        }
+        ModelCacheSpec cache_spec() const override {
+            ModelCacheSpec s{};
+            s.num_transfer_layers = 24;
+            s.has_full_attention = true;
+            s.has_recurrent_state = true;
+            s.kv_groups.push_back({"full_attn", 16, 4096, -1});
+            s.state_groups.push_back({"deltanet_ssm", 8, 65536, 64});
+            return s;
+        }
+        int effective_kv_pool_tokens() const override { return 8192; }
+        int effective_state_pool_slots() const override { return 40; }
+        bool plan_elastic_spec(
+            const std::vector<GenerationRequest*>& reqs,
+            const LaminarConfig&,
+            double,
+            ElasticSpecPlan& out_plan) const override {
+            plan_elastic_calls_++;
+            out_plan.req_w.clear();
+            out_plan.max_w = 2;
+            for (auto* r : reqs) {
+                int w = (r->accept_ema >= 2.5) ? 4 : 3;
+                out_plan.req_w.push_back(w);
+                out_plan.max_w = std::max(out_plan.max_w, w);
+            }
+            return true;
+        }
+        void load() override {}
+        std::string default_reasoning_parser() const override { return "think_tag"; }
+        std::string default_tool_call_parser() const override { return ""; }
+        std::vector<int32_t> encode_text(std::string_view text) const override {
+            std::vector<int32_t> ids;
+            for (unsigned char ch : text) ids.push_back(10 + (static_cast<int32_t>(ch) % 200));
+            if (ids.empty()) ids.push_back(10);
+            return ids;
+        }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+            std::string s;
+            for (int32_t id : ids) s += static_cast<char>('a' + (id % 26));
+            return s;
+        }
+        PreparedInputs prepare_chat_inputs(const Json& msgs, const Json&, bool, bool) const override {
+            PreparedInputs p;
+            std::string acc = "sys:";
+            if (msgs.is_array()) {
+                for (const auto& m : msgs.as_array()) {
+                    if (m.contains("content") && m["content"].is_string()) acc += m["content"].as_string();
+                }
+            }
+            p.prompt_token_ids = encode_text(acc);
+            return p;
+        }
+        StepOutput prefill_chunk(
+            GenerationRequest& req, int chunk_start, int chunk_end, bool is_last_chunk, bool) override {
+            // Verify slot-0 reservation invariant & active_state_slot validity
+            for (int p = chunk_start; p < chunk_end; ++p) {
+                assert(p < static_cast<int>(req.kv_slot_ids.size()) && req.kv_slot_ids[p] >= 1);
+            }
+            assert(req.active_state_slot >= 0 && req.active_state_slot < effective_state_pool_slots());
+            StepOutput out;
+            out.step_ms = 1.2;
+            if (is_last_chunk) {
+                out.next_token_ids = {100};
+                out.draft_next_tokens = {101, 102, 103};  // W-1 = 3
+            }
+            return out;
+        }
+        std::pair<bool, StepOutput> prefill_chunk_sliced(
+            GenerationRequest& req, int chunk_start, int chunk_end, bool is_last_chunk,
+            int max_layers, ExecutionLane, bool) override {
+            int next_l = std::min(num_layers(), req.prefill_layer_cursor + std::max(1, max_layers));
+            if (next_l < num_layers()) {
+                req.prefill_layer_cursor = next_l;
+                StepOutput partial;
+                partial.step_ms = 0.5;
+                return {false, partial};
+            }
+            req.prefill_layer_cursor = 0;
+            return {true, prefill_chunk(req, chunk_start, chunk_end, is_last_chunk, false)};
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(
+            const std::vector<GenerationRequest*>& reqs) override {
+            std::unordered_map<std::string, StepOutput> outs;
+            for (auto* r : reqs) {
+                StepOutput o;
+                o.next_token_ids = {120};
+                o.step_ms = 0.8;
+                outs.emplace(r->request_id, std::move(o));
+            }
+            return outs;
+        }
+        StepOutput spec_decode_step(GenerationRequest& req, int burst_steps, ExecutionLane) override {
+            assert(static_cast<int>(req.kv_slot_ids.size()) >= req.total_len() + 4);
+            StepOutput o;
+            o.used_spec_decode = true;  // Strictly uses model-agnostic flag (NOT used_aql_switch!)
+            o.spec_steps_executed = std::max(1, burst_steps);
+            o.step_ms = 0.6;
+            for (int s = 0; s < o.spec_steps_executed; ++s) {
+                o.next_token_ids.push_back(200 + s * 2);
+                o.next_token_ids.push_back(201 + s * 2);
+            }
+            o.accepted_count = static_cast<int>(o.next_token_ids.size());
+            o.draft_next_tokens = {210, 211, 212};
+            return o;
+        }
+        bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const override {
+            return !reqs.empty() && static_cast<int>(reqs.size()) <= 128;
+        }
+        bool spec_decode_batch_launch_async(
+            const std::vector<GenerationRequest*>& reqs,
+            int burst_steps,
+            const ElasticSpecPlan* elastic,
+            ExecutionLane) override {
+            if (elastic) {
+                assert(elastic->max_w >= 2 && elastic->max_w <= 4);  // NEVER snapped to MiMo {3,4,6,8} > 4!
+                assert(elastic->req_w.size() == reqs.size());
+                last_elastic_max_w_ = elastic->max_w;
+            }
+            inflight_ids_.clear();
+            for (auto* r : reqs) inflight_ids_.push_back(r->request_id);
+            inflight_burst_ = std::max(1, burst_steps);
+            shadow_step_ = 0;
+            return true;
+        }
+        bool spec_decode_batch_continue_async(int burst_steps) override {
+            if (inflight_ids_.empty()) return false;
+            // Shadow-streamed strictly from GPU/internal state (does NOT depend on req->output_token_ids!)
+            inflight_burst_ = std::max(1, burst_steps);
+            shadow_step_++;
+            shadow_continue_calls_++;
+            return true;
+        }
+        std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override {
+            std::unordered_map<std::string, StepOutput> outs;
+            for (const auto& id : inflight_ids_) {
+                StepOutput o;
+                o.used_spec_decode = true;
+                o.spec_steps_executed = inflight_burst_;
+                o.step_ms = 0.7;
+                for (int s = 0; s < inflight_burst_; ++s) {
+                    o.next_token_ids.push_back(300 + shadow_step_ * 4 + s);
+                    o.next_token_ids.push_back(301 + shadow_step_ * 4 + s);
+                }
+                o.accepted_count = static_cast<int>(o.next_token_ids.size());
+                o.draft_next_tokens = {350, 351, 352};
+                outs.emplace(id, std::move(o));
+            }
+            return outs;
+        }
+        void on_request_finished(GenerationRequest&) override { finished_calls_++; }
+        void on_requests_finished(const std::vector<GenerationRequest*>& reqs) override {
+            finished_calls_ += static_cast<int>(reqs.size());
+        }
+        Json runtime_info() const override {
+            Json j = Json::object();
+            j["architecture"] = Json(hf_architecture());
+            j["spec_type"] = Json("mtp4");
+            return j;
+        }
+
+        mutable int plan_elastic_calls_ = 0;
+        int shadow_continue_calls_ = 0;
+        int finished_calls_ = 0;
+        int last_elastic_max_w_ = 0;
+    private:
+        std::unordered_set<int32_t> eos_;
+        std::vector<std::string> inflight_ids_;
+        int inflight_burst_ = 1;
+        int shadow_step_ = 0;
+    };
+
+    // 1. Run reusable ModelPackage conformance suite directly on our brand-new architecture!
+    SyntheticMtp4HybridModel model;
+    run_model_package_conformance_tests(model, 4);
+    run_model_package_conformance_tests(model, 8);
+    assert(model.shadow_continue_calls_ >= 1);
+    assert(model.finished_calls_ >= 2);
+
+    // 2. Drive the brand-new architecture through the real LaminarScheduler (multi-request speculative + shadow streaming)
+    LaminarConfig cfg;
+    cfg.tp_size = 8;
+    cfg.max_num_seqs = 16;
+    cfg.kv_pool_tokens = 256;       // Intentionally tiny to verify effective_kv_pool_tokens() = 8192 takes over!
+    cfg.state_pool_slots = 4;       // Intentionally tiny to verify effective_state_pool_slots() = 40 takes over!
+    cfg.enable_prefix_cache = true;
+    cfg.enable_elastic_spec = true;
+    cfg.spec_burst_steps = 2;
+    LaminarScheduler sched(cfg, model);
+    sched.start();
+
+    std::atomic<int> done_cnt{0};
+    for (int i = 0; i < 4; ++i) {
+        auto req = std::make_shared<GenerationRequest>();
+        req->request_id = "mtp4-req-" + std::to_string(i);
+        req->prompt_token_ids = model.encode_text("hello second architecture " + std::to_string(i));
+        req->sampling.temperature = 0.0f;
+        req->sampling.max_tokens = 12;
+        req->parse_chat = false;
+        req->on_delta = [&](const EngineOutputDelta&, bool done) {
+            if (done) done_cnt.fetch_add(1);
+        };
+        sched.submit(req);
+    }
+    for (int ms = 0; ms < 4000 && done_cnt.load() < 4; ++ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    sched.stop();
+    assert(done_cnt.load() == 4);
+    Json st = sched.snapshot_metrics();
+    assert(st.at("kv_cache").at("total_slots").as_int() == 8191);                     // 8192 - 1 reserved slot 0
+    assert(st.at("kv_cache").at("state_cache").at("gpu_total_slots").as_int() == 40); // From effective_state_pool_slots()!
+    assert(st.at("spec_steps_total").as_int() > 0);                                   // Driven by `used_spec_decode=true` (NOT used_aql_switch!)
+    assert(st.at("spec_accepted_tokens_total").as_int() >= 40);                       // 4 requests * ~12 tokens via MTP-4
+    assert(model.plan_elastic_calls_ > 0);                                            // Custom model Elastic-W planner invoked by Scheduler!
+    assert(model.last_elastic_max_w_ >= 2 && model.last_elastic_max_w_ <= 4);
+
+    // 3. Verify `EngineCapabilities::snap_spec_width_bucket()` across arbitrary architecture bucket lists
+    EngineCapabilities mtp_caps{};
+    mtp_caps.max_spec_block = 4;
+    mtp_caps.spec_width_buckets = {2, 3, 4};
+    assert(mtp_caps.snap_spec_width_bucket(2) == 2);
+    assert(mtp_caps.snap_spec_width_bucket(3) == 3);
+    assert(mtp_caps.snap_spec_width_bucket(5) == 4);
+    EngineCapabilities dflash_caps{};
+    dflash_caps.max_spec_block = 8;
+    dflash_caps.spec_width_buckets = {3, 4, 6, 8};
+    assert(dflash_caps.snap_spec_width_bucket(2) == 3);
+    assert(dflash_caps.snap_spec_width_bucket(5) == 6);
+    assert(dflash_caps.snap_spec_width_bucket(7) == 8);
+    EngineCapabilities open_caps{};
+    open_caps.max_spec_block = 6;
+    assert(open_caps.snap_spec_width_bucket(5) == 5);
+
+    // 4. Verify reusable `GpuRuntime::run_hardware_autoprofile()` end-to-end on real GPU hardware!
+    {
+        laminar::rt::GpuRuntime rt;
+        rt.init_devices(1);
+        bool ok = rt.run_hardware_autoprofile();
+        assert(ok);
+        const auto& hw = rt.hardware_plan();
+        assert(hw.valid && hw.num_gpus == 1 && hw.n_cus >= 64 && hw.num_xccs >= 1);
+        assert(rt.spatial_cu_mask_valid());
+        assert(rt.spatial_plan().decode_cus > 0 && rt.spatial_plan().bulk_cus > 0);
+        assert(rt.lane_stream(0, ExecutionLane::SpatialExpress) != rt.stream(0));
+        assert(rt.lane_stream(0, ExecutionLane::SpatialBulk) != rt.bulk_stream(0));
+        assert(rt.lane_blas(0, ExecutionLane::SpatialExpress) != nullptr);
+    }
+
+    std::printf("  [PASS] test_second_architecture_public_contract_and_conformance (MTP-4 MoE + recurrent state + custom Elastic-W + shadow streaming + GpuRuntime autoprofile + conformance suite)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2493,6 +2782,7 @@ int main() {
     test_model_package_plugin_contract();
     test_hf_hub_resolution_and_cache();
     test_cli_parser_and_topology_contract();
+    test_second_architecture_public_contract_and_conformance();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

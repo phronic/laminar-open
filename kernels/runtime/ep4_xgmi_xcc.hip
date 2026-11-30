@@ -1305,3 +1305,10 @@ extern "C" int ep4_xgmi_combine_f16_fp8(const Ep4FusedParams* p, int grid_wgs, v
     hipLaunchKernelGGL(ep4_combine_f16_fp8_xcc_kernel, dim3(grid), dim3(256), 0, (hipStream_t)stream, *p);
     return (int)hipGetLastError();
 }
+
+// Model-agnostic startup hardware auto-profiler entrypoint (no EP4 IPC allocation, works for any architecture!)
+extern "C" int laminar_hw_autoprofile(int num_gpus, RuntimeHwPlan* out_plan) {
+    if (!out_plan || num_gpus < 1 || num_gpus > 8) return -1;
+    *out_plan = run_startup_hw_autoprofile(num_gpus);
+    return (out_plan->ndev == num_gpus) ? 0 : -2;
+}

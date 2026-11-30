@@ -133,18 +133,57 @@ struct EngineOutputDelta {
     double decode_ms = 0.0;
 };
 
+/// Result returned by a single model forward/verify/decode call (`prefill_chunk`, `decode_step`,
+/// `spec_decode_step`, `spec_decode_batch*`, `prefill_batch`).
+///
+/// CONTRACT:
+/// - `prefill_chunk(..., is_last_chunk=false)`: leave `next_token_ids` EMPTY.
+/// - `prefill_chunk(..., is_last_chunk=true)` & `prefill_batch`: emit 1 first generated token in `next_token_ids`
+///   (and optional initial speculative `draft_next_tokens` of length `<= max_spec_block - 1`).
+/// - `decode_step`: emit 1 generated token per request in `next_token_ids`.
+/// - `spec_decode_*`: emit `1 .. (burst_steps * W)` accepted tokens in `next_token_ids`, set
+///   `used_spec_decode = true` (or legacy alias `used_aql_switch = true`), set `spec_steps_executed`
+///   to the number of verify steps executed (`>= 1`), and populate `draft_next_tokens` (length `<= max_spec_block - 1`).
 struct StepOutput {
-    std::vector<int32_t> next_token_ids;
-    std::vector<float> logits;  // Optional host FP32 logits when sampling needs them
-    int accepted_count = 1;
-    int spec_steps_executed = 0;
-    std::vector<int32_t> draft_next_tokens;
-    double step_ms = 0.0;
-    bool used_aql_switch = false;
+    std::vector<int32_t> next_token_ids;    // Model -> Scheduler: newly generated/accepted token IDs
+    std::vector<float> logits;              // Model -> Scheduler (optional): host FP32 logits if host sampling used
+    int accepted_count = 1;                 // Model -> Scheduler: count of accepted tokens (= next_token_ids.size())
+    int spec_steps_executed = 0;            // Model -> Scheduler: verify steps executed (>0 for speculative decode)
+    std::vector<int32_t> draft_next_tokens; // Model -> Scheduler: next step's draft tokens (len <= max_spec_block - 1)
+    double step_ms = 0.0;                   // Model -> Scheduler: per-step GPU latency in ms (drives DualQueueController)
+    bool used_spec_decode = false;          // Model -> Scheduler: true when speculative verify ran (drives spec telemetry)
+    bool used_aql_switch = false;           // Legacy alias for `used_spec_decode` (either flag enables spec telemetry)
 };
 
 using DeltaCallback = std::function<void(const EngineOutputDelta& delta, bool done)>;
 
+/// Per-request state shared between `LaminarScheduler` and `ModelPackage`.
+///
+/// EXACT FIELD READ/WRITE OWNERSHIP CONTRACT:
+///   [S->M] Scheduler writes before calling ModelPackage; ModelPackage MUST treat as read-only:
+///     - `request_id`, `prompt_token_ids`, `sampling`, `tools`, `tool_choice`, `parse_chat`, `aborted`
+///     - `kv_slot_ids`: physical KV slot ID per logical position `[0 .. kv_slot_ids.size())`.
+///       INVARIANT: slot `0` is ALWAYS reserved as a safe dummy/padding slot (never allocated to real tokens!).
+///       Guaranteed `kv_slot_ids.size() >= total_len() + max_spec_block` before every decode/verify call.
+///     - `prefill_cursor`: tokens already prefilled `[0 .. prefill_cursor)` (advanced by Scheduler after chunk completes).
+///     - `cached_prefix_len`, `gpu_cached_prefix_len`, `cpu_restored_prefix_len`, `state_cached_prefix_len`
+///     - `active_state_slot`: allocated GPU state slot index `[0 .. effective_state_pool_slots())` (or -1 if stateless).
+///     - `swa_ring_slot`: equals `active_state_slot` when `cache_spec().swa_ring_decoupled == true` (else -1).
+///       Physical SWA ring base slot for position `p` is `1 + swa_ring_slot * swa_ring_stride + (p % swa_ring_stride)`.
+///     - `h2d_layer_consumer_id`, `h2d_layer_fence_id`: active layer-wise HiCache H2D handle (`consumer_id >= 0` -> call
+///       `kv_transfer_backend()->wait_layer_h2d_on_compute({consumer_id, fence_id}, lid)` before attention on layer `lid`).
+///     - `output_token_ids`: tokens already committed by Scheduler (last generated token is `output_token_ids.back()`).
+///       NOTE: during `spec_decode_batch_continue_async()`, Scheduler calls `continue_async()` BEFORE appending the
+///       just-collected burst's tokens into `output_token_ids` so CPU detokenize overlaps GPU execution!
+///     - `pending_draft_tokens`: draft tokens from prior step's `StepOutput::draft_next_tokens` (0..max_spec_block-1).
+///     - `accept_ema`, `target_spec_width`: rolling acceptance EMA & Scheduler-selected elastic verify width.
+///   [M<->S] ModelPackage writes, Scheduler reads (and resets/forwards cleanly):
+///     - `multimodal`: ModelPackage may cache encoded embeddings (`encoded_bf16_host`, `encoded`) during first prefill.
+///     - `prefill_layer_cursor`: ModelPackage advances `0 -> lid_end` across `prefill_chunk_sliced()` calls and MUST
+///       reset to `0` when returning `chunk_done == true`.
+///     - `dp_rank`, `tp4_kv_valid_len`, `dp4_kv_valid_len`: ModelPackage owns DP+EP placement & KV sync watermarks
+///       (Scheduler resets none of them and invokes `on_request_finished()`/`on_requests_finished()` before radix commit).
+///     - `draft_confidence`, `expert_affinity`: ModelPackage updates online to feed Elastic-W and Expert-Affinity Weaving.
 struct GenerationRequest {
     std::string request_id;
     std::vector<int32_t> prompt_token_ids;
@@ -155,7 +194,7 @@ struct GenerationRequest {
     bool parse_chat = true;
     DeltaCallback on_delta;
 
-    // Runtime state managed by Scheduler
+    // Runtime state managed across Scheduler & ModelPackage (see ownership contract above)
     RequestState state = RequestState::Waiting;
     std::vector<int32_t> kv_slot_ids;
     int prefill_cursor = 0;
@@ -163,24 +202,24 @@ struct GenerationRequest {
     int gpu_cached_prefix_len = 0;
     int cpu_restored_prefix_len = 0;
     int32_t active_state_slot = -1;
-    int32_t swa_ring_slot = -1;         // Decoupled SWA circular ring slot index (-1 = legacy monolithic KV)
+    int32_t swa_ring_slot = -1;         // Decoupled SWA circular ring slot index (-1 = non-SWA / monolithic KV)
     int state_cached_prefix_len = 0;
-    int h2d_layer_consumer_id = -1;     // Furnace LayerDoneCounter consumer slot (-1 = no layer-wise H2D in flight)
+    int h2d_layer_consumer_id = -1;     // LayerDoneCounter consumer slot (-1 = no layer-wise H2D in flight)
     uint64_t h2d_layer_fence_id = 0;    // Non-zero when async layer-wise Host->GPU KV load-back is in flight
     int prefill_layer_cursor = 0;       // Mode 2 layer-sliced prefill resumption cursor (0..num_layers)
     int prefill_slice_chunk_start = 0;
     int prefill_slice_chunk_end = 0;
-    int dp_rank = -1;                   // Assigned DP rank (0..3) when active in DP4+EP4 mode (-1 = unassigned)
-    int tp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in TP4 KV slabs across GPUs 0..3
-    int dp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in DP4 KV slab on GPU `dp_rank`
+    int dp_rank = -1;                   // Assigned DP rank (0..tp_size-1) when active in DP+EP mode (-1 = unassigned)
+    int tp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in TP KV slabs across all ranks
+    int dp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in DP KV slab on GPU `dp_rank`
     std::vector<int32_t> output_token_ids;
     std::vector<int32_t> pending_draft_tokens;
     FinishReason finish_reason = FinishReason::None;
     int spec_accepted_total = 0;
     int spec_steps_total = 0;
     double accept_ema = 0.0;            // Live rolling EMA of accepted tokens/step for elastic K(B)
-    int target_spec_width = 8;          // Engine-assigned per-request ragged verify width W_i in [2..8]
-    float draft_confidence = 1.0f;      // Live DFlash confidence signal for elastic width trimming
+    int target_spec_width = 8;          // Engine-assigned per-request ragged verify width W_i in [2..max_spec_block]
+    float draft_confidence = 1.0f;      // Live draft confidence signal [0..1] for elastic width trimming
     ExpertAffinityProfile expert_affinity; // Online MoE router affinity fingerprint for DP/EP placement & weaving
     std::chrono::steady_clock::time_point created_at = std::chrono::steady_clock::now();
     std::optional<std::chrono::steady_clock::time_point> first_token_at;

@@ -91,7 +91,9 @@ LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model
           model.kv_transfer_backend(),
           parse_write_policy(cfg.hicache_write_policy),
           cfg.hicache_write_through_threshold,
-          cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots,
+          model.effective_state_pool_slots() > 0
+              ? model.effective_state_pool_slots()
+              : (cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots),
           cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
           model.state_transfer_backend()) {
     register_builtin_parsers();
@@ -319,13 +321,15 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         req.first_token_at = std::chrono::steady_clock::now();
     }
 
-    req.pending_draft_tokens = (!out.draft_next_tokens.empty() && out.draft_next_tokens.size() <= 15)
+    const int max_draft_len = std::max(0, model_.capabilities().max_spec_block - 1);
+    req.pending_draft_tokens = (!out.draft_next_tokens.empty() &&
+                                static_cast<int>(out.draft_next_tokens.size()) <= std::max(15, max_draft_len))
                                    ? out.draft_next_tokens
                                    : std::vector<int32_t>{};
 
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (out.used_aql_switch) {
+        if (out.used_spec_decode || out.used_aql_switch) {
             int acc_n = std::max(1, static_cast<int>(accepted.size()));
             int s_cnt = std::max(1, out.spec_steps_executed);
             req.spec_accepted_total += acc_n;
@@ -451,8 +455,10 @@ bool LaminarScheduler::step_once() {
     const SpatialPartitionPlan sp_plan = cfg_.enable_spatial_partition && caps.spatial_dual_queue
                                              ? model_.spatial_plan() : SpatialPartitionPlan{};
     const bool spatial_enabled = cfg_.enable_spatial_partition && caps.spatial_dual_queue && sp_plan.valid;
+    const int max_spatial_tp_bs = std::max(2, caps.spatial_max_tp_bs);
     const auto spatial_tp_batch = [&](int n) {
-        return n >= 2 && n <= 32 && !(caps.dp_ep_gpu_resident && n >= caps.dp_ep_min_bs && n <= caps.dp_ep_max_bs);
+        return n >= 2 && n <= max_spatial_tp_bs &&
+               !(caps.dp_ep_gpu_resident && n >= caps.dp_ep_min_bs && n <= caps.dp_ep_max_bs);
     };
     bool has_non_pb_prefill = false;
     bool has_established_decode = false;
@@ -512,9 +518,9 @@ bool LaminarScheduler::step_once() {
             bool can_piggyback_now = cfg_.enable_piggyback && model_.supports_piggyback() &&
                                      has_decode && has_piggyback_eligible_prefill &&
                                      !cold_wave_burst && !long_prefill_due &&
-                                     active_dec_count >= 1 &&
-                                     active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64) &&
-                                     !model_.is_bulk_slice_running();
+                                    active_dec_count >= 1 &&
+                                    active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, std::max(1, caps.piggyback_max_decode_seqs)) &&
+                                    !model_.is_bulk_slice_running();
             // Established decoders ALWAYS interleave with prefill_batch (never starve decoders behind endless prefill waves!)
             const bool decode_due = has_established_decode && (prefill_turns_since_decode_ >= 1);
             has_batchable_short_prefill = (!can_piggyback_now) && !decode_due &&
@@ -533,13 +539,20 @@ bool LaminarScheduler::step_once() {
                        decode_due_after_prefill ||
                        (spatial_mode && !phase_split_mode && bulk_running) ||
                        (!has_batchable_short_prefill && !long_prefill_due && cfg_.enable_piggyback && model_.supports_piggyback() &&
-                        has_piggyback_eligible_prefill &&
-                        active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64)) ||
-                       (!has_batchable_short_prefill && !long_prefill_due && decode_turns_since_prefill_ < max_dec_turns));
+                       has_piggyback_eligible_prefill &&
+                       active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, std::max(1, caps.piggyback_max_decode_seqs))) ||
+                      (!has_batchable_short_prefill && !long_prefill_due && decode_turns_since_prefill_ < max_dec_turns));
     if (run_decode) {
         std::vector<std::shared_ptr<GenerationRequest>> reqs_sp;
         std::vector<GenerationRequest*> reqs_raw;
-        const int max_blk_reserve = (cfg_.spec_block_size == 16 || (cfg_.adaptive_spec && cfg_.spec_block_size == 0)) ? 16 : 8;
+        const int cap_max_blk = std::max(1, caps.max_spec_block);
+        const int cap_max_burst = std::clamp(caps.max_spec_burst_steps, 1, 8);
+        const int max_blk_reserve =
+            (cfg_.spec_block_size >= 2)
+                ? std::max(cap_max_blk, cfg_.spec_block_size)
+                : ((cfg_.adaptive_spec && cfg_.spec_block_size == 0 && cap_max_blk >= 8)
+                       ? std::max(16, cap_max_blk)
+                       : std::max(cap_max_blk, 2));
         std::vector<std::shared_ptr<GenerationRequest>> pb_sp;
         std::vector<PiggybackPrefillItem> pb_items;
         int pb_total_toks = 0;
@@ -587,12 +600,13 @@ bool LaminarScheduler::step_once() {
 
             // Collect piggybackable short/medium prefill chunks onto this decode batch!
             const int dec_n = static_cast<int>(reqs_raw.size());
-            const int pb_max_dec = std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64);
-            const int pb_cfg_tok = std::clamp(cfg_.piggyback_max_tokens, 64, 2048);
+            const int pb_max_dec = std::clamp(cfg_.piggyback_max_decode_seqs, 1, std::max(1, caps.piggyback_max_decode_seqs));
+            const int pb_max_tok_cap = std::max(64, caps.piggyback_max_total_tokens);
+            const int pb_cfg_tok = std::clamp(cfg_.piggyback_max_tokens, 64, pb_max_tok_cap);
             const bool solo_greedy_pb = (dec_n == 1 && reqs_raw[0]->sampling.is_greedy());
             const int pb_solo_cap = std::min(pb_cfg_tok, 512);
             const int pb_tok_budget = std::min(solo_greedy_pb ? pb_solo_cap : pb_cfg_tok,
-                                               std::max(0, 2048 - dec_n * 8));
+                                               std::max(0, pb_max_tok_cap - dec_n * cap_max_blk));
             if (cfg_.enable_piggyback && model_.supports_piggyback() && has_prefill && !long_prefill_due &&
                 dec_n >= 1 && dec_n <= pb_max_dec && pb_tok_budget >= 1 && !bulk_running) {
                 std::vector<std::shared_ptr<GenerationRequest>> pb_cand_sp;
@@ -722,7 +736,7 @@ bool LaminarScheduler::step_once() {
             (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
              has_no_penalties(reqs_raw[0]->sampling) && model_.supports_speculative());
         const int dec_n = static_cast<int>(reqs_raw.size());
-        const int max_spec_batch = std::max(64, caps.dp_ep_max_bs);
+        const int max_spec_batch = std::max(std::max(1, caps.max_batch_size), caps.dp_ep_max_bs);
         const bool gpu_batch = !solo_greedy_aql && model_.supports_speculative() && dec_n <= max_spec_batch &&
                                model_.supports_gpu_resident_batch(reqs_raw);
         ExecutionLane dec_lane = ExecutionLane::FullChip;
@@ -747,7 +761,7 @@ bool LaminarScheduler::step_once() {
 
         if (solo_greedy_aql) {
             auto* req = reqs_raw[0];
-            int burst = std::clamp(cfg_.spec_burst_steps, 1, 4);
+            int burst = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
             if (has_prefill) burst = 1;  // Fine cadence while bulk prefill is active (or spatial concurrent!)
             int rem = req->sampling.max_tokens - static_cast<int>(req->output_token_ids.size());
             if (rem <= max_blk_reserve) burst = 1;
@@ -761,7 +775,8 @@ bool LaminarScheduler::step_once() {
         } else if (model_.supports_speculative() && dec_n <= max_spec_batch) {
             // Engine-Owned Slot-Sticky Expert-Affinity Queue Weaving:
             // Re-order ONLY when batch membership changes so steady-state GPU-resident page tables stay 100% zero-copy!
-            if (cfg_.enable_expert_weaving && caps.expert_affinity_weaving && reqs_raw.size() >= 3 && reqs_raw.size() <= 64) {
+            if (cfg_.enable_expert_weaving && caps.expert_affinity_weaving &&
+                reqs_raw.size() >= 3 && static_cast<int>(reqs_raw.size()) <= std::max(1, caps.max_batch_size)) {
                 bool same_set = (reqs_raw.size() == last_woven_batch_ids_.size());
                 if (same_set) {
                     std::unordered_set<std::string> prev_set(last_woven_batch_ids_.begin(), last_woven_batch_ids_.end());
@@ -809,46 +824,68 @@ bool LaminarScheduler::step_once() {
                     if (r->accept_ema > 0.05) { batch_ema_sum += r->accept_ema; ++batch_ema_cnt; }
                 }
                 double batch_ema = (batch_ema_cnt > 0) ? (batch_ema_sum / batch_ema_cnt) : 0.0;
-                elastic_plan.req_w.resize(B, 8);
-                // For high-batch (B >= 32), anchor the padded graph bucket ceiling `bucket_cap` on `batch_ema`
-                // (not the single loudest outlier out of 256 requests, which previously dragged W=4 -> W=6 = +50% cost!).
-                int bucket_cap = std::min(8, std::max(2, caps.max_spec_block));
-                if (B >= 3 && cfg_.spec_block_size == 0 && cfg_.adaptive_spec) {
-                    int bw = select_per_request_spec_width(
-                        B, cfg_.adaptive_spec, cfg_.spec_block_size,
-                        batch_ema, batch_ema, 0.0f, bucket_cap);
-                    // Promote high-batch DP+EP from W=4 -> W=6 only when whole-batch acceptance truly exceeds 3.75!
-                    if (B >= caps.dp_ep_min_bs && batch_ema >= 3.75) bw = std::max(bw, 6);
-                    bucket_cap = std::clamp(bw, 2, bucket_cap);
-                }
-                int max_w = 2, min_w = 8;
-                for (int b = 0; b < B; ++b) {
-                    int w = select_per_request_spec_width(
-                        B, cfg_.adaptive_spec, cfg_.spec_block_size,
-                        reqs_raw[b]->accept_ema, batch_ema, reqs_raw[b]->draft_confidence,
-                        bucket_cap);
-                    if (!reqs_raw[b]->pending_draft_tokens.empty()) {
-                        w = std::min(w, static_cast<int>(reqs_raw[b]->pending_draft_tokens.size()) + 1);
+                if (model_.plan_elastic_spec(reqs_raw, cfg_, batch_ema, elastic_plan) &&
+                    static_cast<int>(elastic_plan.req_w.size()) == B) {
+                    int min_w = std::max(2, cap_max_blk), max_w = 2, total_rows = 0;
+                    for (int b = 0; b < B; ++b) {
+                        int w = std::clamp(elastic_plan.req_w[b], 2, std::max(2, cap_max_blk));
+                        if (!reqs_raw[b]->pending_draft_tokens.empty()) {
+                            w = std::min(w, static_cast<int>(reqs_raw[b]->pending_draft_tokens.size()) + 1);
+                        }
+                        w = std::clamp(w, 2, std::max(2, cap_max_blk));
+                        reqs_raw[b]->target_spec_width = w;
+                        elastic_plan.req_w[b] = w;
+                        total_rows += w;
+                        max_w = std::max(max_w, w);
+                        min_w = std::min(min_w, w);
                     }
-                    w = std::clamp(w, 2, bucket_cap);
-                    reqs_raw[b]->target_spec_width = w;
-                    elastic_plan.req_w[b] = w;
-                    elastic_plan.total_active_rows += w;
-                    max_w = std::max(max_w, w);
-                    min_w = std::min(min_w, w);
+                    elastic_plan.total_active_rows = total_rows;
+                    elastic_plan.max_w = caps.snap_spec_width_bucket(
+                        elastic_plan.max_w >= max_w ? elastic_plan.max_w : max_w);
+                    elastic_plan.is_ragged = (min_w < elastic_plan.max_w);
+                    elastic_ptr = &elastic_plan;
+                } else {
+                    const int max_spec_cap = std::max(2, cap_max_blk);
+                    elastic_plan.req_w.resize(B, max_spec_cap);
+                    // For high-batch (B >= 32), anchor the padded graph bucket ceiling `bucket_cap` on `batch_ema`
+                    // (not the single loudest outlier out of 256 requests, which previously dragged W=4 -> W=6 = +50% cost!).
+                    int bucket_cap = max_spec_cap;
+                    if (B >= 3 && cfg_.spec_block_size == 0 && cfg_.adaptive_spec) {
+                        int bw = select_per_request_spec_width(
+                            B, cfg_.adaptive_spec, cfg_.spec_block_size,
+                            batch_ema, batch_ema, 0.0f, bucket_cap);
+                        // Promote high-batch DP+EP from W=4 -> W=6 only when whole-batch acceptance truly exceeds 3.75!
+                        if (caps.dp_ep_gpu_resident && B >= caps.dp_ep_min_bs && batch_ema >= 3.75) {
+                            bw = std::max(bw, std::min(6, bucket_cap));
+                        }
+                        bucket_cap = std::clamp(bw, 2, bucket_cap);
+                    }
+                    int max_w = 2, min_w = bucket_cap;
+                    for (int b = 0; b < B; ++b) {
+                        int w = select_per_request_spec_width(
+                            B, cfg_.adaptive_spec, cfg_.spec_block_size,
+                            reqs_raw[b]->accept_ema, batch_ema, reqs_raw[b]->draft_confidence,
+                            bucket_cap);
+                        if (!reqs_raw[b]->pending_draft_tokens.empty()) {
+                            w = std::min(w, static_cast<int>(reqs_raw[b]->pending_draft_tokens.size()) + 1);
+                        }
+                        w = std::clamp(w, 2, bucket_cap);
+                        reqs_raw[b]->target_spec_width = w;
+                        elastic_plan.req_w[b] = w;
+                        elastic_plan.total_active_rows += w;
+                        max_w = std::max(max_w, w);
+                        min_w = std::min(min_w, w);
+                    }
+                    elastic_plan.max_w = caps.snap_spec_width_bucket(max_w);
+                    elastic_plan.is_ragged = (min_w < elastic_plan.max_w);
+                    elastic_ptr = &elastic_plan;
                 }
-                // Keep bucket max_w in clean graph-cacheable set {3, 4, 6, 8}
-                if (max_w == 5) max_w = 6;
-                else if (max_w == 7) max_w = 8;
-                else if (max_w == 2) max_w = 3;
-                elastic_plan.max_w = max_w;
-                elastic_plan.is_ragged = (min_w < max_w);
-                elastic_ptr = &elastic_plan;
             }
 
+            const int step_stride = std::max(1, elastic_ptr ? elastic_ptr->max_w : cap_max_blk);
             auto compute_safe_burst = [&](const std::vector<GenerationRequest*>& batch, bool prefill_pending) -> int {
                 if (prefill_pending) return 1;
-                int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
+                int max_b = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
                 const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(batch.size()) >= caps.dp_ep_min_bs);
                 int target = (batch.size() <= 16) ? max_b : std::min(max_b, is_dp4_b ? 2 : 2);
                 int min_rem = 1000000;
@@ -856,10 +893,10 @@ bool LaminarScheduler::step_once() {
                     int rem = r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size());
                     min_rem = std::min(min_rem, rem);
                     int kv_headroom = static_cast<int>(r->kv_slot_ids.size()) - (r->total_len() - 1);
-                    int max_by_kv = std::max(1, (kv_headroom / 8) - 1);
+                    int max_by_kv = std::max(1, (kv_headroom / step_stride) - 1);
                     target = std::min(target, max_by_kv);
                 }
-                int max_by_rem = std::max(1, min_rem / 8);
+                int max_by_rem = std::max(1, min_rem / step_stride);
                 return std::clamp(std::min(target, max_by_rem), 1, max_b);
             };
 
@@ -905,15 +942,15 @@ bool LaminarScheduler::step_once() {
                                     int total_after = r->prompt_len() + cur_out;
                                     if (total_after >= cfg_.max_seq_len) { all_will_continue = false; break; }
                                     min_rem_after = std::min(min_rem_after, rem_after);
-                                    if (static_cast<int>(r->kv_slot_ids.size()) < total_after + 16) {
+                                    if (static_cast<int>(r->kv_slot_ids.size()) < total_after + std::max(2 * step_stride, 16)) {
                                         all_will_continue = false; break;
                                     }
                                 }
                                 if (all_will_continue) {
-                                    int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
+                                    int max_b = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
                                     const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(reqs_raw.size()) >= caps.dp_ep_min_bs);
                                     int tgt = (reqs_raw.size() == 1) ? max_b : std::min(max_b, is_dp4_b ? 2 : 2);
-                                    int max_by_rem = std::max(1, min_rem_after / 8);
+                                    int max_by_rem = std::max(1, min_rem_after / step_stride);
                                     next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
                                     can_shadow_continue = model_.spec_decode_batch_continue_async(next_burst);
                                 }

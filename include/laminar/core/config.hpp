@@ -52,10 +52,10 @@ struct LaminarConfig {
     int piggyback_max_decode_seqs = 32;   // Max active decode seqs eligible for piggybacking
     int spec_burst_steps = 4;
     bool enable_speculative = true;       // Enable model package's native speculative decoder (if present)
-    bool adaptive_spec = true;
-    int spec_block_size = 0;              // 0 = auto (adaptive K(B)), or fixed block_size in {3, 4, 5, 6, 8, 16}
-    bool enable_dp4_ep4 = true;           // Dual-Topology Hot-Switch: TP <-> DP+EP
-    int dp4_ep4_min_bs = 65;              // Batch size threshold to hot-switch to DP+EP
+    bool adaptive_spec = true;            // Dynamically adapt speculative block size K(B)
+    int spec_block_size = 0;              // 0 = auto adaptive, or explicit fixed verify width W
+    bool enable_dp4_ep4 = true;           // Dual-Topology Hot-Switch: TP <-> DP+EP (applies to 4-GPU & 8-GPU)
+    int dp4_ep4_min_bs = 65;              // Batch-size threshold to hot-switch from TP to DP+EP
     bool enable_multimodal = true;
     bool enable_vision = true;
     bool enable_audio = true;

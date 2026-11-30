@@ -15,6 +15,25 @@
 
 namespace laminar::rt {
 
+/// Model-agnostic startup hardware topology & spatial contention profile populated by
+/// `GpuRuntime::run_hardware_autoprofile()` (XCC/AID cluster discovery, per-peer fast xGMI
+/// XCC mappings, and 3-axis Compute/HBM/xGMI disjoint CU-mask spatial partition plans).
+struct HardwareTopologyPlan {
+    bool valid = false;
+    int num_gpus = 0;
+    int n_cus = 0;
+    int num_xccs = 0;
+    int cus_per_xcc = 0;
+    int num_aids = 0;
+    double profile_ms = 0.0;
+    int aid_of_xcc[8][8] = {};          // [gpu][xcc] -> AID cluster index
+    int fast_lat_xcc[8][8] = {};        // [src_gpu][dst_gpu] -> lowest-latency physical XCC
+    int fast_bw_xcc[8][8] = {};         // [src_gpu][dst_gpu] -> highest-BW physical XCC
+    int xcc_peer_map[8][8] = {};        // [gpu][xcc] -> assigned remote peer rank (-1 = local AID)
+    bool aid_routing_valid = false;     // true when xcc_peer_map is populated for all ranks
+    SpatialPartitionPlan spatial{};     // Disjoint CU-mask plan ready for `apply_spatial_plan()`
+};
+
 /// Model-agnostic multi-GPU HIP/rocBLAS/hipBLASLt runtime.
 ///
 /// Owns per-GPU contexts, P2P access, priority + spatial CU-masked HIP streams,
@@ -36,6 +55,12 @@ public:
     /// Initialize `num_gpus` devices (1..kMaxGpus), P2P links, streams, rocBLAS, and hipBLASLt.
     void init_devices(int num_gpus);
 
+    /// Run the built-in startup hardware auto-profiler (`liblaminar_xgmi[_tp8].so`), discovering
+    /// physical XCC/AID topology, per-peer 1-hop xGMI routing maps, and 3-axis Spatial Dual-Queue
+    /// CU masks, then automatically calling `apply_spatial_plan(hw_plan.spatial)` when valid.
+    /// Any new model package gets optimal spatial CU-masked streams & AID routing in one line!
+    bool run_hardware_autoprofile(const std::string& kernel_dir = "");
+
     /// Attach an auto-profiled spatial CU-mask plan and create disjoint CU-masked HIP streams & rocBLAS handles.
     void apply_spatial_plan(const SpatialPartitionPlan& plan);
 
@@ -45,10 +70,14 @@ public:
     int num_gpus() const { return num_gpus_; }
     bool devices_initialized() const { return devices_initialized_; }
 
+    const HardwareTopologyPlan& hardware_plan() const { return hw_plan_; }
+    const int* xcc_peer_map(int gpu) const { return hw_plan_.xcc_peer_map[gpu]; }
+    bool aid_routing_valid() const { return hw_plan_.aid_routing_valid; }
+    double hardware_profile_ms() const { return hw_plan_.profile_ms; }
+
     const SpatialPartitionPlan& spatial_plan() const { return spatial_plan_; }
     bool spatial_cu_mask_valid() const { return spatial_plan_.valid; }
     bool spatial_wide_valid() const { return spatial_plan_.wide_valid; }
-
     hipStream_t stream(int gpu) const { return streams_[gpu]; }
     hipStream_t comm_stream(int gpu) const { return comm_streams_[gpu]; }
     hipStream_t exp_stream(int gpu) const { return exp_streams_[gpu]; }
@@ -109,6 +138,7 @@ protected:
     int num_gpus_ = 0;
     bool devices_initialized_ = false;
     SpatialPartitionPlan spatial_plan_{};
+    HardwareTopologyPlan hw_plan_{};
     hipStream_t streams_[kMaxGpus]{};
     hipStream_t comm_streams_[kMaxGpus]{};
     hipStream_t exp_streams_[kMaxGpus]{};

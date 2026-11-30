@@ -222,23 +222,45 @@ struct DualQueueController {
     }
 };
 /// Mandatory engine capability contract every `ModelPackage` MUST declare via `capabilities()`.
-/// Adding a new model forces explicit opt-in / wiring to every Laminar 3.0 optimization.
+/// The core scheduler reads ONLY these fields (never architecture-specific constants) to drive:
+///   - Speculative decode headroom, draft-token limits, burst sizing, and elastic ragged verify width
+///   - Spatial Dual-Queue CU partitioning (`spatial_dual_queue`, `spatial_max_tp_bs`)
+///   - MoE Expert-Affinity Queue Weaving & EP placement (`num_experts`, `ep_size`, `expert_affinity_weaving`)
+///   - Live Dual-Topology TP <-> DP+EP hot-switching (`dp_ep_min_bs`, `dp_ep_max_bs`, `dp_ep_gpu_resident`)
+///   - Fused chunked-prefill + decode piggybacking (`piggyback_mixed_batch`, `piggyback_max_tokens`, `piggyback_max_decode_seqs`)
 struct EngineCapabilities {
     int num_layers = 0;
-    int num_experts = 0;          // 0 = dense model, >0 = MoE (enables Expert-Affinity Weaving)
-    int ep_size = 1;              // Expert-parallel ranks in DP+EP mode (e.g. 4)
-    int max_spec_block = 1;       // Max speculative verify width W (e.g. 8 or 16)
-    int dp_ep_min_bs = 65;        // Batch-size threshold to hot-switch TP -> DP+EP
-    int dp_ep_max_bs = 64;        // Max batch size supported in DP+EP mode (e.g. 256)
+    int num_experts = 0;                  // 0 = dense model, >0 = MoE (enables Expert-Affinity Weaving)
+    int ep_size = 1;                      // Expert-parallel ranks in DP+EP mode (e.g. 4 or 8)
+    int max_spec_block = 1;               // Max speculative verify width W in batched/solo decode (1 = non-speculative; e.g. 4 for MTP-3, 8 or 16 for DFlash)
+    int max_batch_size = 64;              // Max TP batch size supported in `decode_step` / `spec_decode_batch*` (default 64)
+    int max_spec_burst_steps = 4;         // Max consecutive GPU-resident steps per burst (1..8)
+    int dp_ep_min_bs = 65;                // Batch-size threshold to hot-switch TP -> DP+EP
+    int dp_ep_max_bs = 64;                // Max batch size supported in DP+EP mode (e.g. 256 on 4 GPUs, 512 on 8 GPUs)
+    int spatial_max_tp_bs = 32;           // Max TP decode batch size eligible for Spatial Dual-Queue overlap
+    int piggyback_max_decode_seqs = 64;   // Max active decode batch size supported by `spec_decode_and_prefill_batch`
+    int piggyback_max_total_tokens = 2048;// Max combined (decode + prefill) tokens supported by `spec_decode_and_prefill_batch`
+    std::vector<int> spec_width_buckets;  // Optional ascending graph-cacheable verify widths W (e.g. {2, 3, 4} or {3, 4, 6, 8}); empty = any W in [2..max_spec_block]
     bool spatial_dual_queue = false;      // Supports concurrent SpatialExpress + SpatialBulk lanes
     bool elastic_ragged_spec = false;     // Supports per-request ragged W_i inside batched verify/Mega-Graph
     bool expert_affinity_weaving = false; // Populates `ExpertAffinityProfile` from MoE router outputs
-    bool gpu_resident_burst = false;      // Supports zero-CPU multi-step GPU-resident bursts
+    bool gpu_resident_burst = false;      // Supports zero-CPU multi-step GPU-resident bursts (`spec_decode_batch_*_async`)
     bool dp_ep_gpu_resident = false;      // Supports zero-CPU GPU-resident DP+EP Mega-Graph bursts
     bool piggyback_mixed_batch = false;   // Supports fused prefill + decode in one forward pass
-    bool targeted_verify_head = false;    // Supports 1-launch W8A16 targeted verify + L0 prob pre-trim
-};
+    bool targeted_verify_head = false;    // Supports fast targeted verify + L0 prob pre-trim
 
+    /// Round a requested batch ceiling `w` up to the smallest supported bucket in `spec_width_buckets`,
+    /// clamped to `[2, max(2, max_spec_block)]`. When `spec_width_buckets` is empty, returns `w` clamped directly.
+    int snap_spec_width_bucket(int w) const {
+        const int hi = std::max(2, max_spec_block);
+        w = std::clamp(w, 2, hi);
+        if (spec_width_buckets.empty()) return w;
+        for (int b : spec_width_buckets) {
+            if (b >= w && b <= hi) return b;
+        }
+        return std::min(spec_width_buckets.back(), hi);
+    }
+};
 /// Lightweight model-agnostic MoE expert routing fingerprint carried on `GenerationRequest`.
 /// Updated online (EMA) from router `moe_ids` with negligible overhead (<10 us/step on GPU).
 struct ExpertAffinityProfile {
@@ -317,6 +339,8 @@ struct ElasticSpecPlan {
 /// - In mixed-difficulty batches (`bs=2..64`), hard requests (low EMA) shrink to `W_i=2..4` while
 ///   easy requests (code/JSON/math, high EMA) stay at `W_i=6..8` -> 30-50% fewer wasted MoE rows
 ///   with ZERO loss in acceptance on easy streams!
+/// Default heuristic for per-request ragged verify width `W_i` (model packages can override
+/// `ModelPackage::plan_elastic_spec()` to plug in architecture-specific Pareto knees!).
 inline int select_per_request_spec_width(
     int batch_size,
     bool adaptive_enabled,
@@ -325,15 +349,13 @@ inline int select_per_request_spec_width(
     double batch_accept_ema,
     float draft_confidence,
     int max_w_cap = 8) {
-    if (fixed_block_size == 3 || fixed_block_size == 4 || fixed_block_size == 5 ||
-        fixed_block_size == 6 || fixed_block_size == 8 || fixed_block_size == 16) {
-        return std::min(fixed_block_size, (batch_size > 2) ? std::min(8, max_w_cap) : max_w_cap);
+    const int cap = std::max(2, max_w_cap);
+    if (fixed_block_size >= 2) {
+        return std::min(fixed_block_size, (batch_size > 2) ? std::min(8, cap) : cap);
     }
-    if (!adaptive_enabled) return std::min(8, max_w_cap);
+    if (!adaptive_enabled) return std::min(8, cap);
 
-    const int cap = std::min(8, std::max(2, max_w_cap));
     const double ema = (req_accept_ema > 0.05) ? req_accept_ema : batch_accept_ema;
-
     // Solo / bs=2: full W=8 trained DFlash block (or conf-trimmed in AQL)
     if (batch_size <= 2) return cap;
 

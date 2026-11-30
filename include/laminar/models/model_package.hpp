@@ -19,76 +19,103 @@
 namespace laminar {
 
 // ============================================================================
-// LAMINAR MODEL PACKAGE CONTRACT (ABI v1) — DEVELOPER IMPLEMENTATION GUIDE
+// LAMINAR MODEL PACKAGE CONTRACT (ABI v1) — COMPLETE DEVELOPER SPECIFICATION
 // ============================================================================
 //
-// The core Laminar engine (`liblaminar_core.so` + `laminar` binary) has ZERO
-// compile-time or link-time dependencies on any concrete model architecture.
-// Every model lives in its own self-contained package under `src/models/<pkg>/`
-// and builds as a standalone dynamic plugin loaded lazily by HF architecture:
+// This header (+ `types.hpp`, `execution_contract.hpp`, `kv_cache.hpp`, `config.hpp`,
+// `parsers.hpp`, `runtime/gpu_runtime.hpp`, `runtime/gpu_ops.hpp`, `runtime/lam_cache.hpp`)
+// is the COMPLETE specification required to implement a new model architecture in Laminar
+// with optimal 4-GPU & 8-GPU performance — zero edits to `liblaminar_core.so` or `scheduler.cpp`.
 //
-//     src/models/<pkg>/
-//       manifest.json          <- HF `architectures[]`, `model_types[]`, `supported_tp_sizes`
-//       package.mk             <- auto-discovered by top-level Makefile (`make model-<pkg>`)
-//       kernels/               <- model-specific .hip / .cuh / .co kernels -> build/kernels/<pkg>/
-//       <pkg>_model.cpp        <- implements `ModelPackage` + `LAMINAR_EXPORT_MODEL_PLUGIN(...)`
+// ----------------------------------------------------------------------------
+// 1. PACKAGE LAYOUT & BUILD AUTO-DISCOVERY
+// ----------------------------------------------------------------------------
+//   src/models/<pkg>/
+//     manifest.json          <- HF `architectures[]`, `model_types[]`, `supported_tp_sizes`, `fits_on_4_gpus`
+//     package.mk             <- auto-included by top-level `Makefile` (`make model-<pkg>`)
+//     kernels/               <- model-specific .hip/.cuh/.co -> `build/kernels/<pkg>/`
+//     <pkg>_model.cpp        <- implements `ModelPackage` + `LAMINAR_EXPORT_MODEL_PLUGIN(...)`
 //
-// MANDATORY IMPLEMENTATION INSTRUCTIONS FOR EVERY NEW MODEL PACKAGE:
-//   1. Multi-GPU Topology Policy (ENFORCED at runtime by `validate_model_package_contract()`):
-//      - EVERY model package MUST support 8 GPUs (`8` in `topology_spec().supported_tp_sizes`).
-//      - If the model fits on 4 GPUs (`topology_spec().fits_on_4_gpus == true`), it MUST ALSO
-//        support 4 GPUs (`4` in `topology_spec().supported_tp_sizes`) — e.g. TP4 + DP4+EP4 and
-//        TP8 + DP8+EP8.
-//      - ONLY when weights + minimal KV cannot fit on 4 GPUs (`fits_on_4_gpus == false`) may a
-//        package omit 4-GPU support; in that case it MUST provide a non-empty
-//        `tp4_unavailable_reason` and accurate `min_vram_gb_total`.
-//   2. HuggingFace Architecture Lookup:
-//      - Ship `manifest.json` listing exact HF `config.json` `architectures[]` and fallback
-//        `model_types[]` plus `supported_tp_sizes`. The engine indexes manifests without `dlopen`
-//        and lazy-loads ONLY the matching `.so`.
-//   3. Kernel & Core Isolation:
-//      - Keep all model-specific HIP/HSA kernels inside `src/models/<pkg>/kernels/`.
-//      - Reuse shared core primitives (`GpuRuntime`, `gpu_ops.hpp`, `safetensors.hpp`,
-//        `lam_cache.hpp`, `hf_hub.hpp`, `bpe_tokenizer.hpp`, `parsers.hpp`, `kv_cache.hpp`).
-//      - Never leak concrete model symbols into `liblaminar_core.so` or `build/laminar`.
-//   4. Execution & KV/State Contract:
-//      - Report exact `cache_spec()` and `capabilities()` so core radix prefix caching,
-//        CPU HiCache L2 offload, SWA/recurrent state checkpoints, Spatial Dual-Queue, Elastic-W,
-//        and DP+EP hot-switching work generically without model-specific scheduler branches.
-//      - Validate requested `cfg.tp_size` and honor `on_request_finished()` /
-//        `on_requests_finished()` before radix prefix commit.
+//   Plugin output: `build/models/liblaminar_model_<pkg>.so` + `build/models/<pkg>.manifest.json`.
+//   `ModelRegistry` indexes manifests without `dlopen` and lazy-loads ONLY the matching `.so`.
 //
-// CONTRACT SURFACE SUMMARY:
-//   A. REQUIRED (`= 0` pure virtuals on `ModelPackage`):
-//      - Identity & Geometry : `model_type()`, `hf_architecture()`, `vocab_size()`,
-//                              `eos_token_ids()`, `num_layers()`, `hidden_size()`,
-//                              `max_position_embeddings()`
-//      - Topology & Hardware : `topology_spec()` [ENFORCED 4+8 or 8-only policy!],
-//                              `capabilities()`, `cache_spec()`
-//      - Lifecycle & Cache   : `load()`
-//      - Tokenization & Chat : `default_reasoning_parser()`, `default_tool_call_parser()`,
-//                              `encode_text()`, `decode_tokens()`, `prepare_chat_inputs()`
-//      - Core Execution      : `prefill_chunk()`, `decode_step()`
+// ----------------------------------------------------------------------------
+// 2. MANDATORY 4-/8-GPU TOPOLOGY POLICY (ENFORCED by `validate_model_package_contract()`)
+// ----------------------------------------------------------------------------
+//   - EVERY package MUST support 8 GPUs (`8` in `topology_spec().supported_tp_sizes`).
+//   - If `topology_spec().fits_on_4_gpus == true`, it MUST ALSO support 4 GPUs (`4`).
+//   - ONLY when weights + minimal KV exceed 4-GPU VRAM (`fits_on_4_gpus == false`) may `4` be
+//     omitted, and then `min_vram_gb_total > 0` and `tp4_unavailable_reason` MUST be non-empty.
 //
-//   B. HIGH-PERFORMANCE ACCELERATION HOOKS (override to unlock full Laminar speed):
-//      - Fast Weight DMA     : `pack_cache()` (`.lam` direct-DMA pre-packing for TP4 & TP8)
-//      - HiCache L2 Offload  : `kv_transfer_backend()`, `state_transfer_backend()`
-//      - Speculative Decode  : `supports_speculative()`, `spec_decode_step()`,
-//                              `spec_decode_batch()`, `spec_decode_batch_burst()`,
-//                              `supports_gpu_resident_batch()`, `spec_decode_batch_launch_async()`,
-//                              `spec_decode_batch_continue_async()`, `spec_decode_batch_collect_async()`,
-//                              `has_inflight_batch()`
-//      - Preemptive / Mixed  : `prefill_chunk_sliced()`, `is_bulk_slice_running()`,
-//                              `sync_bulk_slice()`, `prefill_batch()`,
-//                              `spec_decode_and_prefill_batch()`, `spatial_plan()`
-//      - Multimodal & Sync   : `supports_vision()`, `supports_audio()`,
-//                              `on_request_finished()`, `on_requests_finished()`, `runtime_info()`
+// ----------------------------------------------------------------------------
+// 3. EXACT KV SLOT, SWA RING & RECURRENT STATE INVARIANTS
+// ----------------------------------------------------------------------------
+//   a) Global paged KV slots (`GenerationRequest::kv_slot_ids`):
+//      - Indexed by logical sequence position `pos in [0 .. kv_slot_ids.size())`.
+//      - **SLOT 0 IS RESERVED** as a dummy/padding slot; real tokens always use slots `>= 1`!
+//      - Auto KV sizing: when `cfg.kv_pool_tokens == 0`, compute the maximum safe token pool from
+//        post-weight free VRAM inside `load()` and return it via `effective_kv_pool_tokens()`.
+//        `main.cpp` propagates that value to both `LaminarScheduler` and `HttpServer`!
+//      - Before any decode/verify call, the Scheduler guarantees:
+//        `req.kv_slot_ids.size() >= req.total_len() + max(1, capabilities().max_spec_block)`.
+//   b) Decoupled SWA circular ring (`cache_spec().swa_ring_decoupled == true`):
+//      - Scheduler assigns `req.swa_ring_slot = req.active_state_slot` in `[0 .. effective_state_pool_slots())`.
+//      - Physical SWA slot for position `p` is `1 + req.swa_ring_slot * stride + (p % stride)` (slot 0 reserved!).
+//      - Override `effective_state_pool_slots()` so your GPU ring/state slab size matches the Scheduler's pool!
+//   c) Recurrent / Linear / Hybrid state (`cache_spec().has_recurrent_state == true`):
+//      - Scheduler manages GPU state slots `[0 .. effective_state_pool_slots())` via `state_transfer_backend()`
+//        (`zero_state_gpu`, `copy_state_d2d`, `submit_state_d2h_async`, `submit_state_h2d_async`).
+//      - Checkpoint boundaries occur after prefill chunks; `req.active_state_slot` holds the request's live slot.
+//   d) Layer-wise HiCache L2 H2D overlap (`kv_transfer_backend() != nullptr`):
+//      - If `req.h2d_layer_consumer_id >= 0` during `prefill_chunk*`, call
+//        `kv_transfer_backend()->wait_layer_h2d_on_compute({req.h2d_layer_consumer_id, req.h2d_layer_fence_id}, lid)`
+//        right before attention on layer `lid` (zero host stall; overlaps H2D of layer `lid+1..` with compute!).
 //
-//   C. DYNAMIC PLUGIN ENTRYPOINT (exported by `liblaminar_model_<pkg>.so`):
-//      - Implement `LAMINAR_EXPORT_MODEL_PLUGIN(register_fn)` exporting
-//        `extern "C" int laminar_model_plugin_init(ModelRegistry*, uint32_t abi_ver)`.
+// ----------------------------------------------------------------------------
+// 4. EXACT EXECUTION & STATE-MACHINE PROTOCOLS
+// ----------------------------------------------------------------------------
+//   a) Core Prefill & Decode (REQUIRED `= 0`):
+//      - `prefill_chunk(req, chunk_start, chunk_end, is_last_chunk, use_bulk_priority)`:
+//        Write KV for `[chunk_start, chunk_end)`. Return `next_token_ids = {tok0}` (size 1) when
+//        `is_last_chunk == true`, and EMPTY `next_token_ids` when `is_last_chunk == false`.
+//        May populate initial `draft_next_tokens` (len `<= max_spec_block - 1`) on `is_last_chunk == true`.
+//      - `decode_step(reqs)`: Non-speculative fallback (e.g. `max_spec_block == 1` or unsupported sampling).
+//        Emit 1 token per request in `next_token_ids` and set `step_ms`.
+//   b) Preemptive Layer-Sliced Prefill + Spatial Dual-Queue (`prefill_chunk_sliced`):
+//      - Advance `[chunk_start, chunk_end)` by up to `max_layers` layers starting at `req.prefill_layer_cursor`.
+//      - On partial progress: set `req.prefill_layer_cursor = lid_end` and return `{false, partial_out}`.
+//      - On chunk completion: reset `req.prefill_layer_cursor = 0` and return `{true, final_out}`.
+//      - Spatial lanes (`GpuRuntime::run_hardware_autoprofile()` populates `SpatialPartitionPlan` + CU-masked streams!):
+//        If launching an async bulk slice on `SpatialBulk`/`SpatialBulkWide`, report `is_bulk_slice_running() == true`
+//        until completion and synchronize inside `sync_bulk_slice()` when Scheduler switches to `FullChip` decode.
+//        For `DualQueueMode::SpatialPhaseSplit`, run Phase A (compute-only / zero xGMI) async on `SpatialBulk` and
+//        return `{false, ...}`, then execute Phase B (xGMI collectives / MoE) on `FullChip` on the next call.
+//   c) Speculative Decode & Async Shadow Streaming (`spec_decode_step`, `spec_decode_batch*_async`):
+//      - Set `StepOutput::used_spec_decode = true` (or `used_aql_switch = true`), `spec_steps_executed >= 1`,
+//        `accepted_count = next_token_ids.size()`, and `draft_next_tokens.size() <= max_spec_block - 1`.
+//      - Solo greedy (`bs == 1`, no penalties): Scheduler calls `spec_decode_step(req, burst, lane)`.
+//      - Batched (`bs >= 2` or stochastic): Scheduler calls `spec_decode_batch_launch_async(reqs, burst, elastic_plan, lane)`,
+//        then `spec_decode_batch_collect_async()`.
+//      - CRITICAL SHADOW-STREAMING INVARIANT: When no new requests wait and no request in `outputs` hit EOS/max_tokens/stop,
+//        Scheduler calls `spec_decode_batch_continue_async(next_burst)` **BEFORE** appending `outputs` into
+//        `req->output_token_ids` (so CPU detokenization & SSE emission overlap GPU execution of step `t+1`!).
+//        Therefore `continue_async()` MUST rely strictly on GPU-resident state (or internal shadow state) rather than
+//        re-reading `req->output_token_ids`. Return `false` if GPU-resident continuation is not ready.
+//      - Override `plan_elastic_spec()` to plug in architecture-specific adaptive verify-width Pareto knees
+//        (default uses `capabilities().max_spec_block`, `spec_width_buckets`, and `select_per_request_spec_width()`).
+//   d) Dual-Topology TP <-> DP+EP Hot-Switch (`capabilities().dp_ep_gpu_resident`):
+//      - Model owns `req.dp_rank`, `req.tp4_kv_valid_len`, `req.dp4_kv_valid_len` and KV migration between TP/DP slabs.
+//      - Before committing finished requests to the radix prefix cache, Scheduler calls `on_requests_finished(reqs)`
+//        (batched) or `on_request_finished(req)` so the model can scatter DP KV back to TP slabs once.
+//   e) Reusable Hardware & Runtime Primitives (`include/laminar/runtime/`):
+//      - `GpuRuntime::init_devices(tp)` + `GpuRuntime::run_hardware_autoprofile(cfg.kernel_dir)` -> P2P, streams,
+//        rocBLAS, auto-tuned hipBLASLt FP8/BF16 GEMMs, XCC/AID peer maps, and CU-masked Spatial Dual-Queue streams.
+//      - `gpu_ops.hpp` (RMSNorm/LayerNorm/RoPE/FP8 quant/paged attention/gather-scatter/phase-gate), `safetensors.hpp`,
+//        `lam_cache.hpp` (`.lam` direct-DMA weight cache), `hf_hub.hpp`, `bpe_tokenizer.hpp`, `parsers.hpp`.
+//   f) Conformance Verification:
+//      - Run `validate_model_package_contract(pkg, tp)` AND `run_model_package_conformance_tests(pkg)` in your test suite
+//        to verify all lifecycle, KV slot-0, SWA/state, sliced-prefill, speculative, and shadow-streaming invariants!
 // ============================================================================
-
 constexpr uint32_t MODEL_PACKAGE_ABI_VERSION = 1u;
 constexpr const char* MODEL_PLUGIN_INIT_SYMBOL = "laminar_model_plugin_init";
 
@@ -156,6 +183,23 @@ public:
 
     /// Effective GPU KV token pool capacity (populated after `load()`; returns 0 if unchanged from config).
     virtual int effective_kv_pool_tokens() const { return 0; }
+
+    /// Effective GPU state/SWA-ring slot pool size (populated after `load()`; returns 0 to use Scheduler default:
+    /// `cfg.swa_ring_pool ? max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots`).
+    virtual int effective_state_pool_slots() const { return 0; }
+
+    /// Optional architecture-specific Elastic-W speculative verify-width planner for a decode batch.
+    /// Return `true` and populate `out_plan` (`req_w.size() == reqs.size()`, each in `[2..max_spec_block]`,
+    /// `max_w` snapped to a supported bucket) to override the generic core heuristic.
+    /// Default returns `false` (core Scheduler computes `ElasticSpecPlan` using `capabilities()`).
+    virtual bool plan_elastic_spec(
+        const std::vector<GenerationRequest*>& reqs,
+        const LaminarConfig& cfg,
+        double batch_accept_ema,
+        ElasticSpecPlan& out_plan) const {
+        (void)reqs; (void)cfg; (void)batch_accept_ema; (void)out_plan;
+        return false;
+    }
 
     /// Startup auto-profiled spatial CU-mask hardware plan (populated after `load()`).
     virtual SpatialPartitionPlan spatial_plan() const { return SpatialPartitionPlan{}; }
@@ -359,6 +403,18 @@ public:
 ///   - If `requested_tp_size > 0`, it MUST be supported by `topology_spec()`.
 /// Throws `std::runtime_error` with an actionable diagnostic on any contract violation.
 void validate_model_package_contract(const ModelPackage& pkg, int requested_tp_size = 0);
+
+/// Executable runtime contract conformance test suite for ANY `ModelPackage` implementation.
+/// Exercises the exact Scheduler <-> ModelPackage protocol end-to-end without requiring real GPU weights:
+///   1. Metadata & 4-/8-GPU topology contract (`validate_model_package_contract`)
+///   2. Tokenizer & chat-template round-trip (`encode_text`, `decode_tokens`, `prepare_chat_inputs`)
+///   3. Non-final & final `prefill_chunk` invariants (slot-0 never used, empty tokens on partial, 1 token on final)
+///   4. `prefill_chunk_sliced` cursor progression & reset (`prefill_layer_cursor == 0` on completion)
+///   5. `decode_step` & (if `supports_speculative()`) `spec_decode_step` + `spec_decode_batch_*_async`
+///      shadow-streaming order (`continue_async` invoked BEFORE `output_token_ids` update) & draft-length bounds
+///   6. `on_request_finished()` / `on_requests_finished()` hook invocation and `runtime_info()` JSON schema.
+/// Throws `std::runtime_error` with a precise diagnostic on the first violated invariant.
+void run_model_package_conformance_tests(ModelPackage& pkg, int requested_tp_size = 8);
 
 struct ModelPackageRegistration {
     std::string name;                          // Canonical package ID (e.g. "mimo_v2")

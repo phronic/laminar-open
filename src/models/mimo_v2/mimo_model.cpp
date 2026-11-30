@@ -1108,8 +1108,14 @@ EngineCapabilities MiMoV2ModelPackage::capabilities() const {
     c.num_experts = NUM_EXPERTS;
     c.ep_size = tp_size_;
     c.max_spec_block = has_dflash_ ? 8 : 1;
+    c.max_batch_size = 64;
+    c.max_spec_burst_steps = 4;
     c.dp_ep_min_bs = cfg_.dp4_ep4_min_bs;
     c.dp_ep_max_bs = dp4_ep4_ready_ ? (tp_size_ * DP4_MAX_LOCAL_B) : 64;
+    c.spatial_max_tp_bs = 32;
+    c.piggyback_max_decode_seqs = 64;
+    c.piggyback_max_total_tokens = 2048;
+    c.spec_width_buckets = has_dflash_ ? std::vector<int>{3, 4, 6, 8} : std::vector<int>{};
     c.spatial_dual_queue = (aql_ && aql_->spatial_cu_mask_valid());
     c.elastic_ragged_spec = has_dflash_;
     c.expert_affinity_weaving = true;

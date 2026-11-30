@@ -61,7 +61,7 @@ void silu_mul_bf16(const uint16_t* gate_up, uint16_t* out, int M, int inter, hip
 void gelu_bf16_inplace(uint16_t* x, size_t n, hipStream_t stream);
 void scale_bf16_inplace(uint16_t* x, float scale, size_t n, hipStream_t stream);
 
-// Exact MiMo paged causal Full & SWA-128 attention with optional learned attention_sink_bias
+// Generic paged causal Full & Sliding-Window attention with optional learned attention_sink_bias
 // q: [total_q, nq, head_dim] BF16, k_cache: [kv_cap, nkv, head_dim] BF16, v_cache: [kv_cap, nkv, v_dim] BF16
 // out: [total_q, nq, v_dim] BF16
 void paged_attention_bf16(
