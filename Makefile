@@ -50,11 +50,11 @@ CORE_CPP_SRCS := \
     src/parsers/parsers.cpp \
     src/media/media.cpp \
     src/runtime/safetensors.cpp \
+    src/runtime/hf_hub.cpp \
     src/runtime/lam_cache.cpp \
     src/runtime/gpu_runtime.cpp \
     src/models/model_package.cpp \
     src/server/http_server.cpp
-
 CORE_HIP_SRCS := \
     src/runtime/gpu_ops.hip
 

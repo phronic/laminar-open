@@ -2,6 +2,7 @@
 #include "laminar/core/config.hpp"
 #include "laminar/core/scheduler.hpp"
 #include "laminar/models/model_package.hpp"
+#include "laminar/runtime/hf_hub.hpp"
 #include "laminar/server/http_server.hpp"
 
 #include <csignal>
@@ -27,15 +28,19 @@ void print_usage() {
         "Usage:\n"
         "  laminar models\n"
         "  laminar parsers\n"
-        "  laminar pack  --model-path <DIR> --lam-cache-dir <DIR> [options]\n"
-        "  laminar serve --model-path <DIR> [options]\n\n"
+        "  laminar pack  --model-path <DIR|HF_REPO> --lam-cache-dir <DIR> [options]\n"
+        "  laminar serve --model-path <DIR|HF_REPO> [options]\n\n"
         "Options:\n"
-        "  --model-path <DIR>            Path to HF model directory (required)\n"
+        "  --model-path <DIR|HF_REPO>    Local HF model dir OR HuggingFace repo ID (e.g. org/repo[@rev], hf://org/repo)\n"
         "  --served-model-name <NAME>    Public model ID exposed in /v1/models\n"
+        "  --revision <REV>              HuggingFace branch, tag, or commit SHA (default: main)\n"
+        "  --hf-cache-dir <DIR>          HuggingFace Hub cache dir (default: $HF_HUB_CACHE / $HF_HOME/hub / ~/.cache/huggingface/hub)\n"
+        "  --hf-offline                  Resolve HF repos strictly from local cache without network access\n"
+        "  --hf-download-concurrency <N> Parallel download workers for HF Hub snapshots (default: 8)\n"
         "  --kernel-dir <DIR>            Directory with compiled runtime/model kernel .so/.elf (default: <exe_dir>/kernels)\n"
         "  --model-plugin-dir <DIR>      Directory scanned for liblaminar_model_*.so plugins (default: <exe_dir>/models)\n"
         "  --model-plugin <PATH>         Explicit path to a model package plugin .so (repeatable)\n"
-        "  --draft-model-path <DIR>      Optional speculative draft model path (alias: --dflash-path)\n"
+        "  --draft-model-path <DIR|REPO> Optional speculative draft model path or HF repo ID (alias: --dflash-path)\n"
         "  --reasoning-parser <NAME>     Override reasoning parser (default: model package default; 'none' disables)\n"
         "  --tool-call-parser <NAME>     Override tool-call parser (default: model package default; 'none' disables)\n"
         "  --model-opt <K=V>             Model-package-specific option (repeatable)\n"
@@ -177,6 +182,10 @@ int main(int argc, char** argv) {
         };
         if (a == "--model-path") cfg.model_path = need_val("--model-path");
         else if (a == "--served-model-name") cfg.served_model_name = need_val("--served-model-name");
+        else if (a == "--revision") cfg.revision = need_val("--revision");
+        else if (a == "--hf-cache-dir") cfg.hf_cache_dir = need_val("--hf-cache-dir");
+        else if (a == "--hf-offline") cfg.hf_offline = true;
+        else if (a == "--hf-download-concurrency") cfg.hf_download_concurrency = std::stoi(need_val("--hf-download-concurrency"));
         else if (a == "--kernel-dir") cfg.kernel_dir = need_val("--kernel-dir");
         else if (a == "--model-plugin-dir") cfg.model_plugin_dir = need_val("--model-plugin-dir");
         else if (a == "--model-plugin") cfg.model_plugins.push_back(need_val("--model-plugin"));
@@ -277,6 +286,17 @@ int main(int argc, char** argv) {
     if (cfg.model_path.empty()) {
         std::fprintf(stderr, "Error: --model-path is required\n");
         return 2;
+    }
+
+    // Preserve HF repo ID as served_model_name for HttpServer (/v1/models) before ModelRegistry resolves to snapshot path
+    if (cfg.served_model_name.empty() && laminar::is_hf_repo_spec(cfg.model_path)) {
+        try {
+            cfg.served_model_name = laminar::parse_hf_repo_spec(
+                cfg.model_path, cfg.revision.empty() ? "main" : cfg.revision).repo_id;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[laminar] Fatal error: %s\n", e.what());
+            return 1;
+        }
     }
 
     try {

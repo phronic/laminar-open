@@ -9,9 +9,13 @@
 namespace laminar {
 
 struct LaminarConfig {
-    std::string model_path;
+    std::string model_path;               // Local model directory OR HuggingFace repo ID (`org/repo[@rev]`, `hf://org/repo`)
     std::string served_model_name;
-    std::string draft_model_path;         // Optional speculative draft model directory (model package defines default subpath)
+    std::string revision;                 // Optional HuggingFace revision (branch/tag/commit SHA; default "main")
+    std::string hf_cache_dir;             // Optional HuggingFace Hub cache dir (default: $HF_HUB_CACHE / $HF_HOME/hub / ~/.cache/huggingface/hub)
+    bool hf_offline = false;              // Force offline HF Hub cache lookup only (also honors HF_HUB_OFFLINE=1)
+    int hf_download_concurrency = 8;      // Parallel curl workers for HF Hub snapshot downloads
+    std::string draft_model_path;         // Optional speculative draft model directory OR HuggingFace repo ID
     std::string kernel_dir;               // Directory holding built .so & .elf modules (defaults to <exe_dir>/kernels)
     std::string model_plugin_dir;         // Directory scanned for `liblaminar_model_*.so` plugins (defaults to <exe_dir>/models)
     std::vector<std::string> model_plugins; // Optional explicit paths to model package plugin `.so` files
@@ -91,6 +95,12 @@ struct LaminarConfig {
 
     std::string resolved_model_name() const {
         if (!served_model_name.empty()) return served_model_name;
+        // Preserve `org/repo` verbatim when launched from a HuggingFace repo ID
+        if (model_path.rfind("hf://", 0) == 0) {
+            std::string s = model_path.substr(5);
+            size_t at = s.find('@');
+            return (at == std::string::npos) ? s : s.substr(0, at);
+        }
         namespace fs = std::filesystem;
         fs::path p(model_path);
         if (p.filename().empty()) p = p.parent_path();

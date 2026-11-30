@@ -12,6 +12,7 @@
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
 #include "laminar/runtime/lam_cache.hpp"
+#include "laminar/runtime/hf_hub.hpp"
 #include "laminar/server/http_server.hpp"
 #include "laminar/models/mimo_v2/mimo_runtime.hpp"
 #include "laminar/runtime/gpu_ops.hpp"
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <filesystem>
 #include <png.h>
 #include <stdexcept>
@@ -2216,6 +2218,77 @@ void test_model_package_plugin_contract() {
                 MODEL_PACKAGE_ABI_VERSION);
 }
 
+void test_hf_hub_resolution_and_cache() {
+    namespace fs = std::filesystem;
+    // 1. Repo spec detection & parsing
+    assert(is_hf_repo_spec("XiaomiMiMo/MiMo-V2-Flash"));
+    assert(is_hf_repo_spec("XiaomiMiMo/MiMo-V2-Flash@main"));
+    assert(is_hf_repo_spec("hf://XiaomiMiMo/MiMo-V2-Flash@v1.0"));
+    assert(is_hf_repo_spec("https://huggingface.co/XiaomiMiMo/MiMo-V2-Flash/tree/abc123"));
+    assert(!is_hf_repo_spec("/root/furnace-test/models/MiMo-V2.6-Flash-MOPD"));
+    assert(!is_hf_repo_spec("./local/model"));
+    assert(!is_hf_repo_spec("just_a_single_word"));
+
+    auto s1 = parse_hf_repo_spec("hf://XiaomiMiMo/MiMo-V2-Flash@deadbeef");
+    assert(s1.repo_id == "XiaomiMiMo/MiMo-V2-Flash" && s1.revision == "deadbeef");
+    auto s2 = parse_hf_repo_spec("https://huggingface.co/org/repo/tree/rev-2");
+    assert(s2.repo_id == "org/repo" && s2.revision == "rev-2");
+
+    // 2. Runtime file filtering
+    assert(is_hf_model_runtime_file("config.json", true));
+    assert(is_hf_model_runtime_file("model-00001-of-00002.safetensors", true));
+    assert(is_hf_model_runtime_file("dflash/mask_embedding.pt", true));
+    assert(is_hf_model_runtime_file("tokenizer.json", true));
+    assert(!is_hf_model_runtime_file("README.md", true));
+    assert(!is_hf_model_runtime_file("assets/arch.png", true));
+    assert(!is_hf_model_runtime_file("pytorch_model.bin", true));
+    assert(is_hf_model_runtime_file("pytorch_model.bin", false));
+    assert(!is_hf_model_runtime_file("../escape.json", true));
+
+    // 3. Offline cache resolution (standard HF Hub cache layout: models--org--repo/{refs,blobs,snapshots})
+    fs::path tmp_cache = fs::temp_directory_path() / ("laminar_hf_test_" + std::to_string(::getpid()));
+    fs::remove_all(tmp_cache);
+    fs::path repo_root = tmp_cache / "models--demo--tiny-mimo";
+    fs::create_directories(repo_root / "blobs");
+    fs::create_directories(repo_root / "refs");
+    fs::create_directories(repo_root / "snapshots" / "0123456789abcdef0123456789abcdef01234567");
+    {
+        std::ofstream(repo_root / "refs" / "main") << "0123456789abcdef0123456789abcdef01234567";
+        std::ofstream(repo_root / "blobs" / "cfgblob") << R"({"architectures":["MiMoV2ForCausalLM"],"model_type":"mimo_v2"})";
+        fs::create_symlink("../../blobs/cfgblob",
+                           repo_root / "snapshots" / "0123456789abcdef0123456789abcdef01234567" / "config.json");
+    }
+    HfHubOptions opts;
+    opts.cache_dir = tmp_cache.string();
+    opts.offline = true;
+    HfResolvedRepo res = hf_resolve_config_only("demo/tiny-mimo", opts);
+    assert(res.from_cache_only);
+    assert(res.commit_sha == "0123456789abcdef0123456789abcdef01234567");
+    assert(fs::exists(fs::path(res.snapshot_dir) / "config.json"));
+
+    // 4. Live HF Hub end-to-end download + cache hit (tiny 450KB public repo -> verifies real API + blob symlinks)
+    HfHubOptions live_opts;
+    live_opts.cache_dir = tmp_cache.string();
+    live_opts.offline = false;
+    live_opts.max_concurrency = 4;
+    HfResolvedRepo live = hf_resolve_config_only("hf-internal-testing/tiny-random-gpt2", live_opts);
+    assert(live.commit_sha.size() == 40);
+    assert(fs::exists(fs::path(live.snapshot_dir) / "config.json"));
+    // Verify config-only phase did NOT download model.safetensors yet (fail-fast architecture gate!)
+    assert(!fs::exists(fs::path(live.snapshot_dir) / "model.safetensors"));
+    // Now run Phase 2 snapshot download & verify safetensors + cache reuse
+    hf_download_snapshot_files(live, live_opts);
+    assert(fs::exists(fs::path(live.snapshot_dir) / "model.safetensors"));
+    assert(fs::is_symlink(fs::path(live.snapshot_dir) / "model.safetensors"));
+    // Offline hit immediately works against the downloaded HF cache
+    live_opts.offline = true;
+    HfResolvedRepo live_cached = hf_resolve_config_only("hf-internal-testing/tiny-random-gpt2", live_opts);
+    assert(live_cached.snapshot_dir == live.snapshot_dir);
+
+    fs::remove_all(tmp_cache);
+    std::printf("  [PASS] test_hf_hub_resolution_and_cache (spec parser, filter, offline HF cache, live Hub config-first + parallel blob symlink download)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2235,6 +2308,7 @@ int main() {
     test_dp4_ep4_config_and_kv_state_invariants();
     test_laminar3_execution_contract();
     test_model_package_plugin_contract();
+    test_hf_hub_resolution_and_cache();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

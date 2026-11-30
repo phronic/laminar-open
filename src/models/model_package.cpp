@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "laminar/models/model_package.hpp"
+#include "laminar/runtime/hf_hub.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -265,16 +266,47 @@ ModelPackageResolution ModelRegistry::resolve(const Json& hf_cfg) {
 
 std::unique_ptr<ModelPackage> ModelRegistry::create(const LaminarConfig& cfg) {
     namespace fs = std::filesystem;
-    fs::path cfg_path = fs::path(cfg.model_path) / "config.json";
+    LaminarConfig resolved_cfg = cfg;
+    HfHubOptions hf_opts;
+    hf_opts.revision = cfg.revision;
+    hf_opts.cache_dir = cfg.hf_cache_dir;
+    hf_opts.offline = cfg.hf_offline;
+    hf_opts.max_concurrency = cfg.hf_download_concurrency;
+
+    HfResolvedRepo hf_repo;
+    bool is_hf = is_hf_repo_spec(cfg.model_path);
+    if (is_hf) {
+        // Preserve public HF repo name as served_model_name if caller didn't override it
+        if (resolved_cfg.served_model_name.empty()) {
+            resolved_cfg.served_model_name = parse_hf_repo_spec(cfg.model_path, cfg.revision.empty() ? "main" : cfg.revision).repo_id;
+        }
+        // Phase 1 (fast): resolve commit SHA & fetch ONLY config.json first!
+        hf_repo = hf_resolve_config_only(cfg.model_path, hf_opts);
+        resolved_cfg.model_path = hf_repo.snapshot_dir;
+    }
+
+    fs::path cfg_path = fs::path(resolved_cfg.model_path) / "config.json";
     if (!fs::exists(cfg_path)) {
         throw std::runtime_error("Model config.json not found: " + cfg_path.string());
     }
     Json hf_cfg = Json::parse_file(cfg_path.string());
+
+    // Resolve HF architecture lookup table & lazy-dlopen plugin BEFORE downloading gigabytes of weights!
     ModelPackageResolution res = resolve(hf_cfg);
     std::fprintf(stderr, "[laminar] Selected model package '%s' via %s (%s)\n",
                  res.package_name.c_str(), res.matched_by.c_str(),
                  res.plugin_path.empty() ? "static" : res.plugin_path.c_str());
-    return res.registration->create(cfg, hf_cfg);
+
+    // Phase 2: now that a supported model package is confirmed, download remaining snapshot weights/tokenizer
+    if (is_hf) {
+        hf_download_snapshot_files(hf_repo, hf_opts);
+    }
+    // Also support HuggingFace repo ID for optional separate draft model (`--draft-model-path org/draft`)
+    if (!resolved_cfg.draft_model_path.empty() && is_hf_repo_spec(resolved_cfg.draft_model_path)) {
+        resolved_cfg.draft_model_path = resolve_model_path_or_hf(resolved_cfg.draft_model_path, hf_opts);
+    }
+
+    return res.registration->create(resolved_cfg, hf_cfg);
 }
 
 int load_default_model_plugins(const std::string& plugin_dir, bool eager) {
