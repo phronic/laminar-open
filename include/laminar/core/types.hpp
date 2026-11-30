@@ -46,7 +46,7 @@ struct SamplingParams {
     float top_p = 0.95f;
     int top_k = -1;
     float min_p = 0.0f;
-    int max_tokens = 1024;
+    int max_tokens = 0;  // <= 0: default to remaining context window (max_cap - prompt_len)
     float repetition_penalty = 1.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;

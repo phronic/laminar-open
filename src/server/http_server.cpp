@@ -992,6 +992,9 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
         return;
     }
 
+    const int remaining_ctx = std::max(1, max_cap - static_cast<int>(prep.prompt_token_ids.size()));
+    sp.max_tokens = (sp.max_tokens <= 0) ? remaining_ctx : std::min(sp.max_tokens, remaining_ctx);
+
     auto chan = std::make_shared<DeltaChannel>();
     auto greq = std::make_shared<GenerationRequest>();
     greq->request_id = gen_id("lam");
@@ -1214,6 +1217,9 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
         return;
     }
 
+    const int remaining_ctx = std::max(1, max_cap - static_cast<int>(prompt_ids.size()));
+    sp.max_tokens = (sp.max_tokens <= 0) ? remaining_ctx : std::min(sp.max_tokens, remaining_ctx);
+
     bool stream = body.contains("stream") && body.at("stream").is_bool() ? body.at("stream").as_bool(false) : false;
     std::string model_name = resolve_request_model_name(body, cfg_.resolved_model_name());
     auto chan = std::make_shared<DeltaChannel>();
@@ -1408,7 +1414,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
     greq->request_id = gen_id("lam-aud");
     greq->prompt_token_ids = std::move(prep.prompt_token_ids);
     greq->sampling.temperature = temperature;
-    greq->sampling.max_tokens = 1024;
+    greq->sampling.max_tokens = std::max(1, max_cap - static_cast<int>(greq->prompt_token_ids.size()));
     greq->sampling.enable_thinking = false;
     greq->multimodal = std::move(prep.multimodal);
     greq->parse_chat = true;

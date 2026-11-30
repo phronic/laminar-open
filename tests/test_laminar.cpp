@@ -742,6 +742,32 @@ void test_http_server_e2e() {
                uev.at("usage").at("prompt_tokens").as_int() + uev.at("usage").at("completion_tokens").as_int());
         assert(uev.at("usage").at("prompt_tokens_details").at("cached_tokens").as_int() >= 0);
     }
+    // 3b. Omitted max_tokens must default to remaining context window (not truncate at 1024!)
+    {
+        LaminarConfig c2;
+        c2.served_model_name = "mimo-long-test";
+        c2.host = "127.0.0.1";
+        c2.port = 0;
+        c2.max_seq_len = 2048;
+        c2.kv_pool_tokens = 2048;
+        std::string long_script(1300, 'a');
+        ScriptedModel m2(long_script);
+        LaminarScheduler s2(c2, m2);
+        s2.start();
+        HttpServer h2(c2, m2, s2);
+        int p2 = h2.start_async();
+        std::string lbody = R"({"model":"mimo-long-test","messages":[{"role":"user","content":"go"}],"stream":false})";
+        std::string lreq = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(lbody.size()) + "\r\n\r\n" + lbody;
+        std::string lresp = http_request(p2, lreq);
+        size_t lp = lresp.find("\r\n\r\n");
+        assert(lp != std::string::npos);
+        Json lj = Json::parse(lresp.substr(lp + 4));
+        assert(lj.at("choices")[0].at("finish_reason").as_string() == "stop");
+        assert(lj.at("usage").at("completion_tokens").as_int() == 1300);
+        h2.stop();
+        s2.stop();
+    }
     std::string tbody = R"({"messages":[{"role":"user","content":"hi"}]})";
     std::string treq = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                        std::to_string(tbody.size()) + "\r\n\r\n" + tbody;

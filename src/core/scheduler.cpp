@@ -174,6 +174,10 @@ void LaminarScheduler::admit_waiting() {
             finalize_request_locked(rid, FinishReason::Aborted);
             continue;
         }
+        if (req.sampling.max_tokens <= 0) {
+            int cap = std::min(cfg_.max_seq_len, std::max(1, kv_.total_usable_slots() - 16));
+            req.sampling.max_tokens = std::max(1, cap - req.prompt_len());
+        }
         if (kv_.available_slots() < need_slots) break;
 
         waiting_.pop_front();
