@@ -525,6 +525,34 @@ void test_hybrid_cpu_kv_and_tandem_state_and_swa() {
     wb_mgr.release_request("wb3", nullptr, false);
     wb_mgr.check_hicache_events();
     assert(wb_mgr.stats().cpu_cache.host_duplicate_nodes >= 1);
+    // Regression: WriteBack reload of an H-leaf when BOTH GPU L1 AND Host L2 are full!
+    // Previously, alloc_raw() evicted a GPU D-leaf via WriteBack -> evict_host_lru() pruned the
+    // unlocked H-leaf being loaded back -> use-after-free crash. Pinning host_lock_ref across
+    // alloc_raw() protects the H-leaf and keeps its payload byte-exact!
+    {
+        auto wb2_be = std::make_shared<MockKVTransferBackend>(128, 64);
+        PagedKVCacheManager wb2_mgr(128, true, wb_spec,
+                                    /*cpu_kv_bytes=*/64 * 96, wb2_be,
+                                    HiCacheWritePolicy::WriteBack, 1);
+        std::vector<int32_t> p_a(64), p_b(96);
+        for (int i = 0; i < 64; ++i) p_a[i] = 7100 + i;
+        for (int i = 0; i < 96; ++i) p_b[i] = 7200 + i;
+        auto aa = wb2_mgr.allocate_hybrid_for_request("wba", p_a, 0);
+        for (int i = 0; i < 64; ++i) wb2_be->write_slot_pattern(aa.kv_slots[i], static_cast<uint8_t>(91 + i));
+        wb2_mgr.release_request("wba", &p_a, true);
+        // Commit p_b (96 tokens) -> GPU needs 96 > 63 free -> WriteBack demotes p_a (64 toks) to Host L2!
+        // Now GPU holds p_b (96 toks, only 31 free) and Host holds p_a (64 toks, only 32 free).
+        auto ab = wb2_mgr.allocate_hybrid_for_request("wbb", p_b, 0);
+        wb2_mgr.release_request("wbb", &p_b, true);
+        assert(wb2_mgr.stats().cpu_cache.write_back_demoted_tokens == 64);
+        // Reload p_a (63 toks > 31 GPU free) -> alloc_raw() must evict p_b via WriteBack (needs 96 host > 32 free)!
+        // Because p_a's H-leaf is host-locked, evict_host_lru() MUST NOT evict/delete p_a while loading it back!
+        auto ac = wb2_mgr.allocate_hybrid_for_request("wbc", p_a, 0);
+        wb2_mgr.wait_allocation_ready(ac);
+        assert(ac.cpu_restored_prefix_len == 63 && ac.cached_prefix_len == 63);
+        for (int i = 0; i < 63; ++i) assert(wb2_be->read_slot_byte(ac.kv_slots[i]) == static_cast<uint8_t>(91 + i));
+        wb2_mgr.release_request("wbc", nullptr, false);
+    }
 
     // 3. Pure-SWA sliding-window reclamation test (no full-attention layers -> expired slots recycled!)
     ModelCacheSpec swa_spec;

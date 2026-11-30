@@ -1248,6 +1248,13 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
                 host_tokens_to_load += static_cast<int>(n->host_slots.size());
             }
         }
+        // Pin host_lock_ref across the entire matched path before alloc_raw() so WriteBack
+        // eviction triggered during load_back can NEVER reclaim or prune any host-backed node we need!
+        if (!host_only_nodes.empty()) {
+            for (RadixNode* n : dm.path_nodes) {
+                n->host_lock_ref += 1;
+            }
+        }
 
         // Execute Furnace `load_back` for any matched CPU L2 host-only nodes!
         if (!host_only_nodes.empty() && host_cache_enabled()) {
@@ -1259,18 +1266,22 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
                     break;
                 }
             }
+            std::vector<int32_t> load_gpu_slots;
+            std::vector<int32_t> load_host_slots;
             if (!conflict) {
                 // Allocate GPU L1 slots for all promoted L2 nodes in one coalesced batch!
-                std::vector<int32_t> load_gpu_slots;
-                std::vector<int32_t> load_host_slots;
                 load_host_slots.reserve(static_cast<size_t>(host_tokens_to_load));
                 try {
                     load_gpu_slots = alloc_raw(host_tokens_to_load);
                 } catch (...) {
                     load_gpu_slots.clear();
                 }
-
-                if (static_cast<int>(load_gpu_slots.size()) == host_tokens_to_load) {
+            }
+            // Release temporary host_lock_ref held across alloc_raw() (OngoingLoadBack pins dm.path_nodes below!)
+            for (RadixNode* n : dm.path_nodes) {
+                n->host_lock_ref = std::max(0, n->host_lock_ref - 1);
+            }
+            if (!conflict && static_cast<int>(load_gpu_slots.size()) == host_tokens_to_load) {
                     // Release alloc_raw's temporary active-req ref; we'll add clean active-req + tree refs below
                     for (int32_t s : load_gpu_slots) {
                         auto rit = slot_refcount_.find(s);
@@ -1323,7 +1334,6 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
                     }
                     target_joint_len = dm.total_matched_tokens;
                 }
-            }
         }
 
         // Collect all GPU KV slots for the matched (L1 + promoted L2) prefix

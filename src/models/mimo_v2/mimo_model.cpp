@@ -531,8 +531,10 @@ public:
                     d2h_slab(h_df_v_[r][l], ranks_[r].df_v[l], DFLASH_KV_SLOT_BYTES);
                 }
             }
+            (void)hipEventCreateWithFlags(&done_evs[r], hipEventDisableTiming);
             (void)hipEventRecord(done_evs[r], st);
         }
+        (void)hipSetDevice(0);
         uint64_t ack_id = next_ack_.fetch_add(1, std::memory_order_relaxed) + 1;
         d2h_ack_events_.emplace(ack_id, done_evs);
         return ack_id;
@@ -550,6 +552,7 @@ public:
             (void)hipSetDevice(r);
             (void)hipEventDestroy(it->second[r]);
         }
+        (void)hipSetDevice(0);
         d2h_ack_events_.erase(it);
         return true;
     }
@@ -568,6 +571,7 @@ public:
             (void)hipEventSynchronize(evs[r]);
             (void)hipEventDestroy(evs[r]);
         }
+        (void)hipSetDevice(0);
     }
 
     LayerTransferHandle submit_h2d_layerwise_async(
