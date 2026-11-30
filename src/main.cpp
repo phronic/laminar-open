@@ -80,7 +80,9 @@ void print_usage() {
         "  --lam-cache-dir <DIR>         Directory for pre-compiled .lam.r{rank} direct-DMA binary weight cache\n"
         "  --cache-dir <DIR>             Alias for --lam-cache-dir\n"
         "  --no-lam-direct               Disable O_DIRECT for .lam reads/writes (use OS page cache)\n"
-        "  --lam-read-only               Load from .lam cache on hit, do not write on cache miss\n");
+        "  --lam-read-only               Load from .lam cache on hit, do not write on cache miss\n"
+        "  --log-stats-interval <SEC>    Periodic vLLM-style engine stats log interval in seconds (default: 10, 0=off)\n"
+        "  --disable-log-stats           Disable periodic engine stats logging\n");
 }
 
 }  // namespace
@@ -217,6 +219,8 @@ int main(int argc, char** argv) {
         else if (a == "--lam-cache-dir" || a == "--cache-dir" || a == "--lam-cache") cfg.lam_cache_dir = need_val(a.c_str());
         else if (a == "--no-lam-direct") cfg.lam_o_direct = false;
         else if (a == "--lam-read-only") cfg.lam_write_on_miss = false;
+        else if (a == "--log-stats-interval") cfg.log_stats_interval_s = std::stod(need_val("--log-stats-interval"));
+        else if (a == "--disable-log-stats") cfg.log_stats_interval_s = 0.0;
         else if (a == "-h" || a == "--help") {
             print_usage();
             return 0;

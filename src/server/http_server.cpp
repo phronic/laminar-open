@@ -780,6 +780,8 @@ void HttpServer::handle_client(int fd) {
             if (req.method == "GET" && req.path == "/metrics") {
                 Json m = scheduler_.snapshot_metrics();
                 const Json& kv = m.at("kv_cache");
+                const Json& cpu = kv.at("cpu_cache");
+                const Json& st = kv.at("state_cache");
                 std::ostringstream oss;
                 oss << "# HELP laminar_requests_total Total inference requests submitted\n"
                     << "# TYPE laminar_requests_total counter\n"
@@ -799,7 +801,17 @@ void HttpServer::handle_client(int fd) {
                     << "laminar_last_decode_step_ms " << m.at("last_decode_step_ms").as_double() << "\n"
                     << "laminar_kv_free_slots " << kv.at("free_slots").as_int() << "\n"
                     << "laminar_kv_active_slots " << kv.at("active_slots").as_int() << "\n"
-                    << "laminar_kv_prefix_hit_rate " << kv.at("prefix_hit_rate").as_double() << "\n";
+                    << "laminar_kv_evictable_slots " << kv.at("cached_evictable_slots").as_int() << "\n"
+                    << "laminar_kv_prefix_hit_rate " << kv.at("prefix_hit_rate").as_double() << "\n"
+                    << "laminar_cpu_kv_used_slots " << cpu.at("used_host_slots").as_int() << "\n"
+                    << "laminar_cpu_kv_total_slots " << cpu.at("total_host_slots").as_int() << "\n"
+                    << "laminar_cpu_kv_write_through_tokens_total " << cpu.at("write_through_tokens").as_int() << "\n"
+                    << "laminar_cpu_kv_write_back_demoted_tokens_total " << cpu.at("write_back_demoted_tokens").as_int() << "\n"
+                    << "laminar_cpu_kv_load_back_tokens_total " << cpu.at("load_back_tokens").as_int() << "\n"
+                    << "laminar_state_gpu_cached_checkpoints " << st.at("gpu_cached_checkpoints").as_int() << "\n"
+                    << "laminar_state_cpu_cached_checkpoints " << st.at("cpu_cached_checkpoints").as_int() << "\n"
+                    << "laminar_state_gpu_checkpoint_hits_total " << st.at("gpu_checkpoint_hits").as_int() << "\n"
+                    << "laminar_state_cpu_checkpoint_hits_total " << st.at("cpu_checkpoint_hits").as_int() << "\n";
                 send_http_response(fd, 200, "OK", "text/plain; version=0.0.4", oss.str(), close_conn);
                 if (close_conn) return;
                 continue;

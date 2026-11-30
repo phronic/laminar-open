@@ -60,6 +60,7 @@ struct LaminarConfig {
     int port = 8080;
     int http_threads = 16;
     std::string api_key;
+    double log_stats_interval_s = 10.0;   // Periodic vLLM-style engine stats log interval in seconds (<= 0 disables)
 
     /// Free-form key/value options consumed by individual model packages (e.g. `--model-opt key=value`
     /// or model-specific CLI flags forwarded into `model_options`). Keeps core `LaminarConfig` free of

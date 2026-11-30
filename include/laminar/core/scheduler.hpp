@@ -57,6 +57,7 @@ private:
 
     void worker_loop();
     bool step_once();
+    void maybe_log_stats();
     void admit_waiting();
     void handle_new_tokens(const std::string& rid, const StepOutput& out);
     void finalize_request_locked(const std::string& rid, FinishReason reason);
@@ -96,6 +97,13 @@ private:
     int64_t piggyback_prefill_tokens_total_ = 0;
     double last_decode_step_ms_ = 0.0;
     double last_prefill_chunk_ms_ = 0.0;
+    std::chrono::steady_clock::time_point last_log_at_ = std::chrono::steady_clock::now();
+    int64_t last_log_prompt_tokens_ = 0;
+    int64_t last_log_cached_prompt_tokens_ = 0;
+    int64_t last_log_completion_tokens_ = 0;
+    int64_t last_log_spec_steps_ = 0;
+    int64_t last_log_spec_accepted_ = 0;
+    bool last_log_was_idle_ = true;
     DualQueueController dq_ctrl_;
     std::vector<std::string> last_woven_batch_ids_;
 };

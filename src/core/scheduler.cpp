@@ -4,6 +4,7 @@
 #include "laminar/core/sampler.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <cstdio>
 
 namespace laminar {
@@ -100,6 +101,8 @@ void LaminarScheduler::start() {
     if (worker_.joinable()) return;
     stop_.store(false);
     started_at_ = std::chrono::steady_clock::now();
+    last_log_at_ = started_at_;
+    last_log_was_idle_ = true;
     worker_ = std::thread(&LaminarScheduler::worker_loop, this);
 }
 
@@ -1164,6 +1167,96 @@ bool LaminarScheduler::step_once() {
     return true;
 }
 
+void LaminarScheduler::maybe_log_stats() {
+    if (cfg_.log_stats_interval_s <= 0.0) return;
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::chrono::duration<double>(now - last_log_at_).count();
+    if (dt < cfg_.log_stats_interval_s) return;
+
+    int running = 0, waiting = 0;
+    int64_t d_prompt = 0, d_cached = 0, d_comp = 0, d_spec_steps = 0, d_spec_acc = 0;
+    int64_t total_prompt = 0, total_cached = 0;
+    double step_ms = 0.0;
+    KVCacheStats kvs;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        running = static_cast<int>(decoding_.size() + prefilling_.size());
+        waiting = static_cast<int>(waiting_.size());
+        d_prompt = prompt_tokens_total_ - last_log_prompt_tokens_;
+        d_cached = cached_prompt_tokens_total_ - last_log_cached_prompt_tokens_;
+        d_comp = completion_tokens_total_ - last_log_completion_tokens_;
+        d_spec_steps = spec_steps_total_ - last_log_spec_steps_;
+        d_spec_acc = spec_accepted_tokens_total_ - last_log_spec_accepted_;
+        total_prompt = prompt_tokens_total_;
+        total_cached = cached_prompt_tokens_total_;
+        step_ms = last_decode_step_ms_;
+
+        last_log_at_ = now;
+        last_log_prompt_tokens_ = prompt_tokens_total_;
+        last_log_cached_prompt_tokens_ = cached_prompt_tokens_total_;
+        last_log_completion_tokens_ = completion_tokens_total_;
+        last_log_spec_steps_ = spec_steps_total_;
+        last_log_spec_accepted_ = spec_accepted_tokens_total_;
+        kvs = kv_.stats();
+    }
+
+    const bool is_idle = (running == 0 && waiting == 0 && d_prompt == 0 && d_comp == 0);
+    if (is_idle && last_log_was_idle_) return;
+    last_log_was_idle_ = is_idle;
+
+    const double prompt_tps = static_cast<double>(d_prompt) / dt;
+    const double gen_tps = static_cast<double>(d_comp) / dt;
+    const double gpu_kv_pct = (kvs.total_slots > 0)
+        ? (100.0 * static_cast<double>(kvs.total_slots - kvs.free_slots) / static_cast<double>(kvs.total_slots))
+        : 0.0;
+    const double gpu_active_pct = (kvs.total_slots > 0)
+        ? (100.0 * static_cast<double>(kvs.active_slots) / static_cast<double>(kvs.total_slots))
+        : 0.0;
+    const double hit_pct = (d_prompt > 0)
+        ? (100.0 * static_cast<double>(d_cached) / static_cast<double>(d_prompt))
+        : (total_prompt > 0 ? (100.0 * static_cast<double>(total_cached) / static_cast<double>(total_prompt)) : 0.0);
+
+    std::time_t tt = std::time(nullptr);
+    std::tm tm_now{};
+    localtime_r(&tt, &tm_now);
+    char ts[32];
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+
+    std::string extra;
+    char buf[256];
+    if (kvs.cpu_cache.enabled && kvs.cpu_cache.total_host_slots > 0) {
+        const double cpu_pct = 100.0 * static_cast<double>(kvs.cpu_cache.used_host_slots) /
+                               static_cast<double>(kvs.cpu_cache.total_host_slots);
+        std::snprintf(buf, sizeof(buf),
+                      ", CPU KV cache usage: %.1f%% (offload: %lld, reload: %lld)",
+                      cpu_pct,
+                      static_cast<long long>(kvs.cpu_cache.write_through_tokens + kvs.cpu_cache.write_back_demoted_tokens),
+                      static_cast<long long>(kvs.cpu_cache.load_back_tokens));
+        extra += buf;
+    }
+    if (kvs.state_cache.enabled) {
+        std::snprintf(buf, sizeof(buf),
+                      ", State cache: %d/%d GPU (%lld hits), %d CPU (%lld hits)",
+                      kvs.state_cache.gpu_cached_checkpoints,
+                      kvs.state_cache.gpu_total_slots,
+                      static_cast<long long>(kvs.state_cache.gpu_checkpoint_hits),
+                      kvs.state_cache.cpu_cached_checkpoints,
+                      static_cast<long long>(kvs.state_cache.cpu_checkpoint_hits));
+        extra += buf;
+    }
+    if (d_spec_steps > 0) {
+        const double mean_acc = static_cast<double>(d_spec_acc) / static_cast<double>(d_spec_steps);
+        std::snprintf(buf, sizeof(buf), ", Spec accept: %.2f tok/step (%.2f ms/step)", mean_acc, step_ms);
+        extra += buf;
+    }
+
+    std::fprintf(stderr,
+                 "[%s] [laminar] Engine: Avg prompt throughput: %.1f tokens/s, Avg generation throughput: %.1f tokens/s, "
+                 "Running: %d reqs, Waiting: %d reqs, GPU KV cache usage: %.1f%% (active: %.1f%%), Prefix cache hit rate: %.1f%%%s\n",
+                 ts, prompt_tps, gen_tps, running, waiting, gpu_kv_pct, gpu_active_pct, hit_pct, extra.c_str());
+    std::fflush(stderr);
+}
+
 void LaminarScheduler::worker_loop() {
     while (!stop_.load()) {
         bool did_work = false;
@@ -1176,9 +1269,10 @@ void LaminarScheduler::worker_loop() {
             for (const auto& [k, _] : active_) rids.push_back(k);
             for (const auto& rid : rids) finalize_request_locked(rid, FinishReason::Aborted);
         }
+        maybe_log_stats();
         if (!did_work) {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+            cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                 return stop_.load() || !waiting_.empty() || !prefilling_.empty() || !decoding_.empty();
             });
         }

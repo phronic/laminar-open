@@ -1338,7 +1338,8 @@ void MiMoV2ModelPackage::load() {
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[laminar] MiMo-V2.6-Flash-RL C++20/HIP engine ready in %.2fs (48L TP4%s + KV=%d [%s] + SWA_Ring=%s(%dx%d=%d slots) + KV_VRAM/GPU=%.2fGB [Full=%.2f SWA=%.2f DFlash=%.2f] + VRAM/GPU=%.2f/%.1fGB + DFlash=%s + Vision=%s + Audio=%s)\n",
+                 "[laminar] %s C++20/HIP engine ready in %.2fs (48L TP4%s + KV=%d [%s] + SWA_Ring=%s(%dx%d=%d slots) + KV_VRAM/GPU=%.2fGB [Full=%.2f SWA=%.2f DFlash=%.2f] + VRAM/GPU=%.2f/%.1fGB + DFlash=%s + Vision=%s + Audio=%s)\n",
+                 cfg_.resolved_model_name().c_str(),
                  sec, dp4_ep4_ready_ ? " + DP4+EP4 Hot-Switch" : "",
                  cfg_.kv_pool_tokens, kv_fp8_ ? "fp8_e4m3fnuz" : "bf16",
                  swa_ring_pool_ ? "ON" : "OFF", swa_ring_num_rings_, swa_ring_stride_, swa_total_slots_,
