@@ -3,6 +3,7 @@
 // reasoning & XML tool parsers, KV radix cache, sampler, PNG/WAV media, and live HTTP/SSE server).
 
 #include "laminar/core/config.hpp"
+#include "laminar/core/cli.hpp"
 #include "laminar/core/json.hpp"
 #include "laminar/core/kv_cache.hpp"
 #include "laminar/core/sampler.hpp"
@@ -111,9 +112,15 @@ class ScriptedModel final : public ModelPackage {
 public:
     explicit ScriptedModel(std::string script) : script_(std::move(script)) { eos_.insert(0); }
     std::string model_type() const override { return "scripted_cpp"; }
+    std::string hf_architecture() const override { return "ScriptedForCausalLM"; }
     int vocab_size() const override { return 256; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+    int num_layers() const override { return 4; }
+    int hidden_size() const override { return 256; }
+    int max_position_embeddings() const override { return 4096; }
+    ModelTopologySpec topology_spec() const override { return {{4, 8}, true, 16, false, ""}; }
     EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
+    ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
     bool supports_vision() const override { return true; }
     bool supports_audio() const override { return true; }
     void load() override {}
@@ -892,9 +899,15 @@ void test_dp4_ep4_config_and_kv_state_invariants() {
     public:
         FinishHookModel() { eos_.insert(0); }
         std::string model_type() const override { return "hook_test"; }
+        std::string hf_architecture() const override { return "HookTestForCausalLM"; }
         int vocab_size() const override { return 256; }
         const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        int num_layers() const override { return 4; }
+        int hidden_size() const override { return 256; }
+        int max_position_embeddings() const override { return 4096; }
+        ModelTopologySpec topology_spec() const override { return {{4, 8}, true, 16, true, ""}; }
         EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
+        ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
         void load() override {}
         std::string default_reasoning_parser() const override { return "think_tag"; }
         std::string default_tool_call_parser() const override { return "mimo_xml"; }
@@ -1236,8 +1249,14 @@ void test_gpu_verify_sampler_and_shadow_scheduler() {
     class AsyncShadowMockModel final : public ModelPackage {
     public:
         std::string model_type() const override { return "async_shadow_mock"; }
+        std::string hf_architecture() const override { return "AsyncShadowForCausalLM"; }
         int vocab_size() const override { return 256; }
         const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        int num_layers() const override { return 4; }
+        int hidden_size() const override { return 256; }
+        int max_position_embeddings() const override { return 4096; }
+        ModelTopologySpec topology_spec() const override { return {{4, 8}, true, 16, false, ""}; }
+        ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
         EngineCapabilities capabilities() const override {
             EngineCapabilities c;
             c.max_spec_block = 8;
@@ -1536,8 +1555,14 @@ class MixedModeMockModel final : public ModelPackage {
 public:
     MixedModeMockModel() { eos_.insert(0); }
     std::string model_type() const override { return "mock_mixed"; }
+    std::string hf_architecture() const override { return "MockMixedForCausalLM"; }
     int vocab_size() const override { return 256; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+    int num_layers() const override { return 4; }
+    int hidden_size() const override { return 256; }
+    int max_position_embeddings() const override { return 4096; }
+    ModelTopologySpec topology_spec() const override { return {{4, 8}, true, 16, false, ""}; }
+    ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
     EngineCapabilities capabilities() const override {
         EngineCapabilities c;
         c.max_spec_block = 8;
@@ -1929,8 +1954,14 @@ void test_laminar3_execution_contract() {
             sp_.decode_overhead = 1.02; sp_.overlap_ratio = 1.43;
         }
         std::string model_type() const override { return "mock_spatial"; }
+        std::string hf_architecture() const override { return "MockSpatialForCausalLM"; }
         int vocab_size() const override { return 256; }
         const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        int num_layers() const override { return 4; }
+        int hidden_size() const override { return 256; }
+        int max_position_embeddings() const override { return 4096; }
+        ModelTopologySpec topology_spec() const override { return {{4, 8}, true, 16, false, ""}; }
+        ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
         EngineCapabilities capabilities() const override {
             EngineCapabilities c;
             c.max_spec_block = 8;
@@ -2344,6 +2375,103 @@ void test_hf_hub_resolution_and_cache() {
     std::printf("  [PASS] test_hf_hub_resolution_and_cache (spec parser, filter, offline HF cache, live Hub config-first + parallel blob symlink download)\n");
 }
 
+void test_cli_parser_and_topology_contract() {
+    // 1. Declarative CliParser: --flag val, --flag=val, aliases, toggles, choices, ranges, errors, auto-help
+    LaminarConfig cfg;
+    CliParser cli("Test CLI\n");
+    cli.section("Core")
+        .str({"--model-path"}, "<DIR>", cfg.model_path, "Model path")
+        .choice({"--tp-size", "--tensor-parallel-size"}, "<4|8>", {"4", "8"},
+                [&](const std::string& v) { cfg.tp_size = std::stoi(v); }, "TP size")
+        .i32({"--port"}, "<PORT>", cfg.port, "Port", 1, 65535)
+        .toggle({"--enable-dp-ep", "--enable-dp4-ep4"}, {"--disable-dp-ep", "--disable-dp4-ep4"},
+                cfg.enable_dp4_ep4, "DP+EP")
+        .list({"--model-plugin"}, "<PATH>", cfg.model_plugins, "Plugin");
+
+    const char* argv_ok[] = {
+        "laminar", "serve",
+        "--model-path=/tmp/demo",
+        "--tensor-parallel-size", "8",
+        "--port=9001",
+        "--disable-dp-ep",
+        "--model-plugin", "a.so",
+        "--model-plugin=b.so",
+    };
+    auto r_ok = cli.parse(static_cast<int>(std::size(argv_ok)), argv_ok, 2);
+    assert(r_ok.ok());
+    assert(cfg.model_path == "/tmp/demo");
+    assert(cfg.tp_size == 8);
+    assert(cfg.port == 9001);
+    assert(!cfg.enable_dp4_ep4);
+    assert(cfg.model_plugins.size() == 2 && cfg.model_plugins[0] == "a.so" && cfg.model_plugins[1] == "b.so");
+    assert(cli.format_help().find("--tp-size") != std::string::npos);
+
+    const char* argv_bad_tp[] = {"laminar", "serve", "--tp-size", "2"};
+    assert(cli.parse(4, argv_bad_tp, 2).status == CliParser::Status::Error);
+    const char* argv_bad_port[] = {"laminar", "serve", "--port", "99999"};
+    assert(cli.parse(4, argv_bad_port, 2).status == CliParser::Status::Error);
+    const char* argv_help[] = {"laminar", "serve", "--help"};
+    assert(cli.parse(3, argv_help, 2).help());
+
+    // 2. ModelPackage 4-GPU & 8-GPU topology contract enforcement!
+    class PolicyTestModel final : public ModelPackage {
+    public:
+        explicit PolicyTestModel(ModelTopologySpec spec) : spec_(std::move(spec)) { eos_.insert(0); }
+        std::string model_type() const override { return "policy_test"; }
+        std::string hf_architecture() const override { return "PolicyTestForCausalLM"; }
+        int vocab_size() const override { return 1024; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_; }
+        int num_layers() const override { return 32; }
+        int hidden_size() const override { return 4096; }
+        int max_position_embeddings() const override { return 131072; }
+        ModelTopologySpec topology_spec() const override { return spec_; }
+        EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
+        ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
+        void load() override {}
+        std::string default_reasoning_parser() const override { return ""; }
+        std::string default_tool_call_parser() const override { return ""; }
+        std::vector<int32_t> encode_text(std::string_view) const override { return {}; }
+        std::string decode_tokens(const std::vector<int32_t>&, bool) const override { return ""; }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override { return {}; }
+        StepOutput prefill_chunk(GenerationRequest&, int, int, bool, bool) override { return {}; }
+        std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>&) override { return {}; }
+    private:
+        ModelTopologySpec spec_;
+        std::unordered_set<int32_t> eos_;
+    };
+
+    auto expect_throw = [](auto&& fn) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception&) { threw = true; }
+        assert(threw);
+    };
+
+    // Case A: Fits on 4 GPUs and supports {4, 8} -> PASS for both 4 and 8, reject 2
+    PolicyTestModel m_both({{4, 8}, true, 360, true, ""});
+    validate_model_package_contract(m_both, 4);
+    validate_model_package_contract(m_both, 8);
+    expect_throw([&]() { validate_model_package_contract(m_both, 2); });
+
+    // Case B: Only supports {4} (missing 8 GPUs) -> REJECTED!
+    PolicyTestModel m_tp4_only({{4}, true, 360, false, ""});
+    expect_throw([&]() { validate_model_package_contract(m_tp4_only, 4); });
+
+    // Case C: Fits on 4 GPUs (fits_on_4_gpus=true) but omits 4 GPUs ({8} only) -> REJECTED!
+    PolicyTestModel m_lazy_tp8({{8}, true, 360, false, ""});
+    expect_throw([&]() { validate_model_package_contract(m_lazy_tp8, 8); });
+
+    // Case D: Does NOT fit on 4 GPUs ({8} only) WITHOUT reason/VRAM justification -> REJECTED!
+    PolicyTestModel m_unjustified_tp8({{8}, false, 0, false, ""});
+    expect_throw([&]() { validate_model_package_contract(m_unjustified_tp8, 8); });
+
+    // Case E: Frontier 1T+ model that does NOT fit on 4 GPUs ({8} only WITH VRAM + reason) -> PASS at 8, clear error at 4!
+    PolicyTestModel m_huge_tp8({{8}, false, 1400, true, "weights (1.4 TB) exceed 4x256GB VRAM"});
+    validate_model_package_contract(m_huge_tp8, 8);
+    expect_throw([&]() { validate_model_package_contract(m_huge_tp8, 4); });
+
+    std::printf("  [PASS] test_cli_parser_and_topology_contract (declarative CliParser + enforced 4&8-GPU / 8-only-if->4-GPU policy)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2364,6 +2492,7 @@ int main() {
     test_laminar3_execution_contract();
     test_model_package_plugin_contract();
     test_hf_hub_resolution_and_cache();
+    test_cli_parser_and_topology_contract();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

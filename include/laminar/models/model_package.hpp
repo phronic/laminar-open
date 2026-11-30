@@ -19,47 +19,100 @@
 namespace laminar {
 
 // ============================================================================
-// LAMINAR MODEL PACKAGE CONTRACT (ABI v1)
+// LAMINAR MODEL PACKAGE CONTRACT (ABI v1) — DEVELOPER IMPLEMENTATION GUIDE
 // ============================================================================
 //
 // The core Laminar engine (`liblaminar_core.so` + `laminar` binary) has ZERO
 // compile-time or link-time dependencies on any concrete model architecture.
-// Every model lives in its own self-contained package under `src/models/<arch>/`
-// (with its own HIP kernels under `src/models/<arch>/kernels/` and build file
-// `src/models/<arch>/package.mk`) and builds as a standalone shared library:
+// Every model lives in its own self-contained package under `src/models/<pkg>/`
+// and builds as a standalone dynamic plugin loaded lazily by HF architecture:
 //
-//     build/models/liblaminar_model_<arch>.so
+//     src/models/<pkg>/
+//       manifest.json          <- HF `architectures[]`, `model_types[]`, `supported_tp_sizes`
+//       package.mk             <- auto-discovered by top-level Makefile (`make model-<pkg>`)
+//       kernels/               <- model-specific .hip / .cuh / .co kernels -> build/kernels/<pkg>/
+//       <pkg>_model.cpp        <- implements `ModelPackage` + `LAMINAR_EXPORT_MODEL_PLUGIN(...)`
 //
-// A model package talks to the engine STRICTLY through the contract below:
+// MANDATORY IMPLEMENTATION INSTRUCTIONS FOR EVERY NEW MODEL PACKAGE:
+//   1. Multi-GPU Topology Policy (ENFORCED at runtime by `validate_model_package_contract()`):
+//      - EVERY model package MUST support 8 GPUs (`8` in `topology_spec().supported_tp_sizes`).
+//      - If the model fits on 4 GPUs (`topology_spec().fits_on_4_gpus == true`), it MUST ALSO
+//        support 4 GPUs (`4` in `topology_spec().supported_tp_sizes`) — e.g. TP4 + DP4+EP4 and
+//        TP8 + DP8+EP8.
+//      - ONLY when weights + minimal KV cannot fit on 4 GPUs (`fits_on_4_gpus == false`) may a
+//        package omit 4-GPU support; in that case it MUST provide a non-empty
+//        `tp4_unavailable_reason` and accurate `min_vram_gb_total`.
+//   2. HuggingFace Architecture Lookup:
+//      - Ship `manifest.json` listing exact HF `config.json` `architectures[]` and fallback
+//        `model_types[]` plus `supported_tp_sizes`. The engine indexes manifests without `dlopen`
+//        and lazy-loads ONLY the matching `.so`.
+//   3. Kernel & Core Isolation:
+//      - Keep all model-specific HIP/HSA kernels inside `src/models/<pkg>/kernels/`.
+//      - Reuse shared core primitives (`GpuRuntime`, `gpu_ops.hpp`, `safetensors.hpp`,
+//        `lam_cache.hpp`, `hf_hub.hpp`, `bpe_tokenizer.hpp`, `parsers.hpp`, `kv_cache.hpp`).
+//      - Never leak concrete model symbols into `liblaminar_core.so` or `build/laminar`.
+//   4. Execution & KV/State Contract:
+//      - Report exact `cache_spec()` and `capabilities()` so core radix prefix caching,
+//        CPU HiCache L2 offload, SWA/recurrent state checkpoints, Spatial Dual-Queue, Elastic-W,
+//        and DP+EP hot-switching work generically without model-specific scheduler branches.
+//      - Validate requested `cfg.tp_size` and honor `on_request_finished()` /
+//        `on_requests_finished()` before radix prefix commit.
 //
-//   1. REQUIRED (`= 0` pure virtuals on `ModelPackage`):
-//      - Identity & vocab  : `model_type()`, `vocab_size()`, `eos_token_ids()`
-//      - Capabilities      : `capabilities()` (drives scheduler lanes & DP/EP)
-//      - Lifecycle         : `load()` (allocates weights, kernels, KV/state)
-//      - Text/Chat I/O     : `default_reasoning_parser()`, `default_tool_call_parser()`,
-//                            `encode_text()`, `decode_tokens()`, `prepare_chat_inputs()`
-//      - Execution         : `prefill_chunk()`, `decode_step()`
+// CONTRACT SURFACE SUMMARY:
+//   A. REQUIRED (`= 0` pure virtuals on `ModelPackage`):
+//      - Identity & Geometry : `model_type()`, `hf_architecture()`, `vocab_size()`,
+//                              `eos_token_ids()`, `num_layers()`, `hidden_size()`,
+//                              `max_position_embeddings()`
+//      - Topology & Hardware : `topology_spec()` [ENFORCED 4+8 or 8-only policy!],
+//                              `capabilities()`, `cache_spec()`
+//      - Lifecycle & Cache   : `load()`
+//      - Tokenization & Chat : `default_reasoning_parser()`, `default_tool_call_parser()`,
+//                              `encode_text()`, `decode_tokens()`, `prepare_chat_inputs()`
+//      - Core Execution      : `prefill_chunk()`, `decode_step()`
 //
-//   2. OPTIONAL ACCELERATION HOOKS (safe defaults provided by base class):
-//      - KV & State offload: `cache_spec()`, `kv_transfer_backend()`, `state_transfer_backend()`
-//      - Speculation       : `supports_speculative()`, `spec_decode_step()`, `spec_decode_batch()`,
-//                            `spec_decode_batch_burst()`, async shadow launch/continue/collect
-//      - Mixed/Preemptive  : `prefill_chunk_sliced()`, `prefill_batch()`,
-//                            `spec_decode_and_prefill_batch()`, `spatial_plan()`
-//      - Weight packing    : `pack_cache()` (`.lam` direct-DMA pre-packing)
-//      - Multimodal        : `supports_vision()`, `supports_audio()`
-//      - Topology sync     : `on_request_finished()`, `on_requests_finished()`
+//   B. HIGH-PERFORMANCE ACCELERATION HOOKS (override to unlock full Laminar speed):
+//      - Fast Weight DMA     : `pack_cache()` (`.lam` direct-DMA pre-packing for TP4 & TP8)
+//      - HiCache L2 Offload  : `kv_transfer_backend()`, `state_transfer_backend()`
+//      - Speculative Decode  : `supports_speculative()`, `spec_decode_step()`,
+//                              `spec_decode_batch()`, `spec_decode_batch_burst()`,
+//                              `supports_gpu_resident_batch()`, `spec_decode_batch_launch_async()`,
+//                              `spec_decode_batch_continue_async()`, `spec_decode_batch_collect_async()`,
+//                              `has_inflight_batch()`
+//      - Preemptive / Mixed  : `prefill_chunk_sliced()`, `is_bulk_slice_running()`,
+//                              `sync_bulk_slice()`, `prefill_batch()`,
+//                              `spec_decode_and_prefill_batch()`, `spatial_plan()`
+//      - Multimodal & Sync   : `supports_vision()`, `supports_audio()`,
+//                              `on_request_finished()`, `on_requests_finished()`, `runtime_info()`
 //
-//   3. DYNAMIC PLUGIN ENTRYPOINT (exported by `liblaminar_model_<arch>.so`):
-//      - Implement `LAMINAR_EXPORT_MODEL_PLUGIN(register_fn)` in the package.
-//      - Exports C symbol `laminar_model_plugin_init(laminar::ModelRegistry*, uint32_t abi_ver)`.
-//      - Engine loads `<exe_dir>/models/liblaminar_model_*.so` (or `--model-plugin-dir`
-//        / `--model-plugin <path>`) via `ModelRegistry::load_plugins_from_dir()` / `load_plugin()`.
-//
+//   C. DYNAMIC PLUGIN ENTRYPOINT (exported by `liblaminar_model_<pkg>.so`):
+//      - Implement `LAMINAR_EXPORT_MODEL_PLUGIN(register_fn)` exporting
+//        `extern "C" int laminar_model_plugin_init(ModelRegistry*, uint32_t abi_ver)`.
 // ============================================================================
 
 constexpr uint32_t MODEL_PACKAGE_ABI_VERSION = 1u;
 constexpr const char* MODEL_PLUGIN_INIT_SYMBOL = "laminar_model_plugin_init";
+
+/// Mandatory multi-GPU topology & memory sizing contract declared by every `ModelPackage`.
+struct ModelTopologySpec {
+    /// Supported tensor-parallel GPU counts (e.g. `{4, 8}` or `{8}`).
+    /// Enforced policy: `8` is ALWAYS required; `4` is ALSO required whenever `fits_on_4_gpus == true`.
+    std::vector<int> supported_tp_sizes;
+    /// True if weights + minimal KV fit in 4-GPU VRAM (e.g. 4x MI325X / 1 TiB aggregate).
+    /// When false, `supported_tp_sizes` may be `{8}` alone, and `min_vram_gb_total` +
+    /// `tp4_unavailable_reason` MUST be populated.
+    bool fits_on_4_gpus = true;
+    /// Minimum aggregate VRAM (GiB across all GPUs) required for weights + minimal KV.
+    int min_vram_gb_total = 0;
+    /// True if package implements live Dual-Topology TP <-> DP+EP hot-switching.
+    bool supports_dp_ep_hotswitch = false;
+    /// Required human-readable justification when `fits_on_4_gpus == false`.
+    std::string tp4_unavailable_reason;
+
+    bool supports_tp(int tp) const {
+        for (int v : supported_tp_sizes) if (v == tp) return true;
+        return false;
+    }
+};
 
 struct PiggybackPrefillItem {
     GenerationRequest* req = nullptr;
@@ -72,17 +125,34 @@ class ModelPackage {
 public:
     virtual ~ModelPackage() = default;
 
-    /// Canonical model_type string (e.g. "mimo_v2").
+    // -----------------------------------------------------------------------
+    // 1. REQUIRED: Model Identity, Architecture & Geometry
+    // -----------------------------------------------------------------------
+    /// Canonical package/model_type string (e.g. "mimo_v2").
     virtual std::string model_type() const = 0;
 
-    /// Vocabulary size and EOS token IDs.
+    /// Primary HuggingFace `config.json` architecture class name (e.g. "MiMoV2ForCausalLM").
+    virtual std::string hf_architecture() const = 0;
+
+    /// Vocabulary size, EOS token set, and core transformer/recurrent geometry.
     virtual int vocab_size() const = 0;
     virtual const std::unordered_set<int32_t>& eos_token_ids() const = 0;
+    virtual int num_layers() const = 0;
+    virtual int hidden_size() const = 0;
+    virtual int max_position_embeddings() const = 0;
 
-    /// Mandatory engine execution contract: every ModelPackage MUST advertise its architectural
-    /// & hardware-lane capabilities so the core scheduler drives Spatial Dual-Queue, Elastic-W,
-    /// Expert-Affinity Weaving, and DP+EP Hot-Switch generically without model-specific branches.
+    // -----------------------------------------------------------------------
+    // 2. REQUIRED: Multi-GPU Topology, Execution Capabilities & KV Cache Spec
+    // -----------------------------------------------------------------------
+    /// Mandatory 4-/8-GPU topology contract validated before `load()`.
+    virtual ModelTopologySpec topology_spec() const = 0;
+
+    /// Mandatory engine execution contract driving Spatial Dual-Queue, Elastic-W,
+    /// Expert-Affinity Weaving, and Dual-Topology DP+EP Hot-Switch generically.
     virtual EngineCapabilities capabilities() const = 0;
+
+    /// Mandatory KV/state cache geometry driving radix prefix caching & CPU HiCache.
+    virtual ModelCacheSpec cache_spec() const = 0;
 
     /// Startup auto-profiled spatial CU-mask hardware plan (populated after `load()`).
     virtual SpatialPartitionPlan spatial_plan() const { return SpatialPartitionPlan{}; }
@@ -92,7 +162,6 @@ public:
     virtual bool supports_piggyback() const { return capabilities().piggyback_mixed_batch; }
     virtual bool supports_vision() const { return false; }
     virtual bool supports_audio() const { return false; }
-    virtual ModelCacheSpec cache_spec() const { return ModelCacheSpec{}; }
 
     /// Optional GPU <-> Host pinned DMA transfer backend for overlapped shared CPU KV prefix cache.
     virtual std::shared_ptr<KVTransferBackend> kv_transfer_backend() const { return nullptr; }
@@ -100,6 +169,9 @@ public:
     /// Optional GPU <-> Host state backend for tandem hybrid recurrent/linear state caching.
     virtual std::shared_ptr<StateTransferBackend> state_transfer_backend() const { return nullptr; }
 
+    // -----------------------------------------------------------------------
+    // 3. REQUIRED: Lifecycle & Weight Loading
+    // -----------------------------------------------------------------------
     /// Load kernels, initialize GPUs/runtime, stream weights & multimodal encoders onto GPUs.
     virtual void load() = 0;
 
@@ -107,7 +179,6 @@ public:
     virtual void pack_cache(const std::string& /*cache_dir*/) {
         load();
     }
-
     /// Named default parsers advertised by this model package (decoupled via `ReasoningParserRegistry`
     /// and `ToolCallParserRegistry`). Return `""` or `"none"` if the model does not emit structured
     /// reasoning or tool calls. Users can override either via `--reasoning-parser` / `--tool-call-parser`.
@@ -254,19 +325,43 @@ public:
     virtual Json runtime_info() const {
         Json j = Json::object();
         j["model_type"] = model_type();
+        j["hf_architecture"] = hf_architecture();
         j["vocab_size"] = vocab_size();
+        j["num_layers"] = num_layers();
+        j["hidden_size"] = hidden_size();
+        j["max_position_embeddings"] = max_position_embeddings();
         j["supports_speculative"] = supports_speculative();
         j["supports_vision"] = supports_vision();
         j["supports_audio"] = supports_audio();
         j["default_reasoning_parser"] = default_reasoning_parser();
         j["default_tool_call_parser"] = default_tool_call_parser();
+        const auto topo = topology_spec();
+        Json tps = Json::array();
+        for (int tp : topo.supported_tp_sizes) tps.push_back(tp);
+        j["supported_tp_sizes"] = std::move(tps);
+        j["fits_on_4_gpus"] = topo.fits_on_4_gpus;
+        j["min_vram_gb_total"] = topo.min_vram_gb_total;
+        j["supports_dp_ep_hotswitch"] = topo.supports_dp_ep_hotswitch;
         return j;
     }
 };
+
+/// Enforces the Laminar ModelPackage contract & 4-/8-GPU topology policy:
+///   - Required identity/geometry fields are valid (`model_type`, `hf_architecture`, `vocab_size`,
+///     `num_layers`, `hidden_size`, `max_position_embeddings`).
+///   - `8` GPUs MUST always be in `topology_spec().supported_tp_sizes`.
+///   - If `topology_spec().fits_on_4_gpus == true`, `4` GPUs MUST ALSO be in `supported_tp_sizes`.
+///   - If `topology_spec().fits_on_4_gpus == false`, `min_vram_gb_total > 0` and
+///     `tp4_unavailable_reason` MUST be non-empty.
+///   - If `requested_tp_size > 0`, it MUST be supported by `topology_spec()`.
+/// Throws `std::runtime_error` with an actionable diagnostic on any contract violation.
+void validate_model_package_contract(const ModelPackage& pkg, int requested_tp_size = 0);
+
 struct ModelPackageRegistration {
     std::string name;                          // Canonical package ID (e.g. "mimo_v2")
     std::vector<std::string> hf_architectures; // Primary lookup keys: HF `config.json` `architectures[]` (e.g. "MiMoV2ForCausalLM")
     std::vector<std::string> hf_model_types;   // Fallback lookup keys: HF `config.json` `model_type` (e.g. "mimo_v2")
+    std::vector<int> supported_tp_sizes;       // Advertised supported GPU counts (e.g. {4, 8} or {8})
     std::function<std::unique_ptr<ModelPackage>(const LaminarConfig&, const Json& hf_config)> create;
     std::function<bool(const Json& hf_config)> matches;  // Optional custom disambiguator predicate
     std::string plugin_path;                   // Empty if statically linked; populated when loaded via dlopen
@@ -280,9 +375,9 @@ struct ModelPluginManifest {
     uint32_t abi_version = MODEL_PACKAGE_ABI_VERSION;
     std::vector<std::string> hf_architectures;
     std::vector<std::string> hf_model_types;
+    std::vector<int> supported_tp_sizes;
+    bool fits_on_4_gpus = true;
 };
-
-/// Result of resolving a HuggingFace `config.json` against the ModelRegistry lookup tables.
 struct ModelPackageResolution {
     std::string package_name;
     std::string matched_by;    // e.g. "architecture:MiMoV2ForCausalLM" or "model_type:mimo_v2"

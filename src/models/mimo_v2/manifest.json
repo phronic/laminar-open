@@ -7,5 +7,10 @@
   ],
   "model_types": [
     "mimo_v2"
-  ]
+  ],
+  "supported_tp_sizes": [
+    4,
+    8
+  ],
+  "fits_on_4_gpus": true
 }

@@ -107,6 +107,15 @@ int ModelRegistry::index_manifests_from_dir(const std::string& dir) {
                 if (mt.is_string() && !mt.as_string().empty()) m.hf_model_types.push_back(mt.as_string());
             }
         }
+        if (j.contains("supported_tp_sizes") && j.at("supported_tp_sizes").is_array()) {
+            for (const auto& tp : j.at("supported_tp_sizes").as_array()) {
+                int v = static_cast<int>(tp.as_int(0));
+                if (v > 0) m.supported_tp_sizes.push_back(v);
+            }
+        }
+        if (j.contains("fits_on_4_gpus")) {
+            m.fits_on_4_gpus = j.at("fits_on_4_gpus").as_bool(true);
+        }
         bool dup = false;
         for (const auto& ex : manifests_) {
             if (ex.name == m.name) { dup = true; break; }
@@ -263,6 +272,54 @@ ModelPackageResolution ModelRegistry::resolve(const Json& hf_cfg) {
         "No Laminar model package matched HF architectures=" + arch_str +
         " model_type='" + mt + "' (known lookup table: [" + known + "])");
 }
+void validate_model_package_contract(const ModelPackage& pkg, int requested_tp_size) {
+    const std::string name = pkg.model_type();
+    if (name.empty()) {
+        throw std::runtime_error("ModelPackage contract violation: model_type() must be non-empty");
+    }
+    if (pkg.hf_architecture().empty()) {
+        throw std::runtime_error("ModelPackage contract violation (" + name + "): hf_architecture() must be non-empty");
+    }
+    if (pkg.vocab_size() <= 0 || pkg.num_layers() <= 0 || pkg.hidden_size() <= 0 || pkg.max_position_embeddings() <= 0) {
+        throw std::runtime_error("ModelPackage contract violation (" + name +
+                                 "): vocab_size, num_layers, hidden_size, and max_position_embeddings must be > 0");
+    }
+    const ModelTopologySpec topo = pkg.topology_spec();
+    if (topo.supported_tp_sizes.empty()) {
+        throw std::runtime_error("ModelPackage contract violation (" + name +
+                                 "): topology_spec().supported_tp_sizes must be non-empty");
+    }
+    // Policy rule 1: 8 GPUs MUST ALWAYS be supported.
+    if (!topo.supports_tp(8)) {
+        throw std::runtime_error("ModelPackage contract violation (" + name +
+                                 "): every Laminar model package MUST support 8 GPUs (tp_size=8)");
+    }
+    // Policy rule 2: 4 GPUs MUST ALSO be supported whenever the model fits on 4 GPUs.
+    if (topo.fits_on_4_gpus) {
+        if (!topo.supports_tp(4)) {
+            throw std::runtime_error("ModelPackage contract violation (" + name +
+                                     "): model fits on 4 GPUs (fits_on_4_gpus=true), so it MUST support BOTH 4 and 8 GPUs");
+        }
+    } else {
+        if (topo.min_vram_gb_total <= 0 || topo.tp4_unavailable_reason.empty()) {
+            throw std::runtime_error("ModelPackage contract violation (" + name +
+                                     "): 8-GPU-only package (fits_on_4_gpus=false) MUST declare min_vram_gb_total > 0 and tp4_unavailable_reason");
+        }
+    }
+    // Policy rule 3: requested tp_size must be supported by this package.
+    if (requested_tp_size > 0 && !topo.supports_tp(requested_tp_size)) {
+        std::string tps;
+        for (size_t i = 0; i < topo.supported_tp_sizes.size(); ++i) {
+            if (i) tps += ",";
+            tps += std::to_string(topo.supported_tp_sizes[i]);
+        }
+        std::string reason = (requested_tp_size == 4 && !topo.fits_on_4_gpus && !topo.tp4_unavailable_reason.empty())
+                                 ? ("; reason: " + topo.tp4_unavailable_reason)
+                                 : "";
+        throw std::runtime_error("Model package '" + name + "' does not support --tp-size " +
+                                 std::to_string(requested_tp_size) + " (supported: [" + tps + "]" + reason + ")");
+    }
+}
 
 std::unique_ptr<ModelPackage> ModelRegistry::create(const LaminarConfig& cfg) {
     namespace fs = std::filesystem;
@@ -276,11 +333,9 @@ std::unique_ptr<ModelPackage> ModelRegistry::create(const LaminarConfig& cfg) {
     HfResolvedRepo hf_repo;
     bool is_hf = is_hf_repo_spec(cfg.model_path);
     if (is_hf) {
-        // Preserve public HF repo name as served_model_name if caller didn't override it
         if (resolved_cfg.served_model_name.empty()) {
             resolved_cfg.served_model_name = parse_hf_repo_spec(cfg.model_path, cfg.revision.empty() ? "main" : cfg.revision).repo_id;
         }
-        // Phase 1 (fast): resolve commit SHA & fetch ONLY config.json first!
         hf_repo = hf_resolve_config_only(cfg.model_path, hf_opts);
         resolved_cfg.model_path = hf_repo.snapshot_dir;
     }
@@ -291,24 +346,36 @@ std::unique_ptr<ModelPackage> ModelRegistry::create(const LaminarConfig& cfg) {
     }
     Json hf_cfg = Json::parse_file(cfg_path.string());
 
-    // Resolve HF architecture lookup table & lazy-dlopen plugin BEFORE downloading gigabytes of weights!
     ModelPackageResolution res = resolve(hf_cfg);
     std::fprintf(stderr, "[laminar] Selected model package '%s' via %s (%s)\n",
                  res.package_name.c_str(), res.matched_by.c_str(),
                  res.plugin_path.empty() ? "static" : res.plugin_path.c_str());
 
-    // Phase 2: now that a supported model package is confirmed, download remaining snapshot weights/tokenizer
+    if (!res.registration->supported_tp_sizes.empty()) {
+        bool ok = false;
+        for (int tp : res.registration->supported_tp_sizes) if (tp == resolved_cfg.tp_size) ok = true;
+        if (!ok) {
+            std::string tps;
+            for (size_t i = 0; i < res.registration->supported_tp_sizes.size(); ++i) {
+                if (i) tps += ",";
+                tps += std::to_string(res.registration->supported_tp_sizes[i]);
+            }
+            throw std::runtime_error("Model package '" + res.package_name + "' does not support --tp-size " +
+                                     std::to_string(resolved_cfg.tp_size) + " (supported: [" + tps + "])");
+        }
+    }
+
     if (is_hf) {
         hf_download_snapshot_files(hf_repo, hf_opts);
     }
-    // Also support HuggingFace repo ID for optional separate draft model (`--draft-model-path org/draft`)
     if (!resolved_cfg.draft_model_path.empty() && is_hf_repo_spec(resolved_cfg.draft_model_path)) {
         resolved_cfg.draft_model_path = resolve_model_path_or_hf(resolved_cfg.draft_model_path, hf_opts);
     }
 
-    return res.registration->create(resolved_cfg, hf_cfg);
+    auto pkg = res.registration->create(resolved_cfg, hf_cfg);
+    validate_model_package_contract(*pkg, resolved_cfg.tp_size);
+    return pkg;
 }
-
 int load_default_model_plugins(const std::string& plugin_dir, bool eager) {
     namespace fs = std::filesystem;
     int loaded = 0;

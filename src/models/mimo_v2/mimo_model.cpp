@@ -10799,6 +10799,7 @@ void register_mimo_v2_package(ModelRegistry& registry) {
     reg.name = "mimo_v2";
     reg.hf_architectures = {"MiMoV2ForCausalLM"};
     reg.hf_model_types = {"mimo_v2"};
+    reg.supported_tp_sizes = {4, 8};
     reg.create = [](const LaminarConfig& cfg, const Json& hf) -> std::unique_ptr<ModelPackage> {
         return std::make_unique<MiMoV2ModelPackage>(cfg, hf);
     };

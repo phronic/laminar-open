@@ -59,8 +59,21 @@ public:
     ~MiMoV2ModelPackage() override;
 
     std::string model_type() const override { return "mimo_v2"; }
+    std::string hf_architecture() const override { return "MiMoV2ForCausalLM"; }
     int vocab_size() const override { return vocab_size_; }
     const std::unordered_set<int32_t>& eos_token_ids() const override { return eos_ids_; }
+    int num_layers() const override { return 48; }
+    int hidden_size() const override { return 4096; }
+    int max_position_embeddings() const override { return max_pos_; }
+    ModelTopologySpec topology_spec() const override {
+        return ModelTopologySpec{
+            /*supported_tp_sizes=*/{4, 8},
+            /*fits_on_4_gpus=*/true,
+            /*min_vram_gb_total=*/360,
+            /*supports_dp_ep_hotswitch=*/true,
+            /*tp4_unavailable_reason=*/"",
+        };
+    }
     EngineCapabilities capabilities() const override;
     SpatialPartitionPlan spatial_plan() const override;
     bool supports_speculative() const override { return has_dflash_; }
@@ -68,7 +81,6 @@ public:
     bool supports_vision() const override { return mm_enc_ && mm_enc_->has_vision(); }
     bool supports_audio() const override { return mm_enc_ && mm_enc_->has_audio(); }
     ModelCacheSpec cache_spec() const override;
-    std::shared_ptr<KVTransferBackend> kv_transfer_backend() const override { return kv_xfer_; }
     std::shared_ptr<StateTransferBackend> state_transfer_backend() const override { return swa_state_xfer_; }
 
     void load() override;
