@@ -81,6 +81,7 @@ public:
     bool supports_vision() const override { return mm_enc_ && mm_enc_->has_vision(); }
     bool supports_audio() const override { return mm_enc_ && mm_enc_->has_audio(); }
     ModelCacheSpec cache_spec() const override;
+    int effective_kv_pool_tokens() const override { return cfg_.kv_pool_tokens; }
     std::shared_ptr<StateTransferBackend> state_transfer_backend() const override { return swa_state_xfer_; }
 
     void load() override;

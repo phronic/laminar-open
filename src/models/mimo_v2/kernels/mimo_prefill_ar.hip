@@ -85,8 +85,8 @@ struct Params {
 };
 static_assert(sizeof(Params) == (TP == 4 ? 176 : 208), "PrefillArParams size mismatch");
 
-__device__ __forceinline__ int rs_cursor_base(unsigned ep) { return 8 + (ep & 1u) * 4; }
-__device__ __forceinline__ int ag_cursor_base(unsigned ep) { return rs_cursor_base(ep) + 8; }
+__device__ __forceinline__ int rs_cursor_base(unsigned ep) { return 16 + (ep & 1u) * TP; }
+__device__ __forceinline__ int ag_cursor_base(unsigned ep) { return rs_cursor_base(ep) + 2 * TP; }
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
   const unsigned long long a = (unsigned long long)p;
@@ -715,7 +715,7 @@ __device__ __forceinline__ void drain_peer(
   const int tid = threadIdx.x;
   const int lane8 = tid & 7;
   int start, count;
-  rank_slice(total_units, 4, AG ? p.rank : peer, start, count);
+  rank_slice(total_units, TP, AG ? p.rank : peer, start, count);
   const size_t slot = stage_base + (size_t)p.rank * PEER_STRIDE;
   const auto dst = rsrc(p.ipc[peer] + slot);
   const auto local = rsrc(p.ipc[p.rank] + slot);
@@ -758,10 +758,10 @@ __device__ __forceinline__ void drain_peer(
 template <int MODE, bool AG, bool STAGED>
 __device__ __forceinline__ void drain_links(const Params& p, int preferred, unsigned ep,
     size_t stage_base, int total_units, int blks_per_row, int n_wgs, volatile int& tile) {
-  const int first = preferred >= 0 ? preferred : (p.rank + 1 + blockIdx.x % 3) & 3;
+  const int first = preferred >= 0 ? preferred : (p.rank + 1 + blockIdx.x % (TP - 1)) & (TP - 1);
 #pragma unroll 1
-  for (int d = 0; d < 4; ++d) {
-    const int peer = (first + d) & 3;
+  for (int d = 0; d < TP; ++d) {
+    const int peer = (first + d) & (TP - 1);
     if (peer != p.rank) drain_peer<MODE, AG, STAGED>(p, peer, peer == preferred, ep,
         stage_base, total_units, blks_per_row, n_wgs, tile);
   }
@@ -821,7 +821,7 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
     unsigned xcc;
     asm volatile("s_getreg_b32 %0, hwreg(20, 0, 4)" : "=s"(xcc));
     const int mapped = xcc < 8 ? p.xcc_peer_map[xcc] : -1;
-    if ((unsigned)mapped < 4 && mapped != rank) {
+    if ((unsigned)mapped < (unsigned)TP && mapped != rank) {
       preferred = mapped;
       if constexpr (STAGED) {
         if (tid == 0) BST1(1, rsrc(p.ctl), (4 + preferred) * 4, A_SC1);
@@ -1136,10 +1136,15 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
       BST1(0, r_ctl, 4, A_SC1);
 #if defined(__gfx942__)
       if constexpr (ROUTED) {
-        BST4(((v4i){0, 0, 0, 0}), r_ctl, rs_cursor_base(ep) * 4, A_SC1);
+        const int rsb = rs_cursor_base(ep) * 4;
+        BST4(((v4i){0, 0, 0, 0}), r_ctl, rsb, A_SC1);
+        if constexpr (TP == 8) BST4(((v4i){0, 0, 0, 0}), r_ctl, rsb + 16, A_SC1);
         if constexpr (STAGED) {
-          BST4(((v4i){0, 0, 0, 0}), r_ctl, ag_cursor_base(ep) * 4, A_SC1);
+          const int agb = ag_cursor_base(ep) * 4;
+          BST4(((v4i){0, 0, 0, 0}), r_ctl, agb, A_SC1);
+          if constexpr (TP == 8) BST4(((v4i){0, 0, 0, 0}), r_ctl, agb + 16, A_SC1);
           BST4(((v4i){0, 0, 0, 0}), r_ctl, 4 * 4, A_SC1);
+          if constexpr (TP == 8) BST4(((v4i){0, 0, 0, 0}), r_ctl, 8 * 4, A_SC1);
         }
       }
 #endif
@@ -1325,6 +1330,143 @@ __global__ void __launch_bounds__(THREADS) row_ar_kernel(Params p) {
         const f32x2 v = decode((uint32_t)(j < 4 ? a[j] : b[j-4]));
         acc[2*j] = r ? acc[2*j] + v.x : v.x;
         acc[2*j+1] = r ? acc[2*j+1] + v.y : v.y;
+      }
+    }
+  }
+  auto* res = p.out_resid ? p.out_resid : const_cast<uint16_t*>(p.resid);
+  if constexpr (FUSED >= 2) {
+    __shared__ float sums[4], maxima[4];
+    const v4i* g = reinterpret_cast<const v4i*>(p.gamma + tid * 16);
+    fused_rmsnorm_row_4096<FUSED>(acc, p.resid, res, g[0], g[1], p.out,
+        p.out_fp8, p.out_fp8_s, row, tid, p.eps, sums, maxima);
+  } else if constexpr (FUSED == 1) {
+    store_add_resid_16(acc, p.resid, res, p.out, elem);
+  } else {
+    store_bf16_16(p.out, elem, acc);
+  }
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  bar();
+  if (!tid && atomic_inc_llc(p.ctl + 1) + 1u == (unsigned)(p.numel / 4096)) {
+    const auto ctl = rsrc(p.ctl);
+    BST1(0, ctl, 4, A_SC1);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    BST1(ep + 1u, ctl, 0, A_SC1);
+  }
+}
+
+// Short TP8 collectives keep the whole row resident through the epilogue.
+// DIRECT broadcasts the 16-bit row to all 7 peers (1 round-trip). STRIPED
+// scatters 2 elems (1 uint32) per lane to each owner, reduces 8->1 in FP32,
+// and all-gathers the 2-elem BF16 or FP32-grid sum (2x less wire traffic!).
+template <int rank, bool DIRECT, int FUSED>
+__global__ void __launch_bounds__(THREADS) row_ar_tp8_kernel(Params p) {
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int elem = row * 4096 + tid * 16;
+  const unsigned ep = __builtin_amdgcn_readfirstlane(BLD1(rsrc(p.ctl), 0, A_SC1));
+  const size_t bank = (ep & 1u) * BANK_BYTES;
+  constexpr int slot = rank * (int)PEER_STRIDE;
+  const int flag = (int)FLG_OFF + row * 64;
+  const v4i raw0 = *reinterpret_cast<const v4i*>(p.x + elem);
+  const v4i raw1 = *reinterpret_cast<const v4i*>(p.x + elem + 8);
+  if (p.in_is_f16_x4) {
+    *reinterpret_cast<v4i*>(const_cast<uint16_t*>(p.x) + elem) = {};
+    *reinterpret_cast<v4i*>(const_cast<uint16_t*>(p.x) + elem + 8) = {};
+  }
+  auto decode = [&](uint32_t w) -> f32x2 {
+    if (!p.in_is_f16_x4) return {bf2f(w & 0xffff), bf2f(w >> 16)};
+    float lo, hi;
+    asm("v_cvt_f32_f16 %0, %2\n\tv_cvt_f32_f16_sdwa %1, %2 src0_sel:WORD_1"
+        : "=&v"(lo), "=v"(hi) : "v"(w));
+    return {lo * 4.f, hi * 4.f};
+  };
+  auto pick_word = [&](int idx) -> int {
+    switch (idx) {
+      case 0: return raw0.x; case 1: return raw0.y; case 2: return raw0.z; case 3: return raw0.w;
+      case 4: return raw1.x; case 5: return raw1.y; case 6: return raw1.z; default: return raw1.w;
+    }
+  };
+  float acc[16];
+#pragma unroll
+  for (int d = 1; d < 8; ++d) {
+    const int peer = rank ^ d;
+    const auto dst = rsrc(p.ipc[peer] + bank);
+    if constexpr (DIRECT) {
+      BST4(raw0, dst, slot + row * 8192 + tid * 16, A_SYS);
+      BST4(raw1, dst, slot + row * 8192 + tid * 16 + 4096, A_SYS);
+    } else {
+      BST1(pick_word(peer), dst, slot + row * 1024 + tid * 4, A_SYS);
+    }
+  }
+  auto exchange = [&](int stage) {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();
+    if (tid < 7) {
+      const int peer = rank ^ (tid + 1);
+      auto* addr = p.ipc[peer] + bank + stage + slot + flag;
+      asm volatile("global_store_dword %0, %1, off sc0 sc1" :: "v"(addr), "v"(ep) : "memory");
+      const auto local = rsrc(p.ipc[rank] + bank + stage);
+      const int peer_flag = peer * (int)PEER_STRIDE + flag;
+      for (unsigned spin = 0;; ++spin) {
+        asm volatile("" ::: "memory");
+        if ((unsigned)BLD1(local, peer_flag, A_SYS) == ep) break;
+        if (spin == (1u << 23)) {
+          trip(p, __LINE__);
+          break;
+        }
+      }
+    }
+    bar();
+  };
+  exchange(0);
+  const auto local = rsrc(p.ipc[rank] + bank);
+  if constexpr (!DIRECT) {
+    const int self_w = pick_word(rank);
+    f32x2 sum = {0.f, 0.f};
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const uint32_t w = (r == rank) ? (uint32_t)self_w
+                                     : (uint32_t)BLD1(local, r * (int)PEER_STRIDE + row * 1024 + tid * 4, A_SYS);
+      const f32x2 y = decode(w);
+      sum = r ? (sum + y) : y;
+    }
+    const int bf_w = (int)(f2bf(sum.x) | (f2bf(sum.y) << 16));
+    const v2i f32_v = {__float_as_int(sum.x), __float_as_int(sum.y)};
+#pragma unroll
+    for (int d = 1; d < 8; ++d) {
+      const auto dst = rsrc(p.ipc[rank ^ d] + bank + STAGE_BYTES);
+      if constexpr (FUSED == 0) {
+        BST1(bf_w, dst, slot + row * 1024 + tid * 4, A_SYS);
+      } else {
+        __builtin_amdgcn_raw_buffer_store_b64(f32_v, dst, slot + row * 2048 + tid * 8, 0, A_SYS);
+      }
+    }
+    exchange(STAGE_BYTES);
+    const auto ag = rsrc(p.ipc[rank] + bank + STAGE_BYTES);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if constexpr (FUSED == 0) {
+        const uint32_t w = (r == rank) ? (uint32_t)bf_w
+                                       : (uint32_t)BLD1(ag, r * (int)PEER_STRIDE + row * 1024 + tid * 4, A_SYS);
+        acc[2 * r]     = bf2f(w & 0xffffu);
+        acc[2 * r + 1] = bf2f(w >> 16);
+      } else {
+        const v2i v = (r == rank) ? f32_v
+                                  : __builtin_amdgcn_raw_buffer_load_b64(ag, r * (int)PEER_STRIDE + row * 2048 + tid * 8, 0, A_SYS);
+        acc[2 * r]     = __int_as_float(v.x);
+        acc[2 * r + 1] = __int_as_float(v.y);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int off = r * (int)PEER_STRIDE + row * 8192 + tid * 16;
+      const v4i a = r == rank ? raw0 : BLD4(local, off, A_SYS);
+      const v4i b = r == rank ? raw1 : BLD4(local, off + 4096, A_SYS);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const f32x2 v = decode((uint32_t)(j < 4 ? a[j] : b[j - 4]));
+        acc[2 * j]     = r ? acc[2 * j] + v.x : v.x;
+        acc[2 * j + 1] = r ? acc[2 * j + 1] + v.y : v.y;
       }
     }
   }
@@ -1767,6 +1909,16 @@ static inline void launch_rows(const mimo_prefill_ar::Params& p, void* stream) {
 #undef ROW_CASE
 }
 
+template <int R, bool DIRECT>
+static inline void launch_rows_tp8_one(const mimo_prefill_ar::Params& p, void* stream) {
+#define ROW8_CASE(F) case F: hipLaunchKernelGGL((mimo_prefill_ar::row_ar_tp8_kernel<R,DIRECT,F>), \
+    dim3(p.numel / 4096), dim3(mimo_prefill_ar::THREADS), 0, (hipStream_t)stream, p); break
+  switch (p.fused_op) {
+    ROW8_CASE(0); ROW8_CASE(1); ROW8_CASE(2); ROW8_CASE(3); ROW8_CASE(4);
+  }
+#undef ROW8_CASE
+}
+
 template <bool DIRECT>
 static inline void launch_rows_tp4(const mimo_prefill_ar::Params& p, void* stream) {
   switch (p.rank) {
@@ -1774,6 +1926,20 @@ static inline void launch_rows_tp4(const mimo_prefill_ar::Params& p, void* strea
     case 1: launch_rows<1, DIRECT>(p, stream); break;
     case 2: launch_rows<2, DIRECT>(p, stream); break;
     case 3: launch_rows<3, DIRECT>(p, stream); break;
+  }
+}
+
+template <bool DIRECT>
+static inline void launch_rows_tp8(const mimo_prefill_ar::Params& p, void* stream) {
+  switch (p.rank) {
+    case 0: launch_rows_tp8_one<0, DIRECT>(p, stream); break;
+    case 1: launch_rows_tp8_one<1, DIRECT>(p, stream); break;
+    case 2: launch_rows_tp8_one<2, DIRECT>(p, stream); break;
+    case 3: launch_rows_tp8_one<3, DIRECT>(p, stream); break;
+    case 4: launch_rows_tp8_one<4, DIRECT>(p, stream); break;
+    case 5: launch_rows_tp8_one<5, DIRECT>(p, stream); break;
+    case 6: launch_rows_tp8_one<6, DIRECT>(p, stream); break;
+    case 7: launch_rows_tp8_one<7, DIRECT>(p, stream); break;
   }
 }
 
@@ -1792,9 +1958,19 @@ extern "C" int mimo_prefill_ar_launch(const void* params_ptr, void* stream) {
       else launch_rows_tp4<false>(p, stream);
       return (int)hipGetLastError();
     }
+  } else if constexpr (mimo_prefill_ar::TP == 8) {
+    if (p.hidden == 4096 && p.numel <= 256 * 4096 && !(p.numel & 4095) &&
+        p.mode != 1 && (p.routing_mode == 0 || p.routing_mode == 1)) {
+      // Direct broadcasts raw 16-bit inputs in 1 round-trip for short rows;
+      // striped scatters 1/8th per peer then gathers reduced sums up to M=256.
+      const int direct_rows = 16;
+      if (p.numel <= direct_rows * 4096) launch_rows_tp8<true>(p, stream);
+      else launch_rows_tp8<false>(p, stream);
+      return (int)hipGetLastError();
+    }
   }
   const int wgs = compute_grid_wgs(p);
-  const bool can_route = mimo_prefill_ar::TP == 4 && wgs >= 4 && (wgs & 3) == 0;
+  const bool can_route = wgs >= mimo_prefill_ar::TP && (wgs & (mimo_prefill_ar::TP - 1)) == 0;
   if (can_route && p.routing_mode == 2) {
     DISPATCH_MODE_FUSED(mimo_prefill_ar::mimo_prefill_ar_rs_ag_staged_kernel, p.mode, p.fused_op, wgs, stream, p);
   } else if (can_route && p.routing_mode == 1) {

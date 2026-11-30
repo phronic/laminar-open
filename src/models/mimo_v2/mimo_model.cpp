@@ -1232,7 +1232,7 @@ void MiMoV2ModelPackage::load() {
     // Warm hipBLASLt FP8 matmul + rocBLAS BF16 handles on bucketed M shapes at startup!
     // Eliminates ~1-3s one-time Tensile heuristic/JIT stall on the very first cold 8K/16K prefill or piggyback step!
     {
-        const int warm_ms[] = {128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 8192};
+        const int warm_ms[] = {64, 128, 192, 256, 384, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 8192};
         for (int r = 0; r < tp_size_; ++r) {
             (void)hipSetDevice(r);
             hipStream_t st = aql_->stream(r);
@@ -1252,6 +1252,11 @@ void MiMoV2ModelPackage::load() {
             // Warm rocBLAS BF16 handles on both streams for LM-head & DFlash fc
             gpu::gemm_bf16_to_f32_nt(aql_->bulk_blas(r), 1, g.shard_rows, H_DIM, g.pf_norm0, g.lm_bf16, g.lm_logits_shard);
             gpu::gemm_bf16_to_f32_nt(aql_->blas(r), 1, g.shard_rows, H_DIM, g.norm_buf, g.lm_bf16, g.lm_logits_shard);
+            if (dp4_ep4_ready_ && r == 0) {
+                for (int bm : {128, 256, 384, 512}) {
+                    (void)aql_->gemm_bf16_nt(0, bm, vocab_size_, H_DIM, g.norm_buf, g.dp_lm_bf16, g.dp_lm_logits_bf16, st);
+                }
+            }
             if (has_dflash_) {
                 const float alpha = 1.0f, beta = 0.0f;
                 for (int wm : {512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 8192}) {
@@ -1653,6 +1658,38 @@ void MiMoV2ModelPackage::bind_weight_arena_pointers(
 
 void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
     max_pos_ = std::max(cfg_.max_seq_len + 256, 32768);
+    if (cfg_.kv_pool_tokens <= 0) {
+        // Auto-size KV token pool from post-weight free VRAM (reserving 24 GiB headroom for runtime scratch/HIP graphs/workspaces).
+        size_t min_free = SIZE_MAX, tot_b = 0;
+        for (int r = 0; r < tp_size_; ++r) {
+            (void)hipSetDevice(r);
+            size_t f = 0, t = 0;
+            if (hipMemGetInfo(&f, &t) == hipSuccess) {
+                min_free = std::min(min_free, f);
+                tot_b = t;
+            }
+        }
+        (void)hipSetDevice(0);
+        const size_t kv_elem_b = kv_fp8_ ? 1ULL : 2ULL;
+        const bool want_dp = cfg_.enable_dp4_ep4;
+        const size_t swa_bytes_fixed = swa_ring_pool_
+            ? static_cast<size_t>(swa_total_slots_) * 39ULL * (HEAD_DIM + V_HEAD_DIM) *
+                  (nkv_swa_tp_ * kv_elem_b + (want_dp ? static_cast<size_t>(NKV_SWA_DP4) * 2ULL : 0ULL))
+            : 0ULL;
+        const size_t bytes_per_tok =
+            9ULL * (HEAD_DIM + V_HEAD_DIM) * (nkv_full_tp_ * kv_elem_b + (want_dp ? static_cast<size_t>(NKV_FULL_DP4) * 2ULL : 0ULL)) +
+            (swa_ring_pool_ ? 0ULL : 39ULL * (HEAD_DIM + V_HEAD_DIM) * (nkv_swa_tp_ * kv_elem_b + (want_dp ? static_cast<size_t>(NKV_SWA_DP4) * 2ULL : 0ULL))) +
+            (has_dflash_ ? 5ULL * 2ULL * 128ULL * (nkv_df_tp_ * 2ULL + (want_dp ? 8ULL * 2ULL : 0ULL)) : 0ULL);
+        const size_t reserve_b = 28ULL * 1024ULL * 1024ULL * 1024ULL + swa_bytes_fixed;
+        const size_t avail_b = (min_free != SIZE_MAX && min_free > reserve_b) ? (min_free - reserve_b) : 0ULL;
+        const size_t raw_toks = (bytes_per_tok > 0) ? (avail_b / bytes_per_tok) : 65536ULL;
+        const int auto_toks = static_cast<int>(std::clamp<size_t>((raw_toks / 4096ULL) * 4096ULL, 65536ULL, 4194304ULL));
+        cfg_.kv_pool_tokens = auto_toks;
+        if (!swa_ring_pool_) swa_total_slots_ = auto_toks;
+        std::fprintf(stderr, "[laminar] Auto-sized KV pool: %d tokens (%.1f GiB/GPU free post-weights, %zu B/tok, total=%.1f GiB/GPU)\n",
+                     auto_toks, (min_free != SIZE_MAX ? min_free : 0ULL) / (1024.0 * 1024.0 * 1024.0),
+                     bytes_per_tok, tot_b / (1024.0 * 1024.0 * 1024.0));
+    }
     const int kv_cap = cfg_.kv_pool_tokens;
     const int offset_count = std::max(520, cfg_.max_num_seqs + 8);
     const int max_batch = std::max(DP4_MAX_LOCAL_B, cfg_.max_num_seqs);
@@ -4084,7 +4121,7 @@ void MiMoV2ModelPackage::run_prefill_2mb_overlapped(
     const int max_spatial_ar = is_spatial_bulk ? std::max(16, std::min(64, (bulk_lane_cus & ~3))) : 128;
     const int ar_wgs = std::min(max_spatial_ar, (M >= 4096) ? 128 : 64);
     const int ar_mode = 2;  // Hardware FP8 blk128 RS+AG (~256 us @ 4K, ~497 us @ 8K)
-    const bool use_aid_ar = (!is_spatial_bulk && tp_size_ == 4 && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
+    const bool use_aid_ar = (!is_spatial_bulk && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
     const bool use_nt_moe = (is_spatial_bulk && aql_->spatial_plan().nt_bypass_helps_mall);
     const bool do_phase_gate = (is_spatial_bulk && enable_phase_gate && cfg_.enable_bulk_phase_gate);
     static const bool prof_pf = (std::getenv("LAMINAR_PROFILE_PF") != nullptr);
@@ -4764,7 +4801,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
                 p.ctl = from_bulk ? g.bulk_pfar_ctl : g.pfar_ctl; p.rank = r; p.tp = tp_size_; p.numel = cm * H_DIM;
                 p.mode = 2; p.grid_wgs = 128; p.hidden = H_DIM; p.eps = EPS; p.fused_op = 3;
                 p.out_fp8 = xfp8; p.out_fp8_s = xfp8s;
-                if (tp_size_ == 4 && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid()) {
+                if (cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid()) {
                     p.routing_mode = 1;
                     for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
                 }
@@ -4829,7 +4866,7 @@ void MiMoV2ModelPackage::materialize_dflash_ctx_kv(int M, bool sync_after, bool 
             p.ctl = from_bulk ? g.bulk_pfar_ctl : g.pfar_ctl; p.rank = r; p.tp = tp_size_; p.numel = M * H_DIM;
             p.mode = (M >= 64) ? 2 : 0; p.grid_wgs = ar_wgs; p.hidden = H_DIM; p.eps = EPS; p.fused_op = 3;
             p.out_fp8 = xfp8; p.out_fp8_s = xfp8s;
-            if (tp_size_ == 4 && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid()) {
+            if (cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid()) {
                 p.routing_mode = 1;
                 for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x];
             }
@@ -5381,9 +5418,10 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::prefill_batch(
                                  g0.pf_res0 + static_cast<size_t>(last_row_idx[b]) * H_DIM,
                                  H_DIM * sizeof(uint16_t), hipMemcpyDeviceToDevice, st);
         }
+        const int B_lm_pad = (B <= 128) ? 128 : ((B <= 256) ? 256 : ((B <= 384) ? 384 : 512));
         gpu::rmsnorm_bf16(g0.dp_o_out, g0.final_norm, g0.norm_buf, B, H_DIM, EPS, st);
-        if (aql_->gemm_bf16_nt(0, B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16, st) != 0)
-            gpu::gemm_bf16_nt(aql_->blas(0), B, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16);
+        if (aql_->gemm_bf16_nt(0, B_lm_pad, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16, st) != 0)
+            gpu::gemm_bf16_nt(aql_->blas(0), B_lm_pad, vocab_size_, H_DIM, g0.norm_buf, g0.dp_lm_bf16, g0.dp_lm_logits_bf16);
         gpu::shard_argmax_bf16(g0.dp_lm_logits_bf16, 0, vocab_size_, B, g0.argmax_vals, g0.argmax_ids, st);
         (void)hipMemcpyAsync(first_toks.data(), g0.argmax_ids, B * sizeof(int32_t), hipMemcpyDeviceToHost, st);
         (void)hipStreamSynchronize(st);
@@ -6610,7 +6648,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(
     const int lane_k = is_sp_wide ? 2 : (is_sp_pri ? 1 : 0);
     const int key = ((B_pad * 32 + W) * 4 + head_mode) * 4 + lane_k;
     auto& slot = mega_step_graphs_[key];
-    const bool use_aid_ar = (tp_size_ == 4 && !is_spatial_exp && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
+    const bool use_aid_ar = (!is_spatial_exp && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
 
     static const int env_fp8_min = []() {
         const char* s = std::getenv("LAMINAR_FP8_HI_MIN");
@@ -6625,7 +6663,8 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(
         const int r0 = (r_only >= 0) ? r_only : 0;
         const int r1 = (r_only >= 0) ? (r_only + 1) : tp_size_;
         const int ns = M * TOPK;
-        const int m_blk = (M <= 512) ? 16 : 64;
+        const int m_blk = (tp_size_ == 8) ? ((M <= 128) ? 16 : ((M <= 384) ? 32 : 64))
+                                          : ((M <= 512) ? 16 : 64);
         const int max_t = std::min(ns, NUM_EXPERTS + ns / m_blk + 1);
         const bool use_persistent_b = (M <= 16);
         const bool use_fp8_hi_o = (M >= env_fp8_min);
@@ -6952,6 +6991,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(
                 par.ctl = g.pfar_ctl; par.rank = r; par.tp = tp_size_; par.numel = M * H_DIM;
                 par.mode = (M >= 64) ? 2 : 0; par.grid_wgs = pf_ar_wgs; par.hidden = H_DIM; par.eps = EPS;
                 par.fused_op = 3; par.out_fp8 = g.pf_x_fp8; par.out_fp8_s = g.pf_x_fp8_s;
+                if (use_aid_ar) { par.routing_mode = 1; for (int x = 0; x < 8; ++x) par.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x]; }
                 if (aql_->launch_prefill_ar(par, st) != 0) throw std::runtime_error("mega dflash fc ar failed");
                 if (aql_->gemm_fp8_scaled_nt(r, M, df_flat_kv_n_tp_, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s,
                                              g.df_flat_kv_fp8, g.df_flat_kv_fp8_s, g.df_flat_kv, st) != 0) {
@@ -7049,6 +7089,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(
                     } else {
                         po.fused_op = 2;
                     }
+                    if (use_aid_ar) { po.routing_mode = 1; for (int x = 0; x < 8; ++x) po.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x]; }
                     if (aql_->launch_prefill_ar(po, st) != 0) throw std::runtime_error("mega dflash o_ar failed");
                 } else {
                     XgpuOParams dxo{};
@@ -7098,6 +7139,7 @@ void MiMoV2ModelPackage::capture_or_launch_mega_step_graph(
                     } else {
                         p.fused_op = 1;
                     }
+                    if (use_aid_ar) { p.routing_mode = 1; for (int x = 0; x < 8; ++x) p.xcc_peer_map[x] = aql_->xcc_peer_map(r)[x]; }
                     if (aql_->launch_prefill_ar(p, st) != 0) throw std::runtime_error("mega dflash prefill_ar failed");
                 }
             }
@@ -7347,11 +7389,13 @@ void MiMoV2ModelPackage::capture_or_launch_dp4_mega_step_graph(int B_local_pad, 
     const int key = (B_local_pad * 32 + W) * 4 + head_mode;
     auto& slot = dp4_mega_step_graphs_[key];
     const int rmode = aql_->ep4_aid_routing_valid() ? 1 : 0;
-    const int disp_grid = std::min(256, tp_size_ * (M_local <= 32 ? 16 : (M_local >= 128 ? 64 : 32)));
+    const int disp_grid = (tp_size_ == 8)
+        ? ((M_local >= 192) ? 256 : 128)
+        : std::min(256, tp_size_ * (M_local <= 32 ? 16 : (M_local >= 128 ? 64 : 32)));
     const int ep_ns = M_global * TOPK;
     const bool use_atomic_down = (M_global >= 512);  // Avoid per-slot ep4_down (only 1024 rows) for large batches.
     const bool use_fused_ep4 = (cfg_.enable_ep4_fp8_combine && M_global >= 256);
-    const int ep_m_blk = (M_global >= 512) ? 64 : 16;
+    const int ep_m_blk = (M_global >= 384) ? 64 : 16;
     const int ep_max_t = std::min(ep_ns, ep_experts_per_rank_ + ep_ns / ep_m_blk + 1);
     auto emit_body = [&](int r_only) {
         const int r0 = (r_only >= 0) ? r_only : 0;
@@ -9745,7 +9789,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
     const int m_blk = (M_tot <= 512) ? 16 : 64;
     const int max_t = std::min(ns, NUM_EXPERTS + ns / m_blk + 1);
     const int M_gemm_pb = (M_tot <= 128) ? 128 : ((M_tot + 127) & ~127);
-    const bool pb_use_aid_ar = (tp_size_ == 4 && cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
+    const bool pb_use_aid_ar = (cfg_.enable_prefill_ar_aid && aql_->ep4_aid_routing_valid());
     const bool pb_f16_direct = (M_tot >= 256);
     bool pend_dense = false, pend_moe = false;
     for (int lid = 0; lid < NUM_LAYERS; ++lid) {

@@ -99,7 +99,8 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
                 "Override audio tokenizer directory (sets --model-opt audio_tokenizer_path=<DIR>)");
 
     cli.section("KV Cache, HiCache & State Pool")
-        .i32({"--kv-pool-tokens"}, "<N>", cfg.kv_pool_tokens, "Total KV token slots per GPU (default: 65536)", 256)
+        .i32({"--kv-pool-tokens"}, "<N>", cfg.kv_pool_tokens,
+             "Total KV token slots per GPU (0 = auto-size from free VRAM; default: 65536)", 0)
         .i32({"--kv-page-size"}, "<N>", cfg.kv_page_size, "KV block/page size for CPU offload (default: 16)", 1, 256)
         .choice({"--kv-cache-dtype"}, "<TYPE>", {"bf16", "fp8"},
                 [&cfg](const std::string& v) { cfg.kv_cache_dtype = v; },
@@ -336,6 +337,9 @@ int main(int argc, char** argv) {
         }
         auto model = laminar::ModelRegistry::instance().create(cfg);
         model->load();
+        if (int eff_kv = model->effective_kv_pool_tokens(); eff_kv > 0) {
+            cfg.kv_pool_tokens = eff_kv;
+        }
 
         laminar::LaminarScheduler scheduler(cfg, *model);
         scheduler.start();

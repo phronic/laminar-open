@@ -84,7 +84,7 @@ ModelCacheSpec build_effective_cache_spec(const LaminarConfig& cfg, const ModelP
 LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model)
     : cfg_(cfg),
       model_(model),
-      kv_(cfg.kv_pool_tokens,
+      kv_(model.effective_kv_pool_tokens() > 0 ? model.effective_kv_pool_tokens() : std::max(256, cfg.kv_pool_tokens),
           cfg.enable_prefix_cache,
           build_effective_cache_spec(cfg, model),
           cfg.cpu_kv_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_kv_cache_mb) * 1024ULL * 1024ULL : 0ULL,
@@ -454,27 +454,30 @@ bool LaminarScheduler::step_once() {
     const auto spatial_tp_batch = [&](int n) {
         return n >= 2 && n <= 32 && !(caps.dp_ep_gpu_resident && n >= caps.dp_ep_min_bs && n <= caps.dp_ep_max_bs);
     };
+    bool has_non_pb_prefill = false;
+    bool has_established_decode = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         dq_ctrl_.init_from_plan(sp_plan);
         active_dec_count = static_cast<int>(decoding_.size());
+        if (active_dec_count >= 1) {
+            for (const auto& drid : decoding_) {
+                auto dit = active_.find(drid);
+                if (dit != active_.end() && dit->second.req->output_token_ids.size() > 1) {
+                    has_established_decode = true;
+                    break;
+                }
+            }
+        }
         if (has_prefill) {
             int short_cnt = 0;
             int batch_wave_cnt = 0;
             int pb_max_tok = std::clamp(cfg_.piggyback_max_tokens, 64, 2048);
             bool solo_greedy_dec = false;
-            bool fresh_wave_dec = false;
+            bool fresh_wave_dec = (active_dec_count >= 1 && !has_established_decode);
             if (active_dec_count == 1) {
                 auto dit = active_.find(decoding_[0]);
                 if (dit != active_.end() && dit->second.req->sampling.is_greedy()) solo_greedy_dec = true;
-            }
-            if (active_dec_count >= 1) {
-                int fresh_cnt = 0;
-                for (const auto& drid : decoding_) {
-                    auto dit = active_.find(drid);
-                    if (dit != active_.end() && dit->second.req->output_token_ids.size() <= 1) ++fresh_cnt;
-                }
-                fresh_wave_dec = (fresh_cnt == active_dec_count);
             }
             int pb_solo_cap = std::min(pb_max_tok, 512);
             int pb_rem_cap = solo_greedy_dec ? pb_solo_cap : ((active_dec_count >= 2) ? 4096 : std::max(pb_max_tok * 2, 2048));
@@ -490,25 +493,31 @@ bool LaminarScheduler::step_once() {
                     // Exact same eligibility predicate as pb_items collection below so run_decode never livelocks!
                     if (rem <= pb_rem_cap && (!solo_greedy_dec || pr.prompt_len() <= pb_solo_cap)) {
                         has_piggyback_eligible_prefill = true;
+                    } else {
+                        has_non_pb_prefill = true;
                     }
+                } else if (rem > 0) {
+                    has_non_pb_prefill = true;
                 }
             }
-            // Coalesce simultaneous cold batch waves (e.g., 2..64 prompts of <=2.5K tokens arriving together
-            // before existing streams are established, or >=3 queued prompts) via fast 16K prefill_batch
-            // instead of serial 1-by-1 piggybacking. Established decoders receiving 1-2 arriving prompts
-            // stay on piggybacking / Mode 2 layer-sliced prefill for zero-freeze smoothness.
+            // Coalesce simultaneous cold batch waves (e.g., 2..64 prompts of <=3.5K tokens arriving together
+            // before existing streams are established) via fast 16K prefill_batch instead of serial piggybacking.
+            // Never let repeated prefill_batch waves starve established decoders for seconds!
             const bool cold_wave_burst =
                 (!has_decode && batch_wave_cnt >= 2) ||
-                (short_cnt >= 32) ||
-                (batch_wave_cnt >= 3) ||
-                (fresh_wave_dec && batch_wave_cnt >= 2);
+                (fresh_wave_dec && (short_cnt >= 16 || batch_wave_cnt >= 2)) ||
+                (!has_established_decode && (short_cnt >= 32 || batch_wave_cnt >= 3));
+            // When long/heavy prompts (>4K) are also waiting, cap consecutive piggyback turns so they never starve.
+            const bool long_prefill_due = (has_non_pb_prefill && piggyback_turns_since_long_prefill_ >= 3);
             bool can_piggyback_now = cfg_.enable_piggyback && model_.supports_piggyback() &&
                                      has_decode && has_piggyback_eligible_prefill &&
-                                     !cold_wave_burst &&
+                                     !cold_wave_burst && !long_prefill_due &&
                                      active_dec_count >= 1 &&
                                      active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64) &&
                                      !model_.is_bulk_slice_running();
-            has_batchable_short_prefill = (!can_piggyback_now) &&
+            // Established decoders ALWAYS interleave with prefill_batch (never starve decoders behind endless prefill waves!)
+            const bool decode_due = has_established_decode && (prefill_turns_since_decode_ >= 1);
+            has_batchable_short_prefill = (!can_piggyback_now) && !decode_due &&
                                           (cold_wave_burst || (short_cnt >= 2) || (!has_decode && short_cnt >= 1));
         }
     }
@@ -516,13 +525,17 @@ bool LaminarScheduler::step_once() {
     const bool spatial_mode = spatial_enabled && dq_ctrl_.mode != DualQueueMode::CooperativeFullChip;
     const bool bulk_running = model_.is_bulk_slice_running();
     const int max_dec_turns = (!phase_split_mode && (spatial_mode || cfg_.mode2_concurrent_streams) && bulk_running) ? 4 : 1;
+    const bool long_prefill_due = (has_non_pb_prefill && piggyback_turns_since_long_prefill_ >= 3);
+    const bool decode_due_after_prefill =
+        has_decode && has_prefill && (prefill_turns_since_decode_ >= (has_established_decode ? 1 : 2));
     bool run_decode = has_decode &&
                       (!has_prefill ||
+                       decode_due_after_prefill ||
                        (spatial_mode && !phase_split_mode && bulk_running) ||
-                       (!has_batchable_short_prefill && cfg_.enable_piggyback && model_.supports_piggyback() &&
+                       (!has_batchable_short_prefill && !long_prefill_due && cfg_.enable_piggyback && model_.supports_piggyback() &&
                         has_piggyback_eligible_prefill &&
                         active_dec_count <= std::clamp(cfg_.piggyback_max_decode_seqs, 1, 64)) ||
-                       (!has_batchable_short_prefill && decode_turns_since_prefill_ < max_dec_turns));
+                       (!has_batchable_short_prefill && !long_prefill_due && decode_turns_since_prefill_ < max_dec_turns));
     if (run_decode) {
         std::vector<std::shared_ptr<GenerationRequest>> reqs_sp;
         std::vector<GenerationRequest*> reqs_raw;
@@ -580,10 +593,8 @@ bool LaminarScheduler::step_once() {
             const int pb_solo_cap = std::min(pb_cfg_tok, 512);
             const int pb_tok_budget = std::min(solo_greedy_pb ? pb_solo_cap : pb_cfg_tok,
                                                std::max(0, 2048 - dec_n * 8));
-            if (cfg_.enable_piggyback && model_.supports_piggyback() && has_prefill &&
+            if (cfg_.enable_piggyback && model_.supports_piggyback() && has_prefill && !long_prefill_due &&
                 dec_n >= 1 && dec_n <= pb_max_dec && pb_tok_budget >= 1 && !bulk_running) {
-                // Batched decode (bs=2..32) shares the 40 GB MoE weight stream + 96x AR across Decode + 1024-tok Prefill!
-                // Solo greedy keeps piggyback for short <=512 prompts so large prompts use Zero-xGMI Phase-Split Spatial Overlap.
                 std::vector<std::shared_ptr<GenerationRequest>> pb_cand_sp;
                 std::vector<const ExpertAffinityProfile*> pb_cand_prof;
                 for (const auto& prid : prefilling_) {
@@ -699,6 +710,8 @@ bool LaminarScheduler::step_once() {
                 piggyback_prefill_tokens_total_ += pb_total_toks;
             }
             decode_turns_since_prefill_ = 0;
+            prefill_turns_since_decode_ = 0;
+            piggyback_turns_since_long_prefill_ = has_non_pb_prefill ? (piggyback_turns_since_long_prefill_ + 1) : 0;
             return true;
         }
 
@@ -837,7 +850,7 @@ bool LaminarScheduler::step_once() {
                 if (prefill_pending) return 1;
                 int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
                 const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(batch.size()) >= caps.dp_ep_min_bs);
-                int target = (batch.size() <= 16 || is_dp4_b) ? max_b : std::min(max_b, 2);
+                int target = (batch.size() <= 16) ? max_b : std::min(max_b, is_dp4_b ? 2 : 2);
                 int min_rem = 1000000;
                 for (auto* r : batch) {
                     int rem = r->sampling.max_tokens - static_cast<int>(r->output_token_ids.size());
@@ -899,7 +912,7 @@ bool LaminarScheduler::step_once() {
                                 if (all_will_continue) {
                                     int max_b = std::clamp(cfg_.spec_burst_steps, 1, 4);
                                     const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(reqs_raw.size()) >= caps.dp_ep_min_bs);
-                                    int tgt = (reqs_raw.size() == 1 || is_dp4_b) ? max_b : std::min(max_b, 2);
+                                    int tgt = (reqs_raw.size() == 1) ? max_b : std::min(max_b, is_dp4_b ? 2 : 2);
                                     int max_by_rem = std::max(1, min_rem_after / 8);
                                     next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
                                     can_shadow_continue = model_.spec_decode_batch_continue_async(next_burst);
@@ -982,18 +995,21 @@ bool LaminarScheduler::step_once() {
             }
         }
 
+        prefill_turns_since_decode_ = 0;
         if (has_prefill) {
             decode_turns_since_prefill_ += 1;
             std::lock_guard<std::mutex> lk(mu_);
             preemptions_total_ += 1;
         } else {
             decode_turns_since_prefill_ = 0;
+            piggyback_turns_since_long_prefill_ = 0;
         }
         return true;
     }
-    // Run ONE bounded prefill chunk of the oldest prefilling request
+    // Run ONE bounded prefill chunk/batch of waiting prefill requests
     decode_turns_since_prefill_ = 0;
-    // Fast Batched Prefill Path: if 2+ prompt requests (<=4K each, <=16K total) are waiting in
+    prefill_turns_since_decode_ += 1;
+    piggyback_turns_since_long_prefill_ = 0;
     // prefilling_ with zero mid-layer checkpoint and zero pending CPU restore, prefill them in ONE
     // batched 2-MB overlapped GPU forward sweep so concurrent bs=2..64 waves enter decoding_ together!
     {
@@ -1003,25 +1019,50 @@ bool LaminarScheduler::step_once() {
         int sum_toks = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            // When prefilling_ has a backlog (>=4 waiting), coalesce up to 16K tokens (including 6K..8K prompts!)
+            // in one 2-MB overlapped sweep (~175ms for 16K = 92K tok/s) instead of 4-layer serial slicing!
+            const bool heavy_pf_backlog = (prefilling_.size() >= 4 && has_established_decode);
+            const int pf_batch_tok_cap = (!has_established_decode || heavy_pf_backlog) ? 16384 : 8192;
             const int pf_batch_rem_cap =
-                (!has_decode || prefilling_.size() >= 3 || (prefilling_.size() >= 2 && has_batchable_short_prefill))
-                    ? 3584
-                    : 512;
-            for (const auto& prid : prefilling_) {
-                auto it = active_.find(prid);
-                if (it == active_.end() || it->second.req->aborted.load()) continue;
-                auto& pr = *it->second.req;
-                int rem = pr.prompt_len() - pr.prefill_cursor;
-                if (pr.prefill_layer_cursor != 0 || it->second.cache_restore_pending ||
-                    !pr.multimodal.empty() || rem <= 0 || rem > pf_batch_rem_cap) {
-                    break;
+                heavy_pf_backlog
+                    ? 8192
+                    : ((!has_decode || prefilling_.size() >= 3 || (prefilling_.size() >= 2 && has_batchable_short_prefill))
+                           ? 3584
+                           : 512);
+            const bool head_mid_slice = (!prefilling_.empty() && active_.count(prefilling_.front()) &&
+                                         active_.at(prefilling_.front()).req->prefill_layer_cursor > 0);
+            const bool head_is_long = (!prefilling_.empty() && active_.count(prefilling_.front()) &&
+                                       (active_.at(prefilling_.front()).req->prompt_len() -
+                                        active_.at(prefilling_.front()).req->prefill_cursor) > pf_batch_rem_cap);
+            const bool force_head_long = head_is_long && (long_prefill_due || prefill_batch_skips_head_ >= 1);
+            if (!head_mid_slice && !force_head_long) {
+                for (const auto& prid : prefilling_) {
+                    auto it = active_.find(prid);
+                    if (it == active_.end() || it->second.req->aborted.load()) continue;
+                    auto& pr = *it->second.req;
+                    int rem = pr.prompt_len() - pr.prefill_cursor;
+                    if (pr.prefill_layer_cursor != 0 || it->second.cache_restore_pending ||
+                        !pr.multimodal.empty() || rem <= 0 || rem > pf_batch_rem_cap) {
+                        if (!batch_raw.empty()) continue;
+                        if (head_is_long) continue;
+                        break;
+                    }
+                    int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, std::max(256, model_.capabilities().dp_ep_max_bs));
+                    if (static_cast<int>(batch_raw.size()) >= max_pf_batch) break;
+                    if (sum_toks + rem > pf_batch_tok_cap) {
+                        if (batch_raw.size() >= 2) break;
+                        continue;
+                    }
+                    batch_sp.push_back(it->second.req);
+                    batch_raw.push_back(it->second.req.get());
+                    batch_rids.push_back(prid);
+                    sum_toks += rem;
                 }
-                int max_pf_batch = std::clamp(cfg_.max_num_seqs, 64, std::max(256, model_.capabilities().dp_ep_max_bs));
-                if (static_cast<int>(batch_raw.size()) >= max_pf_batch || sum_toks + rem > 16384) break;
-                batch_sp.push_back(it->second.req);
-                batch_raw.push_back(it->second.req.get());
-                batch_rids.push_back(prid);
-                sum_toks += rem;
+            }
+            if (batch_raw.size() >= 2) {
+                prefill_batch_skips_head_ = head_is_long ? (prefill_batch_skips_head_ + 1) : 0;
+            } else {
+                prefill_batch_skips_head_ = 0;
             }
         }
         if (batch_raw.size() >= 2) {
@@ -1094,25 +1135,39 @@ bool LaminarScheduler::step_once() {
     //   (default 4096 tokens) sliced every cfg_.prefill_slice_layers (default 4 layers -> ~5-8 ms/slice!),
     //   eliminating ALL bulk_*_save D2D copies while delivering 2-3x faster concurrent 8K/16K prefill!
     int active_dec_n = 0;
-    if (has_decode) {
+    int waiting_pf_n = 0;
+    {
         std::lock_guard<std::mutex> lk(mu_);
         active_dec_n = static_cast<int>(decoding_.size());
+        waiting_pf_n = static_cast<int>(prefilling_.size());
     }
     int eff_chunk = cfg_.prefill_chunk_size;
     if (req_sp->prefill_slice_chunk_end > c0) {
         eff_chunk = req_sp->prefill_slice_chunk_end - c0;
     } else if (has_decode) {
         int base_m2 = std::clamp(cfg_.mode2_prefill_chunk_size, 512, cfg_.prefill_chunk_size);
-        int m2_chunk = (active_dec_n >= 2) ? std::min(cfg_.prefill_chunk_size, base_m2 * 2) : base_m2;
+        int m2_chunk = (waiting_pf_n >= 4 || active_dec_n >= 32)
+                           ? cfg_.prefill_chunk_size
+                           : ((active_dec_n >= 2) ? std::min(cfg_.prefill_chunk_size, base_m2 * 2) : base_m2);
         eff_chunk = std::min(eff_chunk, m2_chunk);
     }
     int c1 = std::min(req_sp->prompt_len(), c0 + eff_chunk);
     req_sp->prefill_slice_chunk_end = c1;
     bool is_last = (c1 >= req_sp->prompt_len());
     const int model_layers = (caps.num_layers > 0) ? caps.num_layers : 48;
-    int slice_layers = (has_decode && cfg_.prefill_slice_layers > 0 && cfg_.prefill_slice_layers < model_layers)
-                           ? dq_ctrl_.compute_budget_slice_layers(active_dec_n, cfg_.prefill_slice_layers, model_layers)
-                           : model_layers;
+    // Under heavy prefill backlog (>=4 queued) or DP+EP high-batch, run 24-48 layer slices (~70-150ms)
+    // so 6K-16K prompts finish in 1-2 turns at 90K tok/s instead of 12x serial 4-layer slices (which
+    // blew TTFT to 15-30s!), while preserving fine 4-layer slicing for interactive solo/low-batch!
+    int slice_layers = model_layers;
+    if (has_decode && cfg_.prefill_slice_layers > 0 && cfg_.prefill_slice_layers < model_layers) {
+        if (waiting_pf_n >= 4 || (caps.dp_ep_gpu_resident && active_dec_n >= caps.dp_ep_min_bs)) {
+            slice_layers = std::min(model_layers, std::max(cfg_.prefill_slice_layers, 24));
+        } else if (active_dec_n >= 32) {
+            slice_layers = std::min(model_layers, std::max(cfg_.prefill_slice_layers, 12));
+        } else {
+            slice_layers = dq_ctrl_.compute_budget_slice_layers(active_dec_n, cfg_.prefill_slice_layers, model_layers);
+        }
+    }
     ExecutionLane pf_lane = ExecutionLane::FullChip;
     bool phase_gate = false;
     if (has_decode && spatial_enabled && slice_layers < model_layers && model_.supports_speculative()) {

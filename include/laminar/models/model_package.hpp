@@ -154,6 +154,9 @@ public:
     /// Mandatory KV/state cache geometry driving radix prefix caching & CPU HiCache.
     virtual ModelCacheSpec cache_spec() const = 0;
 
+    /// Effective GPU KV token pool capacity (populated after `load()`; returns 0 if unchanged from config).
+    virtual int effective_kv_pool_tokens() const { return 0; }
+
     /// Startup auto-profiled spatial CU-mask hardware plan (populated after `load()`).
     virtual SpatialPartitionPlan spatial_plan() const { return SpatialPartitionPlan{}; }
 
