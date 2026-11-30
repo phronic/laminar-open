@@ -16,7 +16,7 @@ constexpr int HSA_FENCE_NONE = 0;
 constexpr int HSA_FENCE_AGENT = 1;
 constexpr int HSA_FENCE_SYSTEM = 2;
 
-// Exact 1-to-1 match with `enum FluidKernelId` in `kernels/mimo/aql_full_mimo_4gpu.hip`
+// Exact 1-to-1 match with `enum FluidKernelId` in `src/models/mimo_v2/kernels/aql_full_mimo_4gpu.hip`
 enum KernelId : int {
     K_MOEAR_QKV_FAST16_SKIPAR = 0,
     K_MOEAR_QKV_FAST16_AR_NOID = 1,

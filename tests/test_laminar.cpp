@@ -975,15 +975,17 @@ void test_fused_fp8_ar_and_v17_abi() {
     static_assert(offsetof(mimo::Ep4FusedParams, ep_xq_eo_out) == 464);
     namespace fs = std::filesystem;
     fs::path kdir = fs::path("build") / "kernels";
-    if (fs::exists(kdir / "liblaminar_prefill_ar.so") && fs::exists(kdir / "liblaminar_tp4_moe.so")) {
-        void* h_ar = dlopen((kdir / "liblaminar_prefill_ar.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    fs::path mimo_kdir = kdir / "mimo_v2";
+    if (!fs::exists(mimo_kdir / "liblaminar_prefill_ar.so")) mimo_kdir = kdir;
+    if (fs::exists(mimo_kdir / "liblaminar_prefill_ar.so") && fs::exists(mimo_kdir / "liblaminar_tp4_moe.so")) {
+        void* h_ar = dlopen((mimo_kdir / "liblaminar_prefill_ar.so").c_str(), RTLD_NOW | RTLD_LOCAL);
         assert(h_ar != nullptr);
         auto fn_ar_sz = reinterpret_cast<int(*)()>(dlsym(h_ar, "mimo_prefill_ar_params_size"));
         assert(fn_ar_sz != nullptr);
         assert(fn_ar_sz() == static_cast<int>(sizeof(mimo::PrefillArParams)));
         dlclose(h_ar);
 
-        void* h_moe = dlopen((kdir / "liblaminar_tp4_moe.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        void* h_moe = dlopen((mimo_kdir / "liblaminar_tp4_moe.so").c_str(), RTLD_NOW | RTLD_LOCAL);
         assert(h_moe != nullptr);
         auto fn_moe_sz = reinterpret_cast<int(*)()>(dlsym(h_moe, "mimo_moe_v17_params_size"));
         assert(fn_moe_sz != nullptr);
@@ -2157,6 +2159,33 @@ void test_laminar3_execution_contract() {
     std::printf("  [PASS] test_laminar3_execution_contract (Spatial Dual-Queue + Elastic-W ragged GPU + Expert-Affinity DP4/Weaving/GPU)\n");
 }
 
+void test_model_package_plugin_contract() {
+    namespace fs = std::filesystem;
+    fs::path plugin_so = fs::path("build") / "models" / "liblaminar_model_mimo_v2.so";
+    assert(fs::exists(plugin_so));
+
+    // 1. Verify ABI version rejection directly via exported C symbol
+    void* h = dlopen(plugin_so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    assert(h != nullptr);
+    auto init_fn = reinterpret_cast<ModelPluginInitFn>(dlsym(h, MODEL_PLUGIN_INIT_SYMBOL));
+    assert(init_fn != nullptr);
+    ModelRegistry temp_reg;
+    assert(init_fn(&temp_reg, MODEL_PACKAGE_ABI_VERSION + 99u) != 0);
+    assert(temp_reg.list_packages().empty());
+    assert(init_fn(&temp_reg, MODEL_PACKAGE_ABI_VERSION) == 0);
+    assert(temp_reg.has_package("mimo_v2"));
+    dlclose(h);
+
+    // 2. Verify ModelRegistry::load_plugins_from_dir discovers & registers mimo_v2 cleanly and idempotently
+    ModelRegistry& global_reg = ModelRegistry::instance();
+    int n1 = global_reg.load_plugins_from_dir((fs::path("build") / "models").string());
+    assert(global_reg.has_package("mimo_v2"));
+    int n2 = global_reg.load_plugin(plugin_so.string());
+    assert(n1 >= 0 && n2 == 0);  // Idempotent on second load
+    std::printf("  [PASS] test_model_package_plugin_contract (ABI v%u dynamic plugin discovery, mismatch guard, idempotent dlopen)\n",
+                MODEL_PACKAGE_ABI_VERSION);
+}
+
 }  // namespace
 
 int main() {
@@ -2175,6 +2204,7 @@ int main() {
     test_mixed_mode2_and_piggyback_scheduler();
     test_dp4_ep4_config_and_kv_state_invariants();
     test_laminar3_execution_contract();
+    test_model_package_plugin_contract();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

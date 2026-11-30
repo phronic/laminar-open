@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <unordered_map>
-
+#include <vector>
 namespace laminar {
 
 struct LaminarConfig {
@@ -13,6 +13,8 @@ struct LaminarConfig {
     std::string served_model_name;
     std::string draft_model_path;         // Optional speculative draft model directory (model package defines default subpath)
     std::string kernel_dir;               // Directory holding built .so & .elf modules (defaults to <exe_dir>/kernels)
+    std::string model_plugin_dir;         // Directory scanned for `liblaminar_model_*.so` plugins (defaults to <exe_dir>/models)
+    std::vector<std::string> model_plugins; // Optional explicit paths to model package plugin `.so` files
     std::string reasoning_parser;         // Empty = model package default; "none" = disabled; else registered parser name
     std::string tool_call_parser;         // Empty = model package default; "none" = disabled; else registered parser name
     int tp_size = 4;

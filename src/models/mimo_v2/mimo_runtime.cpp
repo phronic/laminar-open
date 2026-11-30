@@ -95,9 +95,15 @@ void MiMoRuntime::init(const std::string& kernel_dir) {
                (!bf16 && (M == 4096 || M == 8192) && (N == 3392 || N == 8192));
     });
 
-    auto so = [&](const char* name) { return (dir / (std::string("liblaminar_") + name + ".so")).string(); };
-    auto elf = [&](const char* name) { return (dir / (std::string("laminar_") + name + ".elf")).string(); };
-
+    // Resolve model-specific kernels from `<kernel_dir>/mimo_v2` first, falling back to `<kernel_dir>`
+    // (shared runtime kernels like `liblaminar_xgmi.so` live in `<kernel_dir>`).
+    auto resolve_k = [&](const std::string& fname) {
+        fs::path p_pkg = dir / "mimo_v2" / fname;
+        if (fs::exists(p_pkg)) return p_pkg.string();
+        return (dir / fname).string();
+    };
+    auto so = [&](const char* name) { return resolve_k(std::string("liblaminar_") + name + ".so"); };
+    auto elf = [&](const char* name) { return resolve_k(std::string("laminar_") + name + ".elf"); };
     h_aql_ = must_dlopen(so("aql_switch"));
     h_mq_ = must_dlopen(so("moear_qkv"));
     h_va_ = must_dlopen(so("verify_attn"));
@@ -162,8 +168,11 @@ void MiMoRuntime::init(const std::string& kernel_dir) {
     must_dlsym(h_pl_, "mimo_persistent_layer_launch", fn_pl_launch_);
 
     // Load MI300 FMHA v3 ASM hd192x128 causal group .co onto all 4 GPUs (pure C++, 0 Python!)
-    fs::path fmha_co = dir.parent_path().parent_path() / "kernels" / "mimo" / "fmha_v3_hd192x128_causal_group.co";
+    fs::path fmha_co = dir / "mimo_v2" / "fmha_v3_hd192x128_causal_group.co";
     if (!fs::exists(fmha_co)) fmha_co = dir / "fmha_v3_hd192x128_causal_group.co";
+    if (!fs::exists(fmha_co)) {
+        fmha_co = dir.parent_path().parent_path() / "src" / "models" / "mimo_v2" / "kernels" / "fmha_v3_hd192x128_causal_group.co";
+    }
     if (fs::exists(fmha_co)) {
         bool all_ok = true;
         for (int g = 0; g < 4; ++g) {

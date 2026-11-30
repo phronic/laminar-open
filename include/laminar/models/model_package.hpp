@@ -18,12 +18,49 @@
 
 namespace laminar {
 
-/// Modular model package base interface.
-///
-/// Adding a new model architecture to Laminar (e.g., GLM-5.3, Kimi-K3, Qwen3, DeepSeek-V3)
-/// requires ONLY implementing this interface in `src/models/<arch>/` and registering a factory
-/// with `ModelRegistry::instance().register_package(...)`. Core scheduler, KV cache, media I/O,
-/// and HTTP/SSE server never contain model-specific branches!
+// ============================================================================
+// LAMINAR MODEL PACKAGE CONTRACT (ABI v1)
+// ============================================================================
+//
+// The core Laminar engine (`liblaminar_core.so` + `laminar` binary) has ZERO
+// compile-time or link-time dependencies on any concrete model architecture.
+// Every model lives in its own self-contained package under `src/models/<arch>/`
+// (with its own HIP kernels under `src/models/<arch>/kernels/` and build file
+// `src/models/<arch>/package.mk`) and builds as a standalone shared library:
+//
+//     build/models/liblaminar_model_<arch>.so
+//
+// A model package talks to the engine STRICTLY through the contract below:
+//
+//   1. REQUIRED (`= 0` pure virtuals on `ModelPackage`):
+//      - Identity & vocab  : `model_type()`, `vocab_size()`, `eos_token_ids()`
+//      - Capabilities      : `capabilities()` (drives scheduler lanes & DP/EP)
+//      - Lifecycle         : `load()` (allocates weights, kernels, KV/state)
+//      - Text/Chat I/O     : `default_reasoning_parser()`, `default_tool_call_parser()`,
+//                            `encode_text()`, `decode_tokens()`, `prepare_chat_inputs()`
+//      - Execution         : `prefill_chunk()`, `decode_step()`
+//
+//   2. OPTIONAL ACCELERATION HOOKS (safe defaults provided by base class):
+//      - KV & State offload: `cache_spec()`, `kv_transfer_backend()`, `state_transfer_backend()`
+//      - Speculation       : `supports_speculative()`, `spec_decode_step()`, `spec_decode_batch()`,
+//                            `spec_decode_batch_burst()`, async shadow launch/continue/collect
+//      - Mixed/Preemptive  : `prefill_chunk_sliced()`, `prefill_batch()`,
+//                            `spec_decode_and_prefill_batch()`, `spatial_plan()`
+//      - Weight packing    : `pack_cache()` (`.lam` direct-DMA pre-packing)
+//      - Multimodal        : `supports_vision()`, `supports_audio()`
+//      - Topology sync     : `on_request_finished()`, `on_requests_finished()`
+//
+//   3. DYNAMIC PLUGIN ENTRYPOINT (exported by `liblaminar_model_<arch>.so`):
+//      - Implement `LAMINAR_EXPORT_MODEL_PLUGIN(register_fn)` in the package.
+//      - Exports C symbol `laminar_model_plugin_init(laminar::ModelRegistry*, uint32_t abi_ver)`.
+//      - Engine loads `<exe_dir>/models/liblaminar_model_*.so` (or `--model-plugin-dir`
+//        / `--model-plugin <path>`) via `ModelRegistry::load_plugins_from_dir()` / `load_plugin()`.
+//
+// ============================================================================
+
+constexpr uint32_t MODEL_PACKAGE_ABI_VERSION = 1u;
+constexpr const char* MODEL_PLUGIN_INIT_SYMBOL = "laminar_model_plugin_init";
+
 struct PiggybackPrefillItem {
     GenerationRequest* req = nullptr;
     int chunk_start = 0;
@@ -231,22 +268,54 @@ struct ModelPackageRegistration {
     std::string name;
     std::function<bool(const Json& hf_config)> matches;
     std::function<std::unique_ptr<ModelPackage>(const LaminarConfig&, const Json& hf_config)> create;
+    std::string plugin_path;  // Empty if statically linked; populated when loaded via dlopen
 };
 
-/// Global modular model package registry (auto-populated by linked model packages).
+/// Global modular model package registry (populated dynamically via `load_plugin()` / `load_plugins_from_dir()`
+/// or statically via `register_package()`).
 class ModelRegistry {
 public:
     static ModelRegistry& instance();
 
     void register_package(ModelPackageRegistration reg);
+    bool has_package(const std::string& name) const;
     std::vector<std::string> list_packages() const;
+    const std::vector<ModelPackageRegistration>& registrations() const { return regs_; }
+
+    /// Load a single standalone model package shared library (`liblaminar_model_<arch>.so`).
+    /// Verifies `MODEL_PACKAGE_ABI_VERSION` and invokes its `laminar_model_plugin_init` symbol.
+    /// Returns the number of newly registered packages (0 if already loaded).
+    int load_plugin(const std::string& so_path);
+
+    /// Scan `dir` for all `liblaminar_model_*.so` plugins (sorted by filename) and load each.
+    /// Returns total number of plugins loaded. Non-existent directories return 0 cleanly.
+    int load_plugins_from_dir(const std::string& dir);
+
     std::unique_ptr<ModelPackage> create(const LaminarConfig& cfg) const;
 
 private:
     std::vector<ModelPackageRegistration> regs_;
+    std::unordered_set<std::string> loaded_plugin_paths_;
+    std::vector<void*> dl_handles_;
 };
 
-/// Explicitly register all compiled built-in model packages (safe across static libraries).
-void register_builtin_model_packages();
+/// C entrypoint signature exported by every standalone `liblaminar_model_<arch>.so` plugin.
+/// Returns 0 on success, non-zero on ABI mismatch or registration failure.
+using ModelPluginInitFn = int (*)(ModelRegistry* registry, uint32_t engine_abi_version);
+
+/// Convenience macro for model packages to export the versioned plugin entrypoint.
+/// Example:
+///   LAMINAR_EXPORT_MODEL_PLUGIN(register_my_arch_package)
+#define LAMINAR_EXPORT_MODEL_PLUGIN(register_fn)                                                    \
+    extern "C" __attribute__((visibility("default"))) int laminar_model_plugin_init(                \
+        ::laminar::ModelRegistry* registry, uint32_t engine_abi_version) {                          \
+        if (!registry || engine_abi_version != ::laminar::MODEL_PACKAGE_ABI_VERSION) return -1;     \
+        register_fn(*registry);                                                                     \
+        return 0;                                                                                   \
+    }
+
+/// Discover and load model package plugins from `plugin_dir` (defaults to `<exe_dir>/models`
+/// when empty, plus any paths in `LAMINAR_MODEL_PLUGIN_DIR`).
+int load_default_model_plugins(const std::string& plugin_dir = "");
 
 }  // namespace laminar

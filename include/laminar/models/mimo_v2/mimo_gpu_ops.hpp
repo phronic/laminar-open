@@ -45,7 +45,7 @@ void dflash_qkv_norm_rope_kv(
     uint16_t* v_cache,            // [kv_cap, nkv, 128]
     int M, int nq, int nkv, float eps, float v_scale, hipStream_t stream);
 
-// MiMo-V2 MFMA / W8A16 / INT8 weight packing kernels (matching kernels/mimo/* layouts)
+// MiMo-V2 MFMA / W8A16 / INT8 weight packing kernels (matching src/models/mimo_v2/kernels/* layouts)
 void pack_fp8_qkv_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
 void pack_fp8_dense_gpu(const uint8_t* src, uint8_t* dst, int N, int K, hipStream_t stream);
 void pack_bf16_mfma_gpu(const uint16_t* src, uint16_t* dst, int N, int K, hipStream_t stream);

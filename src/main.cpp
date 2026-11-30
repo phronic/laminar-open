@@ -32,7 +32,9 @@ void print_usage() {
         "Options:\n"
         "  --model-path <DIR>            Path to HF model directory (required)\n"
         "  --served-model-name <NAME>    Public model ID exposed in /v1/models\n"
-        "  --kernel-dir <DIR>            Directory with compiled .so/.elf kernels (default: <exe_dir>/kernels)\n"
+        "  --kernel-dir <DIR>            Directory with compiled runtime/model kernel .so/.elf (default: <exe_dir>/kernels)\n"
+        "  --model-plugin-dir <DIR>      Directory scanned for liblaminar_model_*.so plugins (default: <exe_dir>/models)\n"
+        "  --model-plugin <PATH>         Explicit path to a model package plugin .so (repeatable)\n"
         "  --draft-model-path <DIR>      Optional speculative draft model path (alias: --dflash-path)\n"
         "  --reasoning-parser <NAME>     Override reasoning parser (default: model package default; 'none' disables)\n"
         "  --tool-call-parser <NAME>     Override tool-call parser (default: model package default; 'none' disables)\n"
@@ -89,7 +91,6 @@ void print_usage() {
 
 int main(int argc, char** argv) {
     laminar::register_builtin_parsers();
-    laminar::register_builtin_model_packages();
 
     if (argc < 2) {
         print_usage();
@@ -98,10 +99,25 @@ int main(int argc, char** argv) {
 
     std::string cmd = argv[1];
     if (cmd == "models") {
-        auto list = laminar::ModelRegistry::instance().list_packages();
-        std::printf("Registered Laminar C++ model packages:");
-        for (const auto& name : list) std::printf(" %s", name.c_str());
-        std::printf("\n");
+        std::string plugin_dir;
+        std::vector<std::string> extra_plugins;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--model-plugin-dir" && i + 1 < argc) plugin_dir = argv[++i];
+            else if (a == "--model-plugin" && i + 1 < argc) extra_plugins.push_back(argv[++i]);
+        }
+        try {
+            laminar::load_default_model_plugins(plugin_dir);
+            for (const auto& p : extra_plugins) laminar::ModelRegistry::instance().load_plugin(p);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[laminar] Error loading model plugins: %s\n", e.what());
+            return 1;
+        }
+        std::printf("Registered Laminar model packages (ABI v%u):\n", laminar::MODEL_PACKAGE_ABI_VERSION);
+        for (const auto& reg : laminar::ModelRegistry::instance().registrations()) {
+            std::printf("  - %s (%s)\n", reg.name.c_str(),
+                        reg.plugin_path.empty() ? "static" : reg.plugin_path.c_str());
+        }
         return 0;
     }
     if (cmd == "parsers") {
@@ -136,6 +152,8 @@ int main(int argc, char** argv) {
         if (a == "--model-path") cfg.model_path = need_val("--model-path");
         else if (a == "--served-model-name") cfg.served_model_name = need_val("--served-model-name");
         else if (a == "--kernel-dir") cfg.kernel_dir = need_val("--kernel-dir");
+        else if (a == "--model-plugin-dir") cfg.model_plugin_dir = need_val("--model-plugin-dir");
+        else if (a == "--model-plugin") cfg.model_plugins.push_back(need_val("--model-plugin"));
         else if (a == "--draft-model-path" || a == "--dflash-path") cfg.draft_model_path = need_val(a.c_str());
         else if (a == "--reasoning-parser") cfg.reasoning_parser = need_val("--reasoning-parser");
         else if (a == "--tool-call-parser") cfg.tool_call_parser = need_val("--tool-call-parser");
@@ -233,6 +251,16 @@ int main(int argc, char** argv) {
     if (cfg.model_path.empty()) {
         std::fprintf(stderr, "Error: --model-path is required\n");
         return 2;
+    }
+
+    try {
+        laminar::load_default_model_plugins(cfg.model_plugin_dir);
+        for (const auto& p : cfg.model_plugins) {
+            laminar::ModelRegistry::instance().load_plugin(p);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[laminar] Fatal plugin load error: %s\n", e.what());
+        return 1;
     }
 
     if (is_pack) {

@@ -10704,10 +10704,10 @@ Json MiMoV2ModelPackage::runtime_info() const {
 }
 }  // namespace laminar::mimo
 
-namespace laminar {
+namespace laminar::mimo {
 
-void register_mimo_v2_package() {
-    ModelRegistry::instance().register_package({
+void register_mimo_v2_package(ModelRegistry& registry) {
+    registry.register_package({
         "mimo_v2",
         [](const Json& hf) {
             if (hf.at("model_type").as_string() == "mimo_v2") return true;
@@ -10717,9 +10717,12 @@ void register_mimo_v2_package() {
             return false;
         },
         [](const LaminarConfig& cfg, const Json& hf) -> std::unique_ptr<ModelPackage> {
-            return std::make_unique<mimo::MiMoV2ModelPackage>(cfg, hf);
+            return std::make_unique<MiMoV2ModelPackage>(cfg, hf);
         },
+        /*plugin_path=*/"",
     });
 }
 
-}  // namespace laminar
+}  // namespace laminar::mimo
+
+LAMINAR_EXPORT_MODEL_PLUGIN(::laminar::mimo::register_mimo_v2_package)
