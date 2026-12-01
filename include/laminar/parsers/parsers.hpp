@@ -112,6 +112,24 @@ private:
     int next_tool_index_ = 0;
 };
 
+/// Streaming DeepSeek-V4.1 DSML tool-call parser:
+/// `<｜DSML｜ calls><｜DSML｜ invoke name="FN"><｜DSML｜ parameter name="K" string="true|false">V</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`
+/// Supports multiple invokes, self-closing `<｜DSML｜ invoke name="FN"/>`, JSON-body fallback, and bare invokes.
+class DeepSeekV41DsmlToolCallParser final : public ToolCallParser {
+public:
+    explicit DeepSeekV41DsmlToolCallParser(bool allow_unknown_tools = true);
+
+    ToolParseResult parse_complete(std::string_view text, const Json& tools) override;
+    ToolParseResult parse_delta(std::string_view delta, const Json& tools) override;
+    ToolParseResult flush(const Json& tools) override;
+    void reset() override;
+
+private:
+    bool allow_unknown_tools_ = true;
+    std::string buf_;
+    int next_tool_index_ = 0;
+};
+
 /// Registry of named reasoning parsers (decoupled from model packages).
 /// Model packages advertise their default parser name via `ModelPackage::default_reasoning_parser()`,
 /// and users can override it via `--reasoning-parser <name>` (`none` disables parsing).

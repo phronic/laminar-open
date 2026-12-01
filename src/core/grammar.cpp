@@ -139,20 +139,40 @@ void validate_schema_node(const Json& node, int depth) {
         validate_schema_node(node.at("not"), depth + 1);
     }
 }
+Json make_optional_thinking_prefix_format(const std::string& open_tag, const std::string& close_tag) {
+    // Optional thinking block before structured output:
+    // supports BOTH `<think>...</think>` (models that emit open tag) AND `...</think>`
+    // (models like DeepSeek-V4.1 whose chat template already ends with `<｜Assistant｜><think>`)!
+    Json any_body = Json::object();
+    any_body["type"] = "any_text";
+    Json excl = Json::array();
+    excl.push_back(close_tag);
+    any_body["excludes"] = std::move(excl);
 
-Json make_optional_thinking_prefix_format(
-    const std::string& open_tag, const std::string& close_tag) {
-    Json any_txt = Json::object();
-    any_txt["type"] = "any_text";
-    Json tag = Json::object();
-    tag["type"] = "tag";
-    tag["begin"] = open_tag;
-    tag["content"] = std::move(any_txt);
-    tag["end"] = close_tag;
-    Json opt = Json::object();
-    opt["type"] = "optional";
-    opt["content"] = std::move(tag);
-    return opt;
+    Json full_think = Json::object();
+    full_think["type"] = "tag";
+    full_think["begin"] = open_tag;
+    full_think["content"] = any_body;
+    full_think["end"] = close_tag;
+
+    Json preopened_think = Json::object();
+    preopened_think["type"] = "tag";
+    preopened_think["begin"] = "";
+    preopened_think["content"] = std::move(any_body);
+    preopened_think["end"] = close_tag;
+
+    Json empty_str = Json::object();
+    empty_str["type"] = "const_string";
+    empty_str["value"] = "";
+
+    Json choices = Json::array();
+    choices.push_back(std::move(full_think));
+    choices.push_back(std::move(preopened_think));
+    choices.push_back(std::move(empty_str));
+    Json or_fmt = Json::object();
+    or_fmt["type"] = "or";
+    or_fmt["elements"] = std::move(choices);
+    return or_fmt;
 }
 
 Json wrap_with_thinking_prefix(
@@ -252,12 +272,11 @@ GrammarConstraintSpec GrammarEngine::build_tool_choice_constraint(
     }
 
     const bool use_hermes_json = (tool_parser_name == "hermes_json" || tool_parser_name == "hermes");
+    const bool use_dsml = (tool_parser_name == "deepseek_v41_dsml" || tool_parser_name == "deepseek_v41");
 
     Json call_variants = Json::array();
     for (const auto& [fname, params] : matched) {
         if (use_hermes_json) {
-            // Emit explicit sequence `{"name": "fname", "arguments": <params_schema>}` so "name" always
-            // precedes "arguments" (std::map-sorted Json::dump() would otherwise force "arguments" before "name"!).
             Json ws = Json::object();
             ws["type"] = "regex";
             ws["pattern"] = "[ \\t\\r\\n]*";
@@ -288,6 +307,69 @@ GrammarConstraintSpec GrammarEngine::build_tool_choice_constraint(
             tag["content"] = std::move(seq);
             tag["end"] = "</tool_call>";
             call_variants.push_back(std::move(tag));
+        } else if (use_dsml) {
+            // DeepSeek-V4.1 DSML format:
+            // <｜DSML｜ invoke name="FN">\n<｜DSML｜ parameter name="K" string="true|false">V</｜DSML｜ parameter>\n</｜DSML｜ invoke>
+            static const std::string kDsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+            Json p_elems = Json::array();
+            if (params.is_object() && params.contains("properties") && params.at("properties").is_object()) {
+                std::unordered_set<std::string> req_set;
+                if (params.contains("required") && params.at("required").is_array()) {
+                    for (const auto& r : params.at("required").as_array()) {
+                        if (r.is_string()) req_set.insert(r.as_string());
+                    }
+                }
+                for (const auto& [pname, pschema] : params.at("properties").as_object()) {
+                    const bool is_str = (pschema.is_object() && pschema.contains("type") &&
+                                         pschema.at("type").is_string() && pschema.at("type").as_string() == "string");
+                    Json val_fmt = Json::object();
+                    if (is_str) {
+                        val_fmt["type"] = "any_text";
+                        Json excl = Json::array();
+                        excl.push_back("</" + kDsml + " parameter>");
+                        val_fmt["excludes"] = std::move(excl);
+                    } else {
+                        val_fmt["type"] = "json_schema";
+                        val_fmt["json_schema"] = pschema;
+                    }
+                    Json ptag = Json::object();
+                    ptag["type"] = "tag";
+                    ptag["begin"] = "\n<" + kDsml + " parameter name=\"" + pname + "\" string=\"" +
+                                    (is_str ? "true" : "false") + "\">";
+                    ptag["content"] = std::move(val_fmt);
+                    ptag["end"] = "</" + kDsml + " parameter>";
+                    if (req_set.count(pname)) {
+                        p_elems.push_back(std::move(ptag));
+                    } else {
+                        Json opt = Json::object();
+                        opt["type"] = "or";
+                        Json opts = Json::array();
+                        opts.push_back(std::move(ptag));
+                        Json empty_s = Json::object();
+                        empty_s["type"] = "const_string";
+                        empty_s["value"] = "";
+                        opts.push_back(std::move(empty_s));
+                        opt["elements"] = std::move(opts);
+                        p_elems.push_back(std::move(opt));
+                    }
+                }
+            }
+            Json content_fmt = Json::object();
+            if (p_elems.empty()) {
+                content_fmt["type"] = "const_string";
+                content_fmt["value"] = "";
+            } else if (p_elems.size() == 1) {
+                content_fmt = p_elems.as_array()[0];
+            } else {
+                content_fmt["type"] = "sequence";
+                content_fmt["elements"] = std::move(p_elems);
+            }
+            Json tag = Json::object();
+            tag["type"] = "tag";
+            tag["begin"] = "<" + kDsml + " invoke name=\"" + fname + "\">";
+            tag["content"] = std::move(content_fmt);
+            tag["end"] = "\n</" + kDsml + " invoke>";
+            call_variants.push_back(std::move(tag));
         } else {
             // Native MiMo / Qwen XML format:
             // <tool_call><function=NAME><parameter=K>V</parameter>...</function></tool_call>
@@ -315,7 +397,6 @@ GrammarConstraintSpec GrammarEngine::build_tool_choice_constraint(
 
     Json core_fmt;
     if (parallel_tool_calls && named_fn.empty()) {
-        // One or more tool calls separated by optional whitespace/newlines
         Json ws = Json::object();
         ws["type"] = "regex";
         ws["pattern"] = "[ \\t\\r\\n]*";
@@ -337,7 +418,15 @@ GrammarConstraintSpec GrammarEngine::build_tool_choice_constraint(
     } else {
         core_fmt = std::move(one_call);
     }
-
+    if (use_dsml) {
+        static const std::string kDsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+        Json wrap = Json::object();
+        wrap["type"] = "tag";
+        wrap["begin"] = "\n\n<" + kDsml + " calls>\n";
+        wrap["content"] = std::move(core_fmt);
+        wrap["end"] = "\n</" + kDsml + " calls>";
+        core_fmt = std::move(wrap);
+    }
     Json stag = wrap_with_thinking_prefix(
         std::move(core_fmt), allow_thinking_prefix, think_open_tag, think_close_tag);
     spec.kind = GrammarConstraintSpec::Kind::StructuralTag;

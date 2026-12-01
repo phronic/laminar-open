@@ -1,0 +1,21 @@
+{
+  "name": "deepseek_v41",
+  "plugin": "liblaminar_model_deepseek_v41.so",
+  "abi_version": 1,
+  "architectures": [
+    "DeepseekV41ForCausalLM",
+    "DeepSeekV41ForCausalLM",
+    "DeepseekV4ForCausalLM",
+    "DeepseekV4ForCausalLMDSpark"
+  ],
+  "model_types": [
+    "deepseek_v41",
+    "deepseek_v41_text",
+    "deepseek_v4"
+  ],
+  "supported_tp_sizes": [
+    4,
+    8
+  ],
+  "fits_on_4_gpus": true
+}

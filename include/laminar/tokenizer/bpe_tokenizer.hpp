@@ -45,6 +45,9 @@ public:
     }
 
     size_t vocab_size() const { return id_to_piece_.size(); }
+    enum class PreTokenizerMode { Qwen2, DeepSeekV4 };
+    PreTokenizerMode pretokenizer_mode() const { return pretok_mode_; }
+
 private:
     struct AddedToken {
         std::string content;
@@ -54,8 +57,8 @@ private:
 
     void init_byte_tables();
     std::vector<std::string> pretokenize(std::string_view text) const;
+    std::vector<std::string> pretokenize_deepseek(std::string_view text) const;
     void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const;
-
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::vector<std::string> id_to_piece_;
     std::vector<std::string> id_to_raw_bytes_;           // Pre-decoded byte-level UTF-8 per token ID (O(1) decode!)
@@ -65,6 +68,7 @@ private:
     std::vector<AddedToken> added_tokens_;               // Sorted longest-first for greedy matching
     std::unordered_set<int32_t> special_ids_;
     std::unordered_map<int32_t, std::string> added_id_to_text_;
+    PreTokenizerMode pretok_mode_ = PreTokenizerMode::Qwen2;
 
     // ByteLevel GPT-2/Qwen2 reversible byte <-> UTF-8 string mappings
     std::string byte_to_utf8_[256];

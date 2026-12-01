@@ -521,6 +521,232 @@ ToolParseResult HermesJsonToolCallParser::flush(const Json& /*tools*/) {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// DeepSeekV41DsmlToolCallParser
+// ---------------------------------------------------------------------------
+namespace {
+constexpr std::string_view kDsmlCallsOpen = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>";
+constexpr std::string_view kDsmlCallsClose = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>";
+constexpr std::string_view kDsmlInvokeOpen = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke";
+constexpr std::string_view kDsmlInvokeClose = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke>";
+constexpr std::string_view kDsmlParamOpen = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter";
+constexpr std::string_view kDsmlParamClose = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter>";
+
+std::string extract_xml_attr(std::string_view tag_attrs, std::string_view attr_name) {
+    std::string needle = std::string(attr_name) + "=\"";
+    size_t p = tag_attrs.find(needle);
+    if (p == std::string_view::npos) return "";
+    size_t vs = p + needle.size();
+    size_t ve = tag_attrs.find('"', vs);
+    if (ve == std::string_view::npos) return "";
+    return std::string(tag_attrs.substr(vs, ve - vs));
+}
+
+std::vector<std::pair<std::string, Json>> parse_dsml_section(std::string_view section) {
+    std::vector<std::pair<std::string, Json>> calls;
+    size_t pos = 0;
+    while (pos < section.size()) {
+        size_t is = section.find(kDsmlInvokeOpen, pos);
+        if (is == std::string_view::npos) break;
+        size_t attr_start = is + kDsmlInvokeOpen.size();
+        size_t gt = section.find('>', attr_start);
+        if (gt == std::string_view::npos) break;
+
+        bool self_closing = (gt > attr_start && section[gt - 1] == '/');
+        std::string_view attrs = section.substr(attr_start, (self_closing ? gt - 1 : gt) - attr_start);
+        std::string fname = trim_copy(extract_xml_attr(attrs, "name"));
+        if (fname.empty()) {
+            pos = gt + 1;
+            continue;
+        }
+        if (self_closing) {
+            calls.emplace_back(std::move(fname), Json::object());
+            pos = gt + 1;
+            continue;
+        }
+        size_t ie = section.find(kDsmlInvokeClose, gt + 1);
+        if (ie == std::string_view::npos) break;
+        std::string_view body = section.substr(gt + 1, ie - (gt + 1));
+
+        Json args = Json::object();
+        std::string body_trim = trim_copy(body);
+        if (!body_trim.empty() && body_trim[0] == '{') {
+            try {
+                Json parsed = Json::parse(body_trim);
+                if (parsed.is_object()) args = std::move(parsed);
+            } catch (...) {
+            }
+        } else {
+            size_t ppos = 0;
+            while (ppos < body.size()) {
+                size_t ps = body.find(kDsmlParamOpen, ppos);
+                if (ps == std::string_view::npos) break;
+                size_t pa_start = ps + kDsmlParamOpen.size();
+                size_t pgt = body.find('>', pa_start);
+                if (pgt == std::string_view::npos) break;
+                size_t pe = body.find(kDsmlParamClose, pgt + 1);
+                if (pe == std::string_view::npos) break;
+                std::string_view pattrs = body.substr(pa_start, pgt - pa_start);
+                std::string pname = extract_xml_attr(pattrs, "name");
+                std::string pstr = extract_xml_attr(pattrs, "string");
+                std::string pval(body.substr(pgt + 1, pe - (pgt + 1)));
+                if (!pname.empty()) {
+                    if (pstr == "true") {
+                        args[pname] = Json(pval);
+                    } else {
+                        std::string vtrim = trim_copy(pval);
+                        try {
+                            args[pname] = Json::parse(vtrim);
+                        } catch (...) {
+                            args[pname] = Json(vtrim);
+                        }
+                    }
+                }
+                ppos = pe + kDsmlParamClose.size();
+            }
+        }
+        calls.emplace_back(std::move(fname), std::move(args));
+        pos = ie + kDsmlInvokeClose.size();
+    }
+    return calls;
+}
+}  // namespace
+
+DeepSeekV41DsmlToolCallParser::DeepSeekV41DsmlToolCallParser(bool allow_unknown_tools)
+    : allow_unknown_tools_(allow_unknown_tools) {
+    reset();
+}
+
+void DeepSeekV41DsmlToolCallParser::reset() {
+    buf_.clear();
+    next_tool_index_ = 0;
+}
+
+ToolParseResult DeepSeekV41DsmlToolCallParser::parse_complete(std::string_view text, const Json& tools) {
+    ToolParseResult out;
+    const bool has_block = (text.find(kDsmlCallsOpen) != std::string_view::npos);
+    const bool has_invoke = (text.find(kDsmlInvokeOpen) != std::string_view::npos);
+    if (!has_block && !has_invoke) {
+        out.normal_text = std::string(text);
+        return out;
+    }
+    auto known = known_tool_names(tools);
+    auto emit_calls = [&](const std::vector<std::pair<std::string, Json>>& parsed) -> bool {
+        bool emitted = false;
+        for (const auto& [fname, args] : parsed) {
+            if (!known.empty() && !known.count(fname) && !allow_unknown_tools_) continue;
+            ParsedToolCall tc;
+            tc.id = new_call_id();
+            tc.name = fname;
+            tc.arguments = args.dump();
+            out.tool_calls.push_back(std::move(tc));
+            emitted = true;
+        }
+        return emitted;
+    };
+    if (!has_block) {
+        size_t s = text.find(kDsmlInvokeOpen);
+        std::string_view before = text.substr(0, s);
+        if (before.size() >= 2 && before.substr(before.size() - 2) == "\n\n") {
+            before.remove_suffix(2);
+        }
+        out.normal_text.append(before);
+        if (!emit_calls(parse_dsml_section(text.substr(s)))) {
+            out.normal_text.append(text.substr(s));
+        }
+        return out;
+    }
+    size_t cursor = 0;
+    while (cursor < text.size()) {
+        size_t s = text.find(kDsmlCallsOpen, cursor);
+        if (s == std::string_view::npos) {
+            out.normal_text.append(text.substr(cursor));
+            break;
+        }
+        size_t e = text.find(kDsmlCallsClose, s + kDsmlCallsOpen.size());
+        if (e == std::string_view::npos) {
+            out.normal_text.append(text.substr(cursor));
+            break;
+        }
+        std::string_view before = text.substr(cursor, s - cursor);
+        if (before.size() >= 2 && before.substr(before.size() - 2) == "\n\n") {
+            before.remove_suffix(2);
+        }
+        out.normal_text.append(before);
+        auto parsed = parse_dsml_section(text.substr(s + kDsmlCallsOpen.size(), e - (s + kDsmlCallsOpen.size())));
+        if (!emit_calls(parsed)) {
+            out.normal_text.append(text.substr(s, e + kDsmlCallsClose.size() - s));
+        }
+        cursor = e + kDsmlCallsClose.size();
+    }
+    return out;
+}
+
+ToolParseResult DeepSeekV41DsmlToolCallParser::parse_delta(std::string_view delta, const Json& tools) {
+    ToolParseResult out;
+    if (delta.empty()) return out;
+    buf_.append(delta);
+
+    while (!buf_.empty()) {
+        size_t s = buf_.find(kDsmlCallsOpen);
+        if (s == std::string::npos) {
+            // Hold back potential `\n\n<｜DSML｜ calls>` split across arbitrary streaming chunks!
+            static const std::string kFullPrefix = std::string("\n\n") + std::string(kDsmlCallsOpen);
+            size_t hold = std::max(partial_suffix_len(buf_, kDsmlCallsOpen),
+                                   partial_suffix_len(buf_, kFullPrefix));
+            size_t emit = buf_.size() - hold;
+            if (emit > 0) {
+                out.normal_text.append(buf_, 0, emit);
+                buf_.erase(0, emit);
+            }
+            break;
+        }
+        if (s > 0) {
+            size_t text_end = (s >= 2 && buf_[s - 2] == '\n' && buf_[s - 1] == '\n') ? (s - 2) : s;
+            if (text_end > 0) out.normal_text.append(buf_, 0, text_end);
+            buf_.erase(0, s);
+        }
+        size_t e = buf_.find(kDsmlCallsClose, kDsmlCallsOpen.size());
+        if (e == std::string::npos) break;
+
+        size_t block_end = e + kDsmlCallsClose.size();
+        std::string block = buf_.substr(0, block_end);
+        buf_.erase(0, block_end);
+        auto res = parse_complete(block, tools);
+        if (!res.normal_text.empty()) out.normal_text += res.normal_text;
+        for (auto& tc : res.tool_calls) {
+            ToolCallDelta td;
+            td.index = next_tool_index_++;
+            td.id = tc.id;
+            td.name = tc.name;
+            td.arguments = tc.arguments;
+            out.tool_deltas.push_back(std::move(td));
+            out.tool_calls.push_back(std::move(tc));
+        }
+    }
+    return out;
+}
+
+ToolParseResult DeepSeekV41DsmlToolCallParser::flush(const Json& tools) {
+    ToolParseResult out;
+    if (!buf_.empty()) {
+        auto res = parse_complete(buf_, tools);
+        out.normal_text = std::move(res.normal_text);
+        for (auto& tc : res.tool_calls) {
+            ToolCallDelta td;
+            td.index = next_tool_index_++;
+            td.id = tc.id;
+            td.name = tc.name;
+            td.arguments = tc.arguments;
+            out.tool_deltas.push_back(std::move(td));
+            out.tool_calls.push_back(std::move(tc));
+        }
+        buf_.clear();
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // ReasoningParserRegistry & ToolCallParserRegistry
 // ---------------------------------------------------------------------------
 ReasoningParserRegistry& ReasoningParserRegistry::instance() {
@@ -610,6 +836,9 @@ void register_builtin_parsers() {
         r.register_parser("deepseek_r1", [](bool enable_thinking) {
             return std::make_unique<ThinkTagReasoningParser>("<think>", "</think>", enable_thinking, true);
         });
+        r.register_parser("deepseek_v41", [](bool enable_thinking) {
+            return std::make_unique<ThinkTagReasoningParser>("<think>", "</think>", enable_thinking, true);
+        });
         r.register_parser("qwen3", [](bool /*enable_thinking*/) {
             return std::make_unique<ThinkTagReasoningParser>("<think>", "</think>", false, true);
         });
@@ -620,6 +849,9 @@ void register_builtin_parsers() {
         });
         t.register_parser("hermes", []() {
             return std::make_unique<HermesJsonToolCallParser>("<tool_call>", "</tool_call>", true);
+        });
+        t.register_parser("deepseek_v41_dsml", []() {
+            return std::make_unique<DeepSeekV41DsmlToolCallParser>(true);
         });
         return true;
     }();

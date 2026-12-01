@@ -68,21 +68,54 @@ uint32_t next_utf8(std::string_view s, size_t& pos) {
 
 bool is_unicode_ws(uint32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' ||
-           cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+           cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
            cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
 }
 
 bool is_unicode_number(uint32_t cp) {
     return (cp >= '0' && cp <= '9') ||
-           (cp >= 0xFF10 && cp <= 0xFF19);  // ASCII + fullwidth digits
+           (cp >= 0x0660 && cp <= 0x0669) ||  // Arabic-Indic
+           (cp >= 0x06F0 && cp <= 0x06F9) ||  // Extended Arabic-Indic
+           (cp >= 0x0966 && cp <= 0x096F) ||  // Devanagari
+           (cp >= 0xFF10 && cp <= 0xFF19) ||  // Fullwidth digits
+           (cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9 || (cp >= 0x00BC && cp <= 0x00BE) ||
+            (cp >= 0x2150 && cp <= 0x2189) || (cp >= 0x2460 && cp <= 0x249B));
+}
+
+bool is_unicode_mark(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0483 && cp <= 0x0489) ||
+           (cp >= 0x0591 && cp <= 0x05BD) || (cp >= 0x0610 && cp <= 0x061A) ||
+           (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x0670 && cp == 0x0670) ||
+           (cp >= 0x0900 && cp <= 0x0903) || (cp >= 0x093A && cp <= 0x094F) ||
+           (cp >= 0x0981 && cp <= 0x0983) || (cp >= 0x09BC && cp <= 0x09CD) ||
+           (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+           (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+           (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+bool is_deepseek_cjk(uint32_t cp) {
+    // Exact `[一-龥぀-ゟ゠-ヿ]+`: U+4E00..U+9FA5, U+3040..U+309F, U+30A0..U+30FF
+    return (cp >= 0x4E00 && cp <= 0x9FA5) ||
+           (cp >= 0x3040 && cp <= 0x309F) ||
+           (cp >= 0x30A0 && cp <= 0x30FF);
+}
+
+bool is_ascii_punct(uint32_t cp) {
+    return (cp >= '!' && cp <= '/') || (cp >= ':' && cp <= '@') ||
+           (cp >= '[' && cp <= '`') || (cp >= '{' && cp <= '~');
+}
+
+bool is_ascii_alpha(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
 }
 
 bool is_unicode_letter(uint32_t cp) {
     if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
     if (cp < 0x80) return false;
-    // Latin Extended, Greek, Cyrillic, Arabic, Hebrew, Devanagari, CJK, Hangul, Hiragana, Katakana
     if ((cp >= 0x00C0 && cp <= 0x02AF) && cp != 0x00D7 && cp != 0x00F7) return true;
-    if (cp >= 0x0370 && cp <= 0x1FFF) return true;
+    if (cp >= 0x0370 && cp <= 0x1FFF && !(cp >= 0x0300 && cp <= 0x036F) &&
+        cp != 0x037E && cp != 0x0387 && !(cp >= 0x1AB0 && cp <= 0x1AFF) &&
+        !(cp >= 0x1DC0 && cp <= 0x1DFF)) return true;
     if (cp >= 0x3040 && cp <= 0x30FF) return true;  // Hiragana/Katakana
     if (cp >= 0x3400 && cp <= 0x9FFF) return true;  // CJK Unified Ideographs
     if (cp >= 0xAC00 && cp <= 0xD7AF) return true;  // Hangul
@@ -91,6 +124,14 @@ bool is_unicode_letter(uint32_t cp) {
     return false;
 }
 
+bool is_unicode_punct_or_symbol(uint32_t cp) {
+    if (is_ascii_punct(cp)) return true;
+    if (cp < 0x80) return false;
+    if (is_unicode_ws(cp) || is_unicode_letter(cp) || is_unicode_number(cp) || is_unicode_mark(cp)) return false;
+    // Exclude control characters (C0/C1)
+    if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return false;
+    return true;
+}
 size_t match_contraction(std::string_view s, size_t pos) {
     if (pos + 2 > s.size() || s[pos] != '\'') return 0;
     auto lo = [](char c) -> char { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
@@ -240,11 +281,215 @@ void BpeTokenizer::load_from_file(const std::string& tokenizer_json_path) {
             ++rank;
         }
     }
+
+    // Auto-detect DeepSeek-V3/V4 multi-stage pre_tokenizer (`\p{N}{1,3}` + CJK split)
+    pretok_mode_ = PreTokenizerMode::Qwen2;
+    if (root.contains("pre_tokenizer") && root.at("pre_tokenizer").is_object()) {
+        std::string pt_dump = root.at("pre_tokenizer").dump();
+        if (pt_dump.find("p{N}{1,3}") != std::string::npos ||
+            pt_dump.find("\\p{N}{1,3}") != std::string::npos) {
+            pretok_mode_ = PreTokenizerMode::DeepSeekV4;
+        }
+    }
+}
+
+/// Exact DeepSeek-V3/V4 multi-stage Isolated Split pre-tokenizer:
+///   Stage 1: Split `\p{N}{1,3}` (Isolated)
+///   Stage 2: Split `[一-龥぀-ゟ゠-ヿ]+` (Isolated)
+///   Stage 3: Split `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+` (Isolated)
+std::vector<std::string> BpeTokenizer::pretokenize_deepseek(std::string_view text) const {
+    // Stage 1: isolate runs of 1..3 Unicode numbers `\p{N}{1,3}`
+    std::vector<std::string_view> stage1;
+    {
+        size_t pos = 0, seg_start = 0, n = text.size();
+        while (pos < n) {
+            size_t p0 = pos;
+            uint32_t cp0 = next_utf8(text, p0);
+            if (is_unicode_number(cp0)) {
+                if (pos > seg_start) stage1.push_back(text.substr(seg_start, pos - seg_start));
+                size_t end = p0;
+                int cnt = 1;
+                while (cnt < 3 && end < n) {
+                    size_t pr = end;
+                    uint32_t c = next_utf8(text, pr);
+                    if (!is_unicode_number(c)) break;
+                    end = pr;
+                    ++cnt;
+                }
+                stage1.push_back(text.substr(pos, end - pos));
+                pos = end;
+                seg_start = end;
+            } else {
+                pos = p0;
+            }
+        }
+        if (seg_start < n) stage1.push_back(text.substr(seg_start, n - seg_start));
+    }
+
+    // Stage 2: isolate CJK/Hiragana/Katakana runs `[一-龥぀-ゟ゠-ヿ]+`
+    std::vector<std::string_view> stage2;
+    stage2.reserve(stage1.size());
+    for (std::string_view piece : stage1) {
+        size_t pos = 0, seg_start = 0, n = piece.size();
+        while (pos < n) {
+            size_t p0 = pos;
+            uint32_t cp0 = next_utf8(piece, p0);
+            if (is_deepseek_cjk(cp0)) {
+                if (pos > seg_start) stage2.push_back(piece.substr(seg_start, pos - seg_start));
+                size_t end = p0;
+                while (end < n) {
+                    size_t pr = end;
+                    uint32_t c = next_utf8(piece, pr);
+                    if (!is_deepseek_cjk(c)) break;
+                    end = pr;
+                }
+                stage2.push_back(piece.substr(pos, end - pos));
+                pos = end;
+                seg_start = end;
+            } else {
+                pos = p0;
+            }
+        }
+        if (seg_start < n) stage2.push_back(piece.substr(seg_start, n - seg_start));
+    }
+
+    // Stage 3: apply DeepSeek regex over each isolated segment (Isolated Split preserves non-matching runs intact!)
+    std::vector<std::string> chunks;
+    chunks.reserve(stage2.size() * 2);
+    for (std::string_view seg : stage2) {
+        size_t pos = 0, unmatch_start = 0, n = seg.size();
+        auto flush_unmatched = [&](size_t up_to) {
+            if (up_to > unmatch_start) chunks.emplace_back(seg.substr(unmatch_start, up_to - unmatch_start));
+        };
+        while (pos < n) {
+            size_t p0 = pos;
+            uint32_t cp0 = next_utf8(seg, p0);
+
+            // Alt 1: [ASCII punct][A-Za-z]+
+            if (is_ascii_punct(cp0) && p0 < n) {
+                size_t p1 = p0;
+                uint32_t cp1 = next_utf8(seg, p1);
+                if (is_ascii_alpha(cp1)) {
+                    size_t end = p1;
+                    while (end < n) {
+                        size_t pr = end;
+                        uint32_t c = next_utf8(seg, pr);
+                        if (!is_ascii_alpha(c)) break;
+                        end = pr;
+                    }
+                    flush_unmatched(pos);
+                    chunks.emplace_back(seg.substr(pos, end - pos));
+                    pos = unmatch_start = end;
+                    continue;
+                }
+            }
+
+            // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+            if (is_unicode_letter(cp0) || is_unicode_mark(cp0)) {
+                size_t end = p0;
+                while (end < n) {
+                    size_t pr = end;
+                    uint32_t c = next_utf8(seg, pr);
+                    if (!is_unicode_letter(c) && !is_unicode_mark(c)) break;
+                    end = pr;
+                }
+                flush_unmatched(pos);
+                chunks.emplace_back(seg.substr(pos, end - pos));
+                pos = unmatch_start = end;
+                continue;
+            }
+            if (cp0 != '\r' && cp0 != '\n' && !is_unicode_punct_or_symbol(cp0) && p0 < n) {
+                size_t p1 = p0;
+                uint32_t cp1 = next_utf8(seg, p1);
+                if (is_unicode_letter(cp1) || is_unicode_mark(cp1)) {
+                    size_t end = p1;
+                    while (end < n) {
+                        size_t pr = end;
+                        uint32_t c = next_utf8(seg, pr);
+                        if (!is_unicode_letter(c) && !is_unicode_mark(c)) break;
+                        end = pr;
+                    }
+                    flush_unmatched(pos);
+                    chunks.emplace_back(seg.substr(pos, end - pos));
+                    pos = unmatch_start = end;
+                    continue;
+                }
+            }
+
+            // Alt 3:  ?[\p{P}\p{S}]+[\r\n]*
+            {
+                size_t cur = pos;
+                bool ok = false;
+                if (cp0 == ' ' && p0 < n) {
+                    size_t p1 = p0;
+                    uint32_t cp1 = next_utf8(seg, p1);
+                    if (is_unicode_punct_or_symbol(cp1)) {
+                        cur = p1;
+                        ok = true;
+                    }
+                } else if (is_unicode_punct_or_symbol(cp0)) {
+                    cur = p0;
+                    ok = true;
+                }
+                if (ok) {
+                    while (cur < n) {
+                        size_t pr = cur;
+                        uint32_t c = next_utf8(seg, pr);
+                        if (!is_unicode_punct_or_symbol(c)) break;
+                        cur = pr;
+                    }
+                    while (cur < n && (seg[cur] == '\r' || seg[cur] == '\n')) ++cur;
+                    flush_unmatched(pos);
+                    chunks.emplace_back(seg.substr(pos, cur - pos));
+                    pos = unmatch_start = cur;
+                    continue;
+                }
+            }
+
+            // Alt 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (is_unicode_ws(cp0)) {
+                size_t ws_end = p0;
+                size_t last_nl_end = (cp0 == '\r' || cp0 == '\n') ? p0 : std::string::npos;
+                while (ws_end < n) {
+                    size_t pr = ws_end;
+                    uint32_t c = next_utf8(seg, pr);
+                    if (!is_unicode_ws(c)) break;
+                    ws_end = pr;
+                    if (c == '\r' || c == '\n') last_nl_end = ws_end;
+                }
+                flush_unmatched(pos);
+                if (last_nl_end != std::string::npos) {
+                    chunks.emplace_back(seg.substr(pos, last_nl_end - pos));
+                    pos = unmatch_start = last_nl_end;
+                } else if (ws_end < n && ws_end > p0) {
+                    size_t prev_ws = pos, cur = pos;
+                    while (cur < ws_end) {
+                        prev_ws = cur;
+                        next_utf8(seg, cur);
+                    }
+                    chunks.emplace_back(seg.substr(pos, prev_ws - pos));
+                    pos = unmatch_start = prev_ws;
+                } else {
+                    chunks.emplace_back(seg.substr(pos, ws_end - pos));
+                    pos = unmatch_start = ws_end;
+                }
+                continue;
+            }
+
+            // Unmatched codepoint (e.g. digits in isolated \p{N}{1,3} run): accumulate into one non-match span!
+            pos = p0;
+        }
+        flush_unmatched(n);
+    }
+    return chunks;
 }
 
 /// Exact Qwen2 / MiMo pre-tokenizer regex implemented directly in C++20:
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 std::vector<std::string> BpeTokenizer::pretokenize(std::string_view text) const {
+    if (pretok_mode_ == PreTokenizerMode::DeepSeekV4) {
+        return pretokenize_deepseek(text);
+    }
     std::vector<std::string> chunks;
     size_t pos = 0;
     const size_t n = text.size();

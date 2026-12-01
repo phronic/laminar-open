@@ -48,8 +48,7 @@ HIPOBJFLAGS := -O3 -std=c++17 --offload-arch=$(ARCH) -Iinclude -I/opt/rocm/inclu
 
 LDFLAGS  := -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
             -lamdhip64 -lrocblas -lhipblaslt -lhsa-runtime64 -ldl -pthread \
-            -lpng16 -ljpeg -lz -lavformat -lavcodec -lavutil -lswresample -lswscale $(XG_LDFLAGS)
-
+            -lpng16 -ljpeg -lz -lavformat -lavcodec -lavutil -lswresample -lswscale -licuuc $(XG_LDFLAGS)
 # ---------------------------------------------------------------------------
 # 1. Model-Agnostic Engine Core (ZERO compile or link dependencies on any model!)
 # ---------------------------------------------------------------------------

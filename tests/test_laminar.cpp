@@ -4,11 +4,15 @@
 
 #include "laminar/core/config.hpp"
 #include "laminar/core/cli.hpp"
+#include "laminar/core/grammar.hpp"
 #include "laminar/core/json.hpp"
 #include "laminar/core/kv_cache.hpp"
 #include "laminar/core/sampler.hpp"
 #include "laminar/core/scheduler.hpp"
 #include "laminar/media/media.hpp"
+#include "laminar/models/deepseek_v41/dsv41_frontend.hpp"
+#include "laminar/models/deepseek_v41/dsv41_runtime.hpp"
+#include "laminar/models/deepseek_v41/dsv41_model.hpp"
 #include "laminar/models/mimo_v2/mimo_model.hpp"
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
@@ -20,6 +24,8 @@
 #include "laminar/runtime/gpu_ops.hpp"
 #include "laminar/tokenizer/bpe_tokenizer.hpp"
 
+#include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <cstddef>
 #include <dlfcn.h>
@@ -4204,6 +4210,328 @@ void test_production_kv_scheduler_and_http_features() {
     std::printf("  [PASS] test_production_kv_scheduler_and_http_features (cache_salt isolation, /flush_cache, priority ordering, 503 backpressure, bounded pool, X-Request-Id, multi-prompt completions, n>1 multimodal, /health_generate, /v1/loads, /server_info, /v1/tokenize, /abort_request, TTFT/ITL/E2E histograms)\n");
 }
 
+constexpr const char* dsv41_checkpoint = "/root/furnace-test/models/DeepSeek-V4.1-Flash-1017";
+
+void test_dsv41_tokenizer_and_engram() {
+    using namespace dsv41;
+    const std::vector<int64_t> multipliers{
+        76632096046245, 4839876093313, 35959672319349, 73987337458391,
+        67716810739261, 51510806800915, 30921347202721, 82619226485591};
+    assert(compute_engram_hash_multipliers({1, 14}, 4, 99092) == multipliers);
+
+    const auto path = std::filesystem::path(dsv41_checkpoint) / "tokenizer.json";
+    if (!std::filesystem::exists(path)) {
+        std::printf("  [SKIP] checkpoint-dependent DeepSeek-V4.1 tokenizer and Engram fixtures\n");
+        return;
+    }
+    BpeTokenizer tok;
+    tok.load_from_file(path.string());
+    assert(tok.vocab_size() == 129280 && tok.pretokenizer_mode() == BpeTokenizer::PreTokenizerMode::DeepSeekV4);
+    // Actual added-token spellings in the checkpoint: the DSML marker does not include angle brackets.
+    for (const auto& [text, id] : std::initializer_list<std::pair<const char*, int32_t>>{
+             {"<｜begin▁of▁sentence｜>", 0}, {"<｜end▁of▁sentence｜>", 1}, {"<｜▁pad▁｜>", 2},
+             {"<think>", 128821}, {"</think>", 128822}, {"｜DSML｜", 128825}, {"<｜deepseek_image｜>", 129264}}) {
+        assert(tok.token_to_id(text) == id && tok.id_to_token(id) == text);
+        assert(tok.encode(text) == std::vector<int32_t>{id});
+        assert(tok.decode({id}, false) == text);
+    }
+    // Golden IDs from HF Tokenizer.encode(add_special_tokens=False), not just lossless decoding.
+    auto check_tokens = [&](const char* text, const std::vector<int32_t>& expected) {
+        const auto ids = tok.encode(text);
+        assert(ids == expected && tok.decode(ids, false) == text);
+    };
+    check_tokens("Hello, world!", {19923, 14, 2058, 3});
+    check_tokens("漢字とかなカナ", {29069, 2024, 2495, 49534, 15961, 27071});
+    check_tokens("123456", {6895, 18009});  // "123", "456"
+    check_tokens("!?Latin...text", {3, 33, 78951, 1613, 2067});
+    check_tokens("def f(x):\n    return x + 1", {3465, 285, 4042, 3395, 361, 1354, 1527, 940, 223, 19});
+    check_tokens("<｜DSML｜ calls>", {30, 128825, 10699, 32});
+
+    Dsv41EngramHasher h;
+    h.init(tok, {});
+    assert(h.enabled() && h.num_layers() == 2 && h.num_hash_cols() == 24);
+    assert(h.token_map().size() == tok.vocab_size());
+    assert(h.config().compressed_vocab_size == 99092 && *std::max_element(h.token_map().begin(), h.token_map().end()) == 99091);
+    assert(h.token_map().at(19923) == h.token_map().at(33310));  // Hello / hello
+    assert(h.compressed_pad_id() == 2 && h.token_map().at(2) == h.compressed_pad_id());
+    assert(h.multipliers_flat() == multipliers);
+    assert(h.layer_hash_index(1) == 0 && h.layer_hash_index(14) == 1 && h.layer_hash_index(2) == -1);
+    assert(h.column_bounds(0).back() == 384006168 && h.column_bounds(1).back() == 384016682);
+    const std::array<int32_t, 9> tokens{0, 1, 2, 3, 129264, 19923, 33, 14, 6895};
+    const auto batch = h.hash_sequence(tokens.data(), tokens.size(), 0);
+    constexpr int stride = 2 * 24;
+    assert(batch.size() == tokens.size() * stride);
+    int32_t hist[3] = {2, 2, 2};
+    for (size_t t = 0; t < tokens.size(); ++t) {
+        std::array<int64_t, stride> row;
+        h.hash_single(tokens[t], t, hist, row.data());
+        assert(std::equal(row.begin(), row.end(), batch.begin() + t * stride));
+        hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = tokens[t];
+        for (int l = 0; l < 2; ++l) {
+            const auto& bounds = h.column_bounds(l);
+            assert(bounds.size() == 25 && bounds.front() == 0);
+            for (int c = 0; c < 24; ++c) {
+                assert(row[l * 24 + c] >= bounds[c] && row[l * 24 + c] < bounds[c + 1]);
+            }
+        }
+    }
+    // Independent goldens for n=2,3,4 in each layer's disjoint prime columns, with history [0,1,2].
+    const int cols[] = {0, 8, 16, 23, 24, 32, 40, 47};
+    const int64_t expected[] = {7010988, 129446738, 262357271, 376960809, 13250800, 138740953, 264875203, 381870940};
+    for (size_t i = 0; i < std::size(cols); ++i) assert(batch[3 * stride + cols[i]] == expected[i]);
+    const auto chunk = h.hash_sequence(tokens.data() + 3, tokens.size() - 3, 3, tokens.data(), 3);
+    assert(std::equal(chunk.begin(), chunk.end(), batch.begin() + 3 * stride, batch.end()));
+    // Image position hashes as all-pad; subsequent tokens must be identical to a fresh sequence.
+    const int32_t pad = 2;
+    const auto all_pad = h.hash_sequence(&pad, 1, 0);
+    assert(std::equal(all_pad.begin(), all_pad.end(), batch.begin() + 4 * stride));
+    const auto restarted = h.hash_sequence(tokens.data() + 5, tokens.size() - 5, 0);
+    assert(std::equal(restarted.begin(), restarted.end(), batch.begin() + 5 * stride, batch.end()));
+}
+
+void test_dsv41_parsers() {
+    register_builtin_parsers();
+    const Json tools = Json::parse(R"([{"type":"function","function":{"name":"inspect"}},
+                                       {"type":"function","function":{"name":"get_time"}}])");
+    const std::string typed =
+        "<｜DSML｜ invoke name=\"inspect\">\n"
+        "<｜DSML｜ parameter name=\"s\" string=\"true\">false</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"n\" string=\"false\">17</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"b\" string=\"false\">false</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"o\" string=\"false\">{\"x\":2}</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"a\" string=\"false\">[1,\"二\"]</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>";
+    const std::string zero = "<｜DSML｜ invoke name=\"get_time\"/>";
+    const Json args = Json::parse(R"({"s":"false","n":17,"b":false,"o":{"x":2},"a":[1,"二"]})");
+    auto check = [&](const std::string& invokes, const std::vector<std::string>& names, bool prompt_open) {
+        const std::string block = "\n\n<｜DSML｜ calls>\n" + invokes + "\n</｜DSML｜ calls>";
+        auto check_calls = [&](const std::vector<ParsedToolCall>& calls) {
+            assert(calls.size() == names.size());
+            for (size_t i = 0; i < calls.size(); ++i) {
+                assert(calls[i].name == names[i] && !calls[i].id.empty());
+                assert(i == 0 || calls[i - 1].id != calls[i].id);
+                assert(Json::parse(calls[i].arguments) == (names[i] == "inspect" ? args : Json::object()));
+            }
+        };
+        auto tool = ToolCallParserRegistry::instance().create("deepseek_v41_dsml");
+        const auto standalone = tool->parse_complete("before" + block + "after", tools);
+        assert(standalone.normal_text == "beforeafter");
+        check_calls(standalone.tool_calls);
+
+        const std::string text = std::string(prompt_open ? "" : "<think>") + "reasoning...</think>\n\nbefore" + block + "after";
+        ChatResponseParser parser(ReasoningParserRegistry::instance().create("deepseek_v41", prompt_open), std::move(tool));
+        auto check_combined = [&](const CombinedParseDelta& d) {
+            assert(d.reasoning_content == "reasoning..." && d.content == "beforeafter");
+            check_calls(d.tool_calls);
+            std::vector<std::string> streamed_names(names.size()), streamed_args(names.size()), streamed_ids(names.size());
+            for (const auto& td : d.tool_deltas) {
+                assert(td.index >= 0 && static_cast<size_t>(td.index) < names.size());
+                if (!td.id.empty()) streamed_ids[td.index] = td.id;
+                streamed_names[td.index] += td.name;
+                streamed_args[td.index] += td.arguments;
+            }
+            for (size_t i = 0; i < names.size(); ++i) {
+                assert(streamed_ids[i] == d.tool_calls[i].id && streamed_names[i] == names[i]);
+                assert(Json::parse(streamed_args[i]) == Json::parse(d.tool_calls[i].arguments));
+            }
+        };
+        check_combined(parser.parse_complete(text, tools));
+        for (size_t step : {1, 3, 7}) {  // Byte splits intentionally cut full-width bars and UTF-8 values.
+            parser.reset();
+            CombinedParseDelta full;
+            auto append = [&](CombinedParseDelta d) {
+                full.reasoning_content += d.reasoning_content;
+                full.content += d.content;
+                for (auto& tc : d.tool_calls) full.tool_calls.push_back(std::move(tc));
+                for (auto& td : d.tool_deltas) full.tool_deltas.push_back(std::move(td));
+            };
+            for (size_t i = 0; i < text.size(); i += step) append(parser.feed(std::string_view(text).substr(i, step), tools));
+            append(parser.flush(tools));
+            check_combined(full);
+        }
+    };
+    check(typed, {"inspect"}, false);
+    check(zero, {"get_time"}, false);
+    check(typed + "\n" + zero, {"inspect", "get_time"}, true);
+}
+
+void test_dsv41_grammar() {
+    const Json tools = Json::parse(R"([{"type":"function","function":{"name":"count","parameters":{
+        "type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}},
+        {"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{}}}}])");
+    const Json named = Json::parse(R"({"type":"function","function":{"name":"count"}})");
+    auto build = [&](const Json& choice) {
+        auto spec = GrammarEngine::build_tool_choice_constraint(tools, choice, "deepseek_v41_dsml", true, false);
+        assert(spec.kind == GrammarConstraintSpec::Kind::StructuralTag);
+        return spec;
+    };
+    const auto required = build(Json("required"));
+    const auto count_only = build(named);
+    if (!GrammarEngine::available()) return;
+
+    // A tiny raw vocabulary exercises real token acceptance, without compiling over the 129k model vocabulary.
+    const std::vector<std::string> vocab = {
+        "<eos>", "\n\n<｜DSML｜ calls>\n", "<｜DSML｜ invoke name=\"count\">",
+        "\n<｜DSML｜ parameter name=\"n\" string=\"false\">", "17", "</｜DSML｜ parameter>",
+        "\n</｜DSML｜ invoke>", "\n</｜DSML｜ calls>", "<｜DSML｜ invoke name=\"get_time\">", "\n", "not-a-number"};
+    enum { eos, open, count, param, integer, end_param, end_invoke, end_calls, get_time, newline, invalid };
+    GrammarEngine engine(vocab, GrammarEngine::VocabEncoding::Raw, vocab.size(), {eos}, false, 1);
+    auto accepts = [&](const GrammarConstraintSpec& spec, std::initializer_list<int> ids) {
+        auto m = engine.compile_matcher(spec);
+        for (int id : ids) if (!m->accept_token(id)) return false;
+        return m->accept_token(eos) && m->is_terminated();
+    };
+    assert(accepts(required, {open, get_time, end_invoke, newline, count, param, integer, end_param, end_invoke, end_calls}));
+    assert(accepts(count_only, {open, count, param, integer, end_param, end_invoke, end_calls}));
+    assert(!accepts(count_only, {open, get_time, end_invoke, end_calls}));
+    for (const auto* spec : {&required, &count_only}) {
+        assert(!accepts(*spec, {invalid}));
+        assert(!accepts(*spec, {open, count, param, invalid, end_param, end_invoke, end_calls}));
+        assert(!accepts(*spec, {open, count, end_invoke, end_calls}));
+    }
+}
+
+void test_dsv41_chat_prompt() {
+    using namespace dsv41;
+    const Json turns = Json::parse(R"([
+        {"role":"system","content":"Policy."},{"role":"user","content":"First?"},
+        {"role":"assistant","reasoning_content":"private","content":"Answer."},{"role":"user","content":"Next?"}
+    ])");
+    const Json no_tools = Json::array();
+    Dsv41ChatTemplateOptions opts;
+    const std::string bos = "<｜begin▁of▁sentence｜><｜System｜>";
+    const std::string start = "Policy.<｜User｜>First?<｜Assistant｜>";
+    const std::string end = "Answer.<｜end▁of▁sentence｜><｜User｜>Next?<｜Assistant｜>";
+    for (bool drop : {true, false}) {
+        opts.drop_thinking = drop;
+        for (int budget : {50, 75, 100}) {
+            opts.reasoning_effort = budget;
+            const std::string prefix = bos + "Reasoning Effort: " + std::to_string(budget) +
+                " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+            assert(render_dsv41_chat_prompt(turns, no_tools, opts).prompt_text ==
+                   prefix + start + (drop ? "</think>" : "<think>private</think>") + end + "<think>");
+        }
+    }
+    opts.enable_thinking = false;
+    // HF emits the closing tag alone when thinking is off.
+    assert(render_dsv41_chat_prompt(turns, no_tools, opts).prompt_text == bos + start + "</think>" + end + "</think>");
+
+    const Json tools = Json::parse(R"([{"type":"function","function":{"name":"lookup","parameters":{
+        "type":"object","properties":{"q":{"type":"string"}}}}},
+        {"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{}}}}])");
+    const Json history = Json::parse(R"([
+        {"role":"user","content":"Find it."},{"role":"assistant","content":"Looking.","reasoning_content":"choose tools",
+         "tool_calls":[{"id":"a","function":{"name":"lookup","arguments":{"q":"city"}}},
+                       {"id":"b","function":{"name":"get_time","arguments":{}}}]},
+        {"role":"tool","tool_call_id":"b","content":"12:00"},{"role":"tool","tool_call_id":"a","content":"Osaka"}
+    ])");
+    opts = {};
+    const std::string prompt = render_dsv41_chat_prompt(history, tools, opts).prompt_text;
+    for (const auto& t : tools.as_array()) assert(prompt.find(t.at("function").dump()) != std::string::npos);
+    assert(prompt.ends_with(
+        "<｜User｜>Find it.<｜Assistant｜><think>choose tools</think>Looking.\n\n"
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n"
+        "<｜DSML｜ parameter name=\"q\" string=\"true\">city</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"get_time\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+        "<｜User｜><tool_result>Osaka</tool_result>\n\n<tool_result>12:00</tool_result><｜Assistant｜><think>"));
+
+    const Json mm = Json::parse(R"([
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"first.png"}},{"type":"text","text":"first"}]},
+        {"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"text","text":"second"},
+         {"type":"image","source":{"url":"second.png"}}]}
+    ])");
+    const auto rendered = render_dsv41_chat_prompt(mm, no_tools, opts);
+    assert(rendered.prompt_text.ends_with(
+        "<｜User｜><｜deepseek_image｜>\n\nfirst<｜Assistant｜></think>ok<｜end▁of▁sentence｜>"
+        "<｜User｜>second\n\n<｜deepseek_image｜><｜Assistant｜><think>"));
+    assert(rendered.image_records.size() == 2);
+    assert(rendered.image_records[0] == Json::parse(R"({"url":"first.png"})"));
+    assert(rendered.image_records[1] == Json::parse(R"({"type":"image","source":{"url":"second.png"}})"));
+}
+
+void test_dsv41_image_preprocessing() {
+    using namespace dsv41;
+    Dsv41VisionConfig cfg;
+    auto grid = [&](int w, int h, int lh, int lw, int bh, int bw, int tokens) {
+        const auto g = plan_dsv41_image_grid(w, h, cfg);
+        assert(g.n_llm_h == lh && g.n_llm_w == lw && g.best_height == bh && g.best_width == bw);
+        assert(g.n_vit_h == bh / 14 && g.n_vit_w == bw / 14 && g.num_tokens == tokens);
+    };
+    grid(224, 224, 13, 13, 546, 546, 184);
+    grid(640, 480, 12, 16, 490, 644, 206);
+    grid(1920, 1080, 23, 41, 966, 1708, 968);  // HF solve_resize_ratio at max_image_tokens=1024.
+
+    cfg.min_pixels = 0;
+    media::ImageRGB rgb{100, 55, std::vector<uint8_t>(100 * 55 * 3, 0)};
+    for (size_t i = 0; i < rgb.rgb.size(); i += 3) {
+        rgb.rgb[i] = 255;
+        rgb.rgb[i + 2] = 64;
+    }
+    Dsv41ImageGridPlan g;
+    std::vector<PreprocessedVisual> images;
+    images.push_back(preprocess_dsv41_image(rgb, cfg, &g));
+    const auto& v = images.front();
+    assert(g.best_height == 56 && g.best_width == 112 && g.n_llm_h == 2 && g.n_llm_w == 3);
+    assert(v.grid_t == 1 && v.grid_h == 4 && v.grid_w == 8 && v.num_tokens == 10);
+    assert(v.flat_patches.size() == 4 * 8 * 3 * 14 * 14);
+    // 102x56 centered in 112x56, five gray columns on each side. Check every CHW patch.
+    const float gray = (127.0f / 255 - 0.5f) / 0.5f;
+    const float color[] = {1.f, -1.f, (64.0f / 255 - 0.5f) / 0.5f};
+    size_t i = 0;
+    for (int gy = 0; gy < 4; ++gy) for (int gx = 0; gx < 8; ++gx) for (int c = 0; c < 3; ++c) {
+        for (int py = 0; py < 14; ++py) for (int px = 0; px < 14; ++px) {
+            const int x = gx * 14 + px;
+            const float val = v.flat_patches[i++];
+            assert(val >= -1.f && val <= 1.f);
+            assert(std::abs(val - (x < 5 || x >= 107 ? gray : color[c])) < 1e-6f);
+        }
+    }
+    std::vector<int8_t> types;
+    const auto ids = expand_dsv41_image_tokens({13, cfg.image_token_id, 17}, images, cfg, types);
+    const std::vector<int8_t> expected = {
+        TOK_TEXT, TOK_IMAGE_START, TOK_IMAGE, TOK_IMAGE, TOK_IMAGE, TOK_IMAGE_NEWLINE,
+        TOK_IMAGE, TOK_IMAGE, TOK_IMAGE, TOK_IMAGE_NEWLINE, TOK_IMAGE_END, TOK_TEXT};
+    assert(types == expected && ids.size() == types.size() && ids.front() == 13 && ids.back() == 17);
+    assert(std::all_of(ids.begin() + 1, ids.end() - 1, [&](int32_t id) { return id == cfg.image_token_id; }));
+}
+
+void test_deepseek_v41_components() {
+    using namespace dsv41;
+    namespace fs = std::filesystem;
+    test_dsv41_tokenizer_and_engram();
+    test_dsv41_parsers();
+    test_dsv41_grammar();
+    test_dsv41_chat_prompt();
+    test_dsv41_image_preprocessing();
+
+    const fs::path manifest = "build/models/deepseek_v41.manifest.json";
+    const fs::path so = manifest.parent_path() / "liblaminar_model_deepseek_v41.so";
+    assert(fs::is_regular_file(manifest) && fs::is_regular_file(so));
+    ModelRegistry registry;
+    const int indexed = registry.index_manifests_from_dir(manifest.parent_path().string());
+    assert(indexed > 0 && !registry.has_package("deepseek_v41"));
+    const auto arch = registry.resolve(Json::parse(R"({"architectures":["DeepseekV41ForCausalLM"]})"));
+    const auto type = registry.resolve(Json::parse(R"({"model_type":"deepseek_v41"})"));
+    assert(arch.matched_by == "architecture:DeepseekV41ForCausalLM" && type.matched_by == "model_type:deepseek_v41");
+    for (const auto* res : {&arch, &type}) {
+        assert(res->package_name == "deepseek_v41" && fs::equivalent(so, res->plugin_path));
+    }
+    const auto config = fs::path(dsv41_checkpoint) / "config.json";
+    const Json hf = fs::is_regular_file(config) ? Json::parse_file(config.string()) :
+        Json::parse(R"({"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41",
+                         "text_config":{"vocab_size":129280,"num_hidden_layers":40,"max_position_embeddings":1048576}})");
+    assert(arch.registration && arch.registration == type.registration);
+    // Only construct the registered package. Neither model weights nor device allocations are needed.
+    const auto pkg = arch.registration->create(LaminarConfig{}, hf);
+    assert(dynamic_cast<DeepSeekV41ModelPackage*>(pkg.get()) != nullptr);
+    validate_model_package_contract(*pkg, 4);
+    validate_model_package_contract(*pkg, 8);
+    DeepSeekV41Runtime rt;
+    rt.init("build/kernels", 4);
+    assert(rt.initialized() && rt.tp_size() == 4);
+    std::printf("  [PASS] test_deepseek_v41_components (frontend, DSML, grammar, Engram, TP4/TP8, HIP kernel ABI)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4231,6 +4559,7 @@ int main() {
     test_structured_outputs_logprobs_n_and_anti_poisoning();
     test_gpu_logit_transforms_parity();
     test_production_kv_scheduler_and_http_features();
+    test_deepseek_v41_components();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }
