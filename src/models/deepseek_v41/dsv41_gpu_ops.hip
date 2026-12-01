@@ -1272,6 +1272,48 @@ __global__ void build_dspark_draft_swa_indices_i32_kernel(
     }
 }
 
+__global__ void dspark_greedy_verify_bridge_kernel(
+    const int32_t* __restrict__ verify_ids,
+    const int32_t* __restrict__ verify_pos,
+    const int32_t* __restrict__ verify_loc,
+    const int32_t* __restrict__ verify_req,
+    const int64_t* __restrict__ target_argmax,
+    int32_t* __restrict__ commit_loc_out,
+    int32_t* __restrict__ draft_ids_out,
+    int32_t* __restrict__ draft_pos_out,
+    int32_t* __restrict__ draft_loc_out,
+    int32_t* __restrict__ draft_req_slots_out,
+    int32_t* __restrict__ draft_anchor_pos_out,
+    int64_t* __restrict__ markov_anchors_out,
+    int B, int W, int draft_block, int noise_tok, int draft_tmp_base) {
+    const int b = threadIdx.x;
+    if (b >= B) return;
+    const int base = b * W;
+    int acc = W;
+    for (int j = 0; j < W - 1; ++j) {
+        if (static_cast<int32_t>(target_argmax[base + j]) != verify_ids[base + j + 1]) {
+            acc = j + 1;
+            break;
+        }
+    }
+    // Mask rejected slots to -1 so dsv41_dspark_commit_kv_3stage skips storing them into draft KV!
+    for (int j = 0; j < W; ++j) {
+        commit_loc_out[base + j] = (j < acc) ? verify_loc[base + j] : -1;
+    }
+    const int64_t anchor_tok = target_argmax[base + acc - 1];
+    const int32_t anchor_pos = verify_pos[base] + acc - 1;
+    const int32_t rslot = verify_req[base];
+    draft_req_slots_out[b] = rslot;
+    draft_anchor_pos_out[b] = anchor_pos;
+    markov_anchors_out[b] = anchor_tok;
+    const int dbase = b * draft_block;
+    for (int j = 0; j < draft_block; ++j) {
+        draft_ids_out[dbase + j] = (j == 0) ? static_cast<int32_t>(anchor_tok) : noise_tok;
+        draft_pos_out[dbase + j] = anchor_pos + 1 + j;
+        draft_loc_out[dbase + j] = draft_tmp_base + dbase + j;
+    }
+}
+
 __global__ void residual_add_bf16_kernel(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
     const int i8 = blockIdx.x * blockDim.x + threadIdx.x;
     const int n8 = n >> 3;
@@ -1839,6 +1881,23 @@ void build_dspark_draft_swa_indices_i32(
     hipLaunchKernelGGL(build_dspark_draft_swa_indices_i32_kernel, dim3(B * block_size), dim3(128), 0, stream,
                        req_slots, anchor_pos, draft_slots, req_to_token, out_indices,
                        B, block_size, K1, window_size, req_stride);
+}
+
+void dspark_greedy_verify_bridge(
+    const int32_t* verify_ids, const int32_t* verify_pos, const int32_t* verify_loc,
+    const int32_t* verify_req, const int64_t* target_argmax,
+    int32_t* commit_loc_out, int32_t* draft_ids_out, int32_t* draft_pos_out,
+    int32_t* draft_loc_out, int32_t* draft_req_slots_out,
+    int32_t* draft_anchor_pos_out, int64_t* markov_anchors_out,
+    int B, int W, int draft_block, int noise_tok, int draft_tmp_base,
+    hipStream_t stream) {
+    if (B <= 0) return;
+    hipLaunchKernelGGL(
+        dspark_greedy_verify_bridge_kernel, dim3(1), dim3(64), 0, stream,
+        verify_ids, verify_pos, verify_loc, verify_req, target_argmax,
+        commit_loc_out, draft_ids_out, draft_pos_out, draft_loc_out,
+        draft_req_slots_out, draft_anchor_pos_out, markov_anchors_out,
+        B, W, draft_block, noise_tok, draft_tmp_base);
 }
 
 void residual_add_bf16(uint16_t* dst, const uint16_t* src, int n, hipStream_t stream) {

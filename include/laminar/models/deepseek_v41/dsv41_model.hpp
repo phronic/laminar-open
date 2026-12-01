@@ -563,13 +563,30 @@ private:
     };
     std::unordered_map<int64_t, MultiGpuGraph> target_graphs_;
     std::unordered_map<int64_t, MultiGpuGraph> draft_graphs_;
+    std::unordered_map<int64_t, MultiGpuGraph> fused_spec_graphs_;
     bool enable_hip_graphs_ = true;
+
+    // Pinned host staging buffer for zero-overhead H2D/D2H on verify/draft steps
+    struct PinnedStepStaging {
+        int32_t ids[MAX_VERIFY_ROWS];
+        int32_t pos[MAX_VERIFY_ROWS];
+        int32_t loc[MAX_VERIFY_ROWS];
+        int32_t req[MAX_VERIFY_ROWS];
+        int32_t c2_loc[MAX_VERIFY_ROWS];
+        int64_t tv_cand[MAX_VERIFY_ROWS];
+        int64_t eng_h0[MAX_VERIFY_ROWS * ENGRAM_HASH_COLS];
+        int64_t eng_h1[MAX_VERIFY_ROWS * ENGRAM_HASH_COLS];
+        int64_t argmax_out[MAX_VERIFY_ROWS];
+        int64_t draft_out[16 * 8];
+    };
+    PinnedStepStaging* pinned_step_ = nullptr;
 
     void emit_decode_verify_graph_body(
         int r, int M, int W, int lmax_c2, int lmax_c1, bool has_extra,
-        bool capture_dspark_feat, bool run_greedy_tv_head, bool run_sharded_accept);
+        bool capture_dspark_feat, bool run_greedy_tv_head, bool run_sharded_accept,
+        bool use_targeted_cand = false);
     void emit_dspark_draft_graph_body(int r, int B, bool has_sampled, bool store_logits);
-    // Per-request state tracked across prefill, decode, and DSpark verify
+    void emit_fused_greedy_spec_graph_body(int r, int B, int W, int lmax_c2, int lmax_c1);
     struct ReqRuntimeState {
         int slot_id = -1;                        // row in req_to_token & c2_state_pool [0..MAX_BATCH-1]
         int32_t engram_hist[3] = {2, 2, 2};      // oldest-first 3 predecessor tokens

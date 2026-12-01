@@ -272,6 +272,26 @@ void build_dspark_draft_swa_indices_i32(
     int32_t* out_indices,        // [B*5, K1]
     int B, int block_size, int K1, int window_size, int req_stride,
     hipStream_t stream);
+/// Fused 1-WG GPU bridge between Target Verify (tv_w8a16) and DSpark Commit-KV + 3-Stage Draft:
+/// Evaluates greedy speculative acceptance per request, masks rejected commit slots to -1 so
+/// dspark_commit_kv_3stage runs in-place without D2H/H2D or row compaction, and populates all
+/// draft inputs (`draft_ids`, `draft_pos`, `draft_loc`, `draft_req_slots`, `draft_anchor_pos`,
+/// `markov_anchors`) in a single ~2us kernel inside the unified 4-GPU HIP graph!
+void dspark_greedy_verify_bridge(
+    const int32_t* verify_ids,        // [B * W] (input token + W-1 draft proposals per req)
+    const int32_t* verify_pos,        // [B * W]
+    const int32_t* verify_loc,        // [B * W]
+    const int32_t* verify_req,        // [B * W]
+    const int64_t* target_argmax,     // [B * W] from tv_w8a16
+    int32_t* commit_loc_out,          // [B * W] (verify_loc[row] if accepted, else -1)
+    int32_t* draft_ids_out,           // [B * 5] (anchor at j=0, noise_tok at j=1..4)
+    int32_t* draft_pos_out,           // [B * 5] (anchor_pos + 1 + j)
+    int32_t* draft_loc_out,           // [B * 5] (draft_tmp_base + row)
+    int32_t* draft_req_slots_out,     // [B]
+    int32_t* draft_anchor_pos_out,    // [B]
+    int64_t* markov_anchors_out,      // [B]
+    int B, int W, int draft_block, int noise_tok, int draft_tmp_base,
+    hipStream_t stream);
 
 /// Simple row-copy / residual add / cast helpers.
 void residual_add_bf16(uint16_t* dst, const uint16_t* src, int n, hipStream_t stream);

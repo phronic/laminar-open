@@ -221,6 +221,8 @@ void DeepSeekV41ModelPackage::load() {
     gpu_rt_.set_lt_tune_predicate([](bool, int, int, int) { return false; });
     check(hipHostMalloc(&pinned_guard_, 32 * sizeof(uint32_t), hipHostMallocMapped), "allocate guard");
     std::memset(pinned_guard_, 0, 32 * sizeof(uint32_t));
+    check(hipHostMalloc(&pinned_step_, sizeof(PinnedStepStaging), 0), "allocate pinned step staging");
+    std::memset(pinned_step_, 0, sizeof(PinnedStepStaging));
     dsv_rt_.init(cfg_.kernel_dir, tp_size_);
     for (int r = 0; r < tp_size_; ++r) {
         check(hipSetDevice(r), "select guard device");
@@ -953,7 +955,7 @@ void DeepSeekV41ModelPackage::free_all_gpu_and_host() {
         }
         for (int r = 0; r < tp_size_; ++r) {
             (void)hipSetDevice(r);
-            for (auto* cache : {&target_graphs_, &draft_graphs_}) {
+            for (auto* cache : {&target_graphs_, &draft_graphs_, &fused_spec_graphs_}) {
                 for (auto& [_, graph] : *cache) {
                     if (graph.execs[r]) (void)hipGraphExecDestroy(graph.execs[r]);
                     if (graph.graphs[r]) (void)hipGraphDestroy(graph.graphs[r]);
@@ -974,9 +976,12 @@ void DeepSeekV41ModelPackage::free_all_gpu_and_host() {
     }
     target_graphs_.clear();
     draft_graphs_.clear();
+    fused_spec_graphs_.clear();
     persistent_engram_sfs_.clear();
     if (pinned_guard_) (void)hipHostFree(pinned_guard_);
     pinned_guard_ = nullptr;
+    if (pinned_step_) (void)hipHostFree(pinned_step_);
+    pinned_step_ = nullptr;
     loaded_ = engram_loaded_ = false;
 }
 

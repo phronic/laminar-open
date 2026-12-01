@@ -85,6 +85,9 @@ void graph_or_eager(const rt::GpuRuntime& rt, Cache& cache, bool enabled, int64_
     if (first) { parallel_ranks(tp, body); return; }
     auto& graph=it->second;
     if (!graph.captured) {
+        // Ensure all ranks have drained prior work before capturing a new multi-GPU graph
+        // (prevents capturing while a peer rank is still advancing an xGMI epoch).
+        barrier(rt);
         bool ok=true;
         for (int r=0; r<tp && ok; ++r) {
             device(r); Stream st=rt.stream(r);
@@ -603,9 +606,10 @@ void DeepSeekV41ModelPackage::run_prefill_layer(int lid,int m,int start,int,cons
 
 namespace {
 template<class G>
-void tv_head(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int m,Stream st) {
+void tv_head(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int m,Stream st,bool use_cand=false) {
     auto& g=gs[r];
-    TvW8A16Params p{{},g.norm_buf,nullptr,nullptr,g.lm_head_i8_pack,g.lm_head_meta,g.lm_head_w,nullptr,
+    TvW8A16Params p{{},g.norm_buf,nullptr,nullptr,g.lm_head_i8_pack,g.lm_head_meta,g.lm_head_w,
+        use_cand?g.tv_cand_ids:nullptr,
         g.tv_hidden,g.tv_meta,g.tv_part_blk,g.ctl_tv,g.tv_argmax_out,nullptr,nullptr,g.shard_rows,
         int64_t(g.shard_rows)*tp,((g.shard_rows+63)/64)*4,g.shard_rows,g.vocab_start,r,tp,m,0,0,0};
     for(int i=0;i<tp;++i) p.ipc[i]=gs[i].ipc_tv_w8a16;
@@ -620,7 +624,7 @@ void lm_head(DeepSeekV41Runtime& rt,G& g,const uint16_t* x,int m,bool fp32,Strea
 }
 
 void DeepSeekV41ModelPackage::emit_decode_verify_graph_body(
-    int r,int m,int w,int c2,int c1,bool extra,bool capture,bool greedy,bool run_sharded_accept) {
+    int r,int m,int w,int c2,int c1,bool extra,bool capture,bool greedy,bool run_sharded_accept,bool use_targeted_cand) {
     auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
     embed(dsv_rt_,gpus_,r,tp_size_,m,g.layers.front(),norm_eps_,st);
     ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
@@ -662,7 +666,7 @@ void DeepSeekV41ModelPackage::emit_decode_verify_graph_body(
         next_front_precomputed=can_cross;
     }
     if(greedy) {
-        tv_head(dsv_rt_,gpus_,r,tp_size_,m,st);
+        tv_head(dsv_rt_,gpus_,r,tp_size_,m,st,use_targeted_cand);
     } else if(run_sharded_accept) {
         lm_head(dsv_rt_,g,g.norm_buf,m,true,st);
         const int bs=m/w;
@@ -866,6 +870,46 @@ void DeepSeekV41ModelPackage::emit_dspark_draft_graph_body(int r,int b,bool samp
         next_front_precomputed=can_cross;
     }
     draft_head(dsv_rt_,gpus_,r,tp_size_,b,sampled,store_logits,st);
+}
+
+void DeepSeekV41ModelPackage::emit_fused_greedy_spec_graph_body(int r,int b,int w,int c2,int c1) {
+    auto& g=gpus_[r]; auto st=gpu_rt_.stream(r); const int m=b*w;
+    // 1. Target verify (40 layers + Mode B targeted tv_w8a16 exact argmax head)
+    emit_decode_verify_graph_body(r,m,w,c2,c1,true,true,true,false,true);
+    // 2. 1-WG GPU-resident greedy accept + reject masking + draft metadata build (~2us, ZERO host sync!)
+    //    Write masked commit slots into `prefill_idx_k_slots` (disjoint from `dyn_loc`),
+    //    and draft inputs into `dyn_ids` / `dyn_pos` / `dyn_loc` AFTER commit KV reads verify `dyn_pos`?
+    //    Wait: `commit_kv_3stage` reads `dyn_pos` (verify positions)! So write draft_pos into `prefill_c1_pos`
+    //    or run `commit_kv_3stage` reading `dyn_pos` BEFORE overwriting `dyn_pos`!
+    //    Even cleaner: write commit_loc -> `prefill_idx_k_slots`, draft_ids -> `slice_ids`,
+    //    draft_pos -> `slice_pos`, draft_loc -> `slice_loc`, then after commit_kv_3stage copy to dyn_*?
+    //    NO! `slice_*` is used by prefill_chunk_sliced! Use `prefill_c1_pos` / `dyn_valid_mask` / `prefill_tok_idx`
+    //    (100% disjoint from `slice_*`!) -> zero conflict with active interleaved prefill slices!
+    ops::dspark_greedy_verify_bridge(
+        g.dyn_ids,g.dyn_pos,g.dyn_loc,g.dyn_req,g.tv_argmax_out,
+        g.prefill_idx_k_slots,g.prefill_tok_idx,g.prefill_c1_pos,g.dyn_valid_mask,
+        g.draft_req_slots,g.draft_anchor_pos,g.markov_anchors,
+        b,w,DSPARK_BLOCK,dspark_noise_token_id_,draft_tmp_slot_base_,st);
+    // 3. DSpark Commit KV in-place on all `m` verify rows (rejected rows have commit_loc==-1 -> skipped!)
+    {
+        auto& l=g.mtp_layers[0];
+        Fp8B32LinearParams p{g.dspark_feat,l.mtp_main_proj_pack,l.mtp_main_proj_scale,g.dspark_main_x,
+            g.eng_linear_sk,l.mtp_main_norm,m,H,3*H,3*H,norm_eps_};
+        launch(dsv_rt_.fp8_b32_linear,p,st,"DSpark main projection/norm");
+        AuxDsparkCommitKv3StageParams kv{g.dspark_main_x,{},{},{},{},g.freqs_swa,g.dyn_pos,g.prefill_idx_k_slots,
+            g.ckv_partial,g.ctl_aux_ckv,g.ckv_bank,PS,PB,m,0,norm_eps_};
+        for(int s=0;s<NUM_MTP;++s) {
+            auto& stage=g.mtp_layers[s]; kv.w_pack[s]=stage.mtp_wkv_only_pack; kv.s_pack[s]=stage.mtp_wkv_only_scale;
+            kv.kv_norm_w[s]=stage.kv_norm; kv.kv_cache[s]=g.mtp_swa_kv_cache[s];
+        }
+        launch(dsv_rt_.aux_dspark_commit_kv_3stage,kv,st,"DSpark commit KV");
+    }
+    // 4. Copy tiny draft metadata (b*5 int32s) into dyn_ids/dyn_pos/dyn_loc and run 3-stage DSpark Draft + Markov!
+    const int dm=b*DSPARK_BLOCK;
+    copy_dev(g.dyn_ids,g.prefill_tok_idx,dm,st);
+    copy_dev(g.dyn_pos,g.prefill_c1_pos,dm,st);
+    copy_dev(g.dyn_loc,g.dyn_valid_mask,dm,st);
+    emit_dspark_draft_graph_body(r,b,false,false);
 }
 void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<GenerationRequest*>& reqs,
         const std::vector<int32_t>& anchors,const std::vector<int32_t>& apos,bool store_logits,
@@ -1532,6 +1576,109 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::spec_decode_
     if(!dspark_enabled_ || std::any_of(reqs.begin(),reqs.end(),[&](const auto* q){
         return q->pending_draft_tokens.size()!=DSPARK_BLOCK || q->total_len()+DSPARK_BLOCK>std::min(gpus_[0].max_req_stride,max_pos_embed_);
     })) return decode_step(reqs);
+    // Fast Unified Single-Graph Greedy Speculative Path (TP4, GPU zero-copy Engram, all simple greedy, no VL):
+    // Fuses Target Verify (Mode B targeted tv_w8a16) + Greedy Accept + Commit KV + 3-Stage Draft into
+    // ONE 4-GPU HIP graph launch with ONE host sync and pinned staging!
+    const bool can_fused_greedy = (tp_size_==4 && enable_hip_graphs_ && pinned_step_!=nullptr &&
+        engram_tables_[0].use_gpu_zerocopy && engram_tables_[1].use_gpu_zerocopy &&
+        !reqs.empty() && int(reqs.size())<=VMAX/DSPARK_VERIFY_W &&
+        std::all_of(reqs.begin(),reqs.end(),[&](const auto* q){
+            const auto& sp=q->sampling;
+            // Require enough context headroom for the follow-up draft block too.
+            return sp.is_greedy() && !q->needs_slow_sampling() &&
+                   q->total_len()+DSPARK_VERIFY_W+DSPARK_BLOCK<=std::min(gpus_[0].max_req_stride,max_pos_embed_);
+        }));
+    if(can_fused_greedy) {
+        auto t0=Clock::now();
+        const int b=int(reqs.size()), w=DSPARK_VERIFY_W, m=b*w;
+        auto* stg=pinned_step_;
+        int length=0;
+        bool vl=false;
+        for(int i=0;i<b;++i) {
+            auto& q=*reqs[i]; int start=q.total_len()-1, slot=acquire_req_slot(q.request_id);
+            auto& state=req_states_.at(q.request_id); int32_t hist[3];
+            if(start==state.committed_len) std::copy_n(state.engram_hist,3,hist);
+            else history_before(q,start,pad_token_id_,hist);
+            sync_req_to_token(slot,q.kv_slot_ids,start+w);
+            for(int j=0;j<w;++j) {
+                int row=i*w+j;
+                int32_t tok=j?q.pending_draft_tokens[j-1]:request_token(q,start);
+                int32_t p=start+j, sl=q.kv_slot_ids.at(p);
+                if(tok==vision_cfg_.image_token_id) vl=true;
+                stg->ids[row]=tok; stg->pos[row]=p; stg->loc[row]=sl; stg->req[row]=slot;
+                stg->c2_loc[row]=(p&1)?sl:0;
+                // Mode B targeted candidate for row j is the next draft token (j<w-1), or -1 (blind) for bonus row j==w-1!
+                stg->tv_cand[row]=(j+1<w)?int64_t(q.pending_draft_tokens[j]):-1;
+                int64_t htmp[2*ENGRAM_HASH_COLS];
+                engram_hasher_.hash_single(tok,p,hist,htmp);
+                std::copy_n(htmp,ENGRAM_HASH_COLS,stg->eng_h0+size_t(row)*ENGRAM_HASH_COLS);
+                std::copy_n(htmp+ENGRAM_HASH_COLS,ENGRAM_HASH_COLS,stg->eng_h1+size_t(row)*ENGRAM_HASH_COLS);
+                shift_history(hist,tok);
+            }
+            length=std::max(length,start+w);
+        }
+        if(!vl) {
+            const int score_cap=gpus_[0].idx_scores_cap;
+            const int c1=bucket_rad_lmax(length,score_cap);
+            const int c2l=length<2?0:bucket_rad_lmax(length/2,score_cap);
+            if(c1<=score_cap && c2l<=score_cap) {
+                for(int r=0;r<4;++r) {
+                    device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+                    upload(g.dyn_ids,stg->ids,m,st);
+                    upload(g.dyn_pos,stg->pos,m,st);
+                    upload(g.dyn_loc,stg->loc,m,st);
+                    upload(g.dyn_req,stg->req,m,st);
+                    upload(g.dyn_c2_loc,stg->c2_loc,m,st);
+                    upload(g.tv_cand_ids,stg->tv_cand,m,st);
+                    upload(g.eng_hash_ids,stg->eng_h0,size_t(m)*ENGRAM_HASH_COLS,st);
+                    upload(g.eng_hash_ids_l14,stg->eng_h1,size_t(m)*ENGRAM_HASH_COLS,st);
+                }
+                int64_t key=((int64_t(b)*16+bucket_rad_id(c1))*16+bucket_rad_id(c2l));
+                graph_or_eager(gpu_rt_,fused_spec_graphs_,true,key,[&](int r){
+                    emit_fused_greedy_spec_graph_body(r,b,w,c2l,c1);
+                });
+                // Single pinned D2H of BOTH target argmax + next draft block from rank 0,
+                // followed by barrier(gpu_rt_) so ranks 1..3 finish their pinned H2D/graph before
+                // the next step mutates `pinned_step_` or captures a new graph!
+                const int dm=b*DSPARK_BLOCK;
+                device(0); auto st0=gpu_rt_.stream(0);
+                download(stg->argmax_out,gpus_[0].tv_argmax_out,m,st0);
+                download(stg->draft_out,gpus_[0].markov_draft_out,dm,st0);
+                barrier(gpu_rt_);
+                check_tile_guard(pinned_guard_);
+                std::unordered_map<std::string,StepOutput> result;
+                double ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+                for(int i=0;i<b;++i) {
+                    auto& q=*reqs[i]; auto& state=req_states_.at(q.request_id);
+                    const int row=i*w;
+                    state.has_draft_logits=false;
+                    std::vector<int32_t> acc_toks; acc_toks.reserve(w);
+                    int generated=int(q.output_token_ids.size());
+                    bool hit_term=false;
+                    for(int j=0;j<w;++j) {
+                        int32_t id=int32_t(stg->argmax_out[row+j]);
+                        acc_toks.push_back(id);
+                        if(terminal(q,id,eos_ids_,++generated)) { hit_term=true; break; }
+                        if(j+1==w || id!=q.pending_draft_tokens[j]) break;
+                    }
+                    history_before(q,stg->pos[row],pad_token_id_,state.engram_hist);
+                    for(int j=0;j<int(acc_toks.size());++j) shift_history(state.engram_hist,stg->ids[row+j]);
+                    state.committed_len=stg->pos[row]+int(acc_toks.size());
+                    auto& so=result[q.request_id];
+                    so.accepted_count=int(acc_toks.size());
+                    so.used_spec_decode=true;
+                    so.spec_steps_executed=true;
+                    so.spec_draft_tokens_proposed=DSPARK_BLOCK;
+                    so.next_token_ids=std::move(acc_toks);
+                    if(!hit_term) {
+                        so.draft_next_tokens.assign(stg->draft_out+i*DSPARK_BLOCK,stg->draft_out+(i+1)*DSPARK_BLOCK);
+                    }
+                    so.step_ms=ms;
+                }
+                return result;
+            }
+        }
+    }
     const bool can_sacc=(tp_size_==4 && dsv_rt_.aux_dspark_sharded_accept_xgmi!=nullptr);
     return verify_batch(reqs,DSPARK_VERIFY_W,true,can_sacc,eos_ids_,engram_hasher_,pad_token_id_,max_pos_embed_,gpu_rt_,gpus_,req_states_,pinned_guard_,
         [&](const auto& id){return acquire_req_slot(id);},[&](auto&&... v){sync_req_to_token(v...);},
