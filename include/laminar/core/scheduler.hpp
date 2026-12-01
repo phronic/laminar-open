@@ -26,6 +26,29 @@ namespace laminar {
 /// solo greedy decode routes straight to the 4-GPU Zero-CU HSA/AQL Packet Switch burst!
 class LaminarScheduler {
 public:
+    /// Fixed-bucket latency histogram for Prometheus exposition (TTFT, ITL, E2E).
+    struct LatencyHistogram {
+        static constexpr int kNumBuckets = 12;
+        double bounds_ms[kNumBuckets] = {};
+        uint64_t bucket_counts[kNumBuckets + 1] = {};  // [0..kNumBuckets-1] <= bound, [kNumBuckets] = +Inf
+        double sum_ms = 0.0;
+        uint64_t count = 0;
+
+        void init(const std::initializer_list<double>& b) {
+            int i = 0;
+            for (double v : b) if (i < kNumBuckets) bounds_ms[i++] = v;
+        }
+        void observe(double ms) {
+            if (ms < 0.0) ms = 0.0;
+            sum_ms += ms;
+            ++count;
+            for (int i = 0; i < kNumBuckets; ++i) {
+                if (ms <= bounds_ms[i]) ++bucket_counts[i];
+            }
+            ++bucket_counts[kNumBuckets];
+        }
+    };
+
     LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model);
     ~LaminarScheduler();
 
@@ -36,12 +59,25 @@ public:
     void stop();
 
     /// Submit a request (takes shared ownership). Callback `req->on_delta` is invoked on each step and on completion.
+    /// Always enqueues regardless of `max_waiting_requests` (use `try_submit()` for HTTP 503 backpressure!).
     void submit(std::shared_ptr<GenerationRequest> req);
 
-    /// Abort an in-flight request (e.g. client HTTP disconnect).
-    void abort(const std::string& request_id);
+    /// Enqueue a request if `waiting_` is below `cfg.max_waiting_requests` (0 = unlimited).
+    /// Returns `false` immediately on overload so the HTTP layer can return HTTP 503 + `Retry-After`.
+    bool try_submit(std::shared_ptr<GenerationRequest> req);
 
-    /// Snapshot live Prometheus/JSON scheduler & KV-cache metrics.
+    /// Abort an in-flight request (e.g. client HTTP disconnect or `/abort_request`).
+    /// Returns `true` if the request was found and marked aborted.
+    bool abort(const std::string& request_id);
+
+    /// Evict all unlocked GPU/CPU KV prefix cache + tandem state checkpoints (`/flush_cache`).
+    /// Returns number of GPU KV token slots reclaimed.
+    int flush_cache();
+
+    /// Wait until active requests drain or `timeout_ms` elapses (used during graceful SIGTERM shutdown).
+    void drain(int timeout_ms);
+
+    /// Snapshot live Prometheus/JSON scheduler, KV-cache, and latency histogram metrics.
     Json snapshot_metrics() const;
 
 private:
@@ -53,6 +89,9 @@ private:
         size_t emitted_text_len = 0;
         std::string decoded_bytes;       // Incremental raw decoded byte buffer (O(accepted) per step, never O(L)!)
         bool seen_tool_calls = false;
+        int reasoning_tokens = 0;
+        std::chrono::steady_clock::time_point last_token_at{};
+        bool has_last_token_at = false;
     };
 
     void worker_loop();
@@ -61,7 +100,7 @@ private:
     void admit_waiting();
     void handle_new_tokens(const std::string& rid, const StepOutput& out);
     void finalize_request_locked(const std::string& rid, FinishReason reason);
-
+    bool enqueue_request(std::shared_ptr<GenerationRequest> req, bool enforce_backpressure);
     LaminarConfig cfg_;
     ModelPackage& model_;
     PagedKVCacheManager kv_;
@@ -111,6 +150,11 @@ private:
     int log_gen_hist_n_ = 0;
     bool last_log_was_idle_ = true;
     DualQueueController dq_ctrl_;
+    int64_t requests_rejected_503_ = 0;
+    int64_t requests_timed_out_ = 0;
+    LatencyHistogram ttft_hist_;
+    LatencyHistogram itl_hist_;
+    LatencyHistogram e2e_hist_;
     std::vector<std::string> last_woven_batch_ids_;
 };
 

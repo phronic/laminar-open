@@ -322,8 +322,10 @@ public:
     /// Furnace-style non-blocking event polling: drains completed D2H state offload acks!
     void check_events(bool blocking = false);
 
-    StateCacheStats stats() const;
+    /// Evict all unlocked cached GPU & CPU state checkpoints (used by `/flush_cache`).
+    int clear_cache();
 
+    StateCacheStats stats() const;
 private:
     struct GpuStateEntry {
         uint64_t hash = 0;
@@ -505,7 +507,8 @@ public:
         const std::string& request_id,
         const std::vector<int32_t>& prompt_token_ids,
         int reserve_extra = 0,
-        bool allow_prefix_cache = true);
+        bool allow_prefix_cache = true,
+        const std::string& cache_salt = "");
 
     /// Synchronize full H2D transfer (fallback for callers not using per-layer compute-stream wait).
     void wait_allocation_ready(RequestCacheAllocation& alloc);
@@ -515,9 +518,8 @@ public:
         const std::string& request_id,
         const std::vector<int32_t>& prompt_token_ids,
         int reserve_extra = 0,
-        bool allow_prefix_cache = true);
-
-    /// Extend an active request with additional GPU KV slots.
+        bool allow_prefix_cache = true,
+        const std::string& cache_salt = "");
     std::vector<int32_t> extend_request(const std::string& request_id, int extra_tokens);
 
     /// Pure-SWA window reclamation: for models with `!has_full_attention && sliding_window > 0`,
@@ -537,7 +539,8 @@ public:
     void release_request(
         const std::string& request_id,
         const std::vector<int32_t>* committed_token_ids = nullptr,
-        bool cache_prefix = true);
+        bool cache_prefix = true,
+        const std::string& cache_salt = "");
 
     /// Furnace `check_hicache_events()` analog: called every scheduler step to poll non-blocking
     /// D2H `writing_check()` and H2D `loading_check()` events + tandem state offload acks!
@@ -546,8 +549,11 @@ public:
     /// Blocking drain of all in-flight D2H/H2D transfers (useful for shutdown & deterministic tests).
     void flush_async_offloads();
 
-    KVCacheStats stats() const;
+    /// Evict all unlocked GPU & CPU radix prefix cache entries + tandem state checkpoints (`/flush_cache`).
+    /// Returns total GPU KV token slots reclaimed. Active in-flight requests remain untouched.
+    int clear_prefix_cache();
 
+    KVCacheStats stats() const;
 private:
     struct RadixNode {
         uint64_t id = 0;
@@ -602,8 +608,8 @@ private:
     };
     DualMatch match_prefix_dual(const std::vector<int32_t>& token_ids,
                                 size_t max_match,
-                                bool allow_host_tier);
-
+                                bool allow_host_tier,
+                                RadixNode* start_root = nullptr);
     // Furnace-modeled D->H backup & write-policy helpers
     bool should_backup_node(const RadixNode* node) const;
     void maybe_trigger_backup_chain(RadixNode* leaf);
@@ -621,13 +627,15 @@ private:
     int reclaim_host_duplicates(int needed);
 
     std::vector<int32_t> alloc_raw(int count);
+    RadixNode* get_salt_root_locked(const std::string& cache_salt, bool create);
     RadixNode* insert_radix(const std::vector<int32_t>& tokens,
                             const std::vector<int32_t>& slots,
-                            size_t count);
-    void remove_tree_slot_ref(int32_t slot);
-    void maybe_return_slot_locked(int32_t slot);
+                            size_t count,
+                            RadixNode* start_root = nullptr);
     int count_evictable_rec(const RadixNode* node) const;
     int count_host_duplicates_rec(const RadixNode* node) const;
+    void remove_tree_slot_ref(int32_t slot);
+    void maybe_return_slot_locked(int32_t slot);
 
     int num_slots_ = 0;
     bool enable_prefix_cache_ = true;
@@ -643,6 +651,7 @@ private:
     std::deque<int32_t> free_;
     std::unordered_set<int32_t> in_free_set_;
     std::unique_ptr<RadixNode> root_;
+    std::unordered_map<std::string, std::unique_ptr<RadixNode>> salted_roots_;
     std::unordered_map<std::string, std::vector<int32_t>> active_reqs_;
     std::unordered_map<std::string, std::vector<RadixNode*>> pinned_nodes_;
     std::unordered_map<int32_t, int> slot_refcount_;      // Active request GPU slot refs

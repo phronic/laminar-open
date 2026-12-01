@@ -1838,6 +1838,91 @@ __global__ void gather_kv_contiguous_fp8_fnuz_to_bf16_kernel(
     }
 }
 
+__global__ void apply_logit_transforms_f32_kernel(
+    float* __restrict__ logits,
+    const GpuLogitRowTransform* __restrict__ rows,
+    const int32_t* __restrict__ bitmasks,
+    int bitmask_stride,
+    const int32_t* __restrict__ pen_tok_ids,
+    const int32_t* __restrict__ pen_tok_counts,
+    const int32_t* __restrict__ bias_tok_ids,
+    const float* __restrict__ bias_vals,
+    int shard_offset,
+    int shard_rows,
+    int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const GpuLogitRowTransform tr = rows[m];
+    float* row = logits + static_cast<size_t>(m) * shard_rows;
+    const int shard_end = shard_offset + shard_rows;
+
+    // 1. Sparse penalties (only touches unique past tokens falling in this shard — O(|past|/tp)!)
+    if (tr.pen_count > 0 && pen_tok_ids && pen_tok_counts &&
+        (tr.rep_penalty != 1.0f || tr.pres_penalty != 0.0f || tr.freq_penalty != 0.0f)) {
+        for (int i = tid; i < tr.pen_count; i += blockDim.x) {
+            const int32_t gtid = pen_tok_ids[tr.pen_offset + i];
+            if (gtid >= shard_offset && gtid < shard_end) {
+                const int loc = gtid - shard_offset;
+                const int cnt = pen_tok_counts[tr.pen_offset + i];
+                float v = row[loc];
+                if (tr.rep_penalty != 1.0f) {
+                    v = (v > 0.0f) ? (v / tr.rep_penalty) : (v * tr.rep_penalty);
+                }
+                v -= tr.pres_penalty + tr.freq_penalty * static_cast<float>(cnt);
+                row[loc] = v;
+            }
+        }
+    }
+
+    // 2. Sparse logit_bias & min_tokens EOS suppression (value <= -1e29f forces -inf)
+    if (tr.bias_count > 0 && bias_tok_ids && bias_vals) {
+        for (int i = tid; i < tr.bias_count; i += blockDim.x) {
+            const int32_t gtid = bias_tok_ids[tr.bias_offset + i];
+            if (gtid >= shard_offset && gtid < shard_end) {
+                const int loc = gtid - shard_offset;
+                const float bv = bias_vals[tr.bias_offset + i];
+                row[loc] = (bv <= -1e29f) ? (-INFINITY) : (row[loc] + bv);
+            }
+        }
+    }
+
+    // 3. Grammar bitmask (full coalesced sweep over shard_rows: 1 bit per vocab token)
+    if (tr.bitmask_row >= 0 && bitmasks && bitmask_stride > 0) {
+        const uint32_t* bmask = reinterpret_cast<const uint32_t*>(
+            bitmasks + static_cast<size_t>(tr.bitmask_row) * bitmask_stride);
+        for (int loc = tid; loc < shard_rows; loc += blockDim.x) {
+            const int gtid = shard_offset + loc;
+            const int word_idx = gtid >> 5;
+            const bool allowed = (word_idx < bitmask_stride) && ((bmask[word_idx] & (1u << (gtid & 31))) != 0u);
+            if (!allowed) {
+                row[loc] = -INFINITY;
+            }
+        }
+    }
+}
+
+void apply_logit_transforms_f32(
+    float* logits_shard,
+    const GpuLogitRowTransform* rows,
+    const int32_t* bitmasks,
+    int bitmask_stride,
+    const int32_t* pen_tok_ids,
+    const int32_t* pen_tok_counts,
+    const int32_t* bias_tok_ids,
+    const float* bias_vals,
+    int shard_offset,
+    int shard_rows,
+    int M,
+    hipStream_t stream) {
+    if (M <= 0 || shard_rows <= 0 || !logits_shard || !rows) return;
+    hipLaunchKernelGGL(
+        apply_logit_transforms_f32_kernel, dim3(M), dim3(256), 0, stream,
+        logits_shard, rows, bitmasks, bitmask_stride,
+        pen_tok_ids, pen_tok_counts, bias_tok_ids, bias_vals,
+        shard_offset, shard_rows, M);
+}
+
 __global__ void shard_topk64_lse_f32_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ inv_temps,
@@ -1867,10 +1952,14 @@ __global__ void shard_topk64_lse_f32_kernel(
     __shared__ int sm_cnt;
 
     // Pass 1: exact shard max
+    // Pass 1: exact shard max (skips -inf masked tokens cleanly!)
     float tmax = -1e30f;
     for (int i = tid; i < shard_rows; i += 256) {
-        float v = row[i] * inv_t;
-        if (v > tmax) tmax = v;
+        const float raw = row[i];
+        if (isfinite(raw)) {
+            float v = raw * inv_t;
+            if (v > tmax) tmax = v;
+        }
     }
     tmax = wave_max(tmax);
     if (lane == 0) sm_max[wave] = tmax;
@@ -1880,20 +1969,25 @@ __global__ void shard_topk64_lse_f32_kernel(
     // Pass 2: exact shard sum_exp + per-thread top-1 fallback + candidate collection above cutoff
     if (tid == 0) sm_cnt = 0;
     __syncthreads();
+    const bool any_finite = (rmax > -1e29f);
     const float cutoff = rmax - 13.82f;
     float tsum = 0.0f;
     float best_v = -1e30f;
     int32_t best_id = -1;
-    for (int i = tid; i < shard_rows; i += 256) {
-        float v = row[i] * inv_t;
-        float d = v - rmax;
-        if (d > -80.0f) tsum += __expf(d);
-        if (v > best_v) { best_v = v; best_id = shard_offset + i; }
-        if (v >= cutoff) {
-            int pos = atomicAdd(&sm_cnt, 1);
-            if (pos < 256) {
-                sm_cval[pos] = v;
-                sm_cid[pos] = shard_offset + i;
+    if (any_finite) {
+        for (int i = tid; i < shard_rows; i += 256) {
+            const float raw = row[i];
+            if (!isfinite(raw)) continue;
+            float v = raw * inv_t;
+            float d = v - rmax;
+            if (d > -80.0f) tsum += __expf(d);
+            if (v > best_v) { best_v = v; best_id = shard_offset + i; }
+            if (v >= cutoff) {
+                int pos = atomicAdd(&sm_cnt, 1);
+                if (pos < 256) {
+                    sm_cval[pos] = v;
+                    sm_cid[pos] = shard_offset + i;
+                }
             }
         }
     }
@@ -1901,7 +1995,6 @@ __global__ void shard_topk64_lse_f32_kernel(
     if (lane == 0) sm_sum[wave] = tsum;
     __syncthreads();
     float rsum = sm_sum[0] + sm_sum[1] + sm_sum[2] + sm_sum[3];
-
     // If >256 tokens cleared cutoff (very flat / high temp), fall back to each thread's local best (256 strided winners)
     int cnt = sm_cnt;
     if (cnt > 256 || cnt == 0) {
@@ -1954,8 +2047,14 @@ __global__ void shard_topk64_lse_f32_kernel(
         out_stats[static_cast<size_t>(m) * 4 + 1] = rsum;
         int32_t dt = draft_toks ? draft_toks[m] : -1;
         if (dt >= shard_offset && dt < shard_offset + shard_rows) {
-            out_stats[static_cast<size_t>(m) * 4 + 2] = row[dt - shard_offset] * inv_t;
-            out_stats[static_cast<size_t>(m) * 4 + 3] = 1.0f;
+            const float raw = row[dt - shard_offset];
+            if (isfinite(raw)) {
+                out_stats[static_cast<size_t>(m) * 4 + 2] = raw * inv_t;
+                out_stats[static_cast<size_t>(m) * 4 + 3] = 1.0f;
+            } else {
+                out_stats[static_cast<size_t>(m) * 4 + 2] = -1e30f;
+                out_stats[static_cast<size_t>(m) * 4 + 3] = 0.0f;
+            }
         } else {
             out_stats[static_cast<size_t>(m) * 4 + 2] = -1e30f;
             out_stats[static_cast<size_t>(m) * 4 + 3] = 0.0f;

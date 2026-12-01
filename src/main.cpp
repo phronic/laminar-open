@@ -69,6 +69,11 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
     cli.section("Server, Parsers & Plugins")
         .str({"--host"}, "<ADDR>", cfg.host, "Bind address (default: 0.0.0.0)")
         .i32({"--port"}, "<PORT>", cfg.port, "TCP port (default: 8080)", 1, 65535)
+        .i32({"--http-threads"}, "<N>", cfg.http_threads, "Bounded HTTP connection worker pool size (default: 64)", 1, 1024)
+        .i32({"--max-waiting-requests"}, "<N>", cfg.max_waiting_requests,
+             "Queue backpressure limit returning HTTP 503 (0 = unlimited; default: 1024)", 0, 100000)
+        .i32({"--request-timeout-ms"}, "<MS>", cfg.default_request_timeout_ms,
+             "Default per-request deadline in ms (0 = unlimited; default: 0)", 0, 3600000)
         .str({"--api-key"}, "<KEY>", cfg.api_key, "Optional Bearer API key for /v1/* endpoints")
         .str({"--reasoning-parser"}, "<NAME>", cfg.reasoning_parser,
              "Override reasoning parser (default: model package default; 'none' disables)")
@@ -350,6 +355,7 @@ int main(int argc, char** argv) {
 
         server.run();
         g_server = nullptr;
+        scheduler.drain(5000);
         scheduler.stop();
         return 0;
     } catch (const std::exception& e) {

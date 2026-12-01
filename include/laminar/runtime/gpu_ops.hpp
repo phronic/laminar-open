@@ -150,6 +150,35 @@ void gather_kv_contiguous_fp8_fnuz_to_bf16(
     float k_scale, float v_scale,
     hipStream_t stream,
     const int32_t* dst_indices = nullptr);
+// 15b. GPU-side fused logit transforms (XGrammar bitmask + sparse penalties + sparse logit_bias + min_tokens EOS mask)
+//      Applied in-place to sharded/local FP32 logits [M, shard_rows] BEFORE `shard_topk64_lse_f32` so constrained,
+//      penalized, biased, and logprob requests NEVER download 300 MB of FP32 logits over PCIe!
+struct alignas(16) GpuLogitRowTransform {
+    float rep_penalty;      // 1.0f = off
+    float pres_penalty;     // 0.0f = off
+    float freq_penalty;     // 0.0f = off
+    int32_t bitmask_row;    // >=0 -> row index into `bitmasks [num_mask_rows, bitmask_stride]`, -1 = no grammar mask
+    int32_t pen_offset;     // Start index into `pen_tok_ids` / `pen_tok_counts`
+    int32_t pen_count;      // Number of unique past tokens for this row
+    int32_t bias_offset;    // Start index into `bias_tok_ids` / `bias_vals`
+    int32_t bias_count;     // Number of sparse logit_bias entries (incl. -inf EOS suppression for min_tokens!)
+};
+static_assert(sizeof(GpuLogitRowTransform) == 32, "GpuLogitRowTransform must be 32 bytes");
+
+void apply_logit_transforms_f32(
+    float* logits_shard,                  // [M, shard_rows] FP32 (modified in-place!)
+    const GpuLogitRowTransform* rows,     // [M] per-row transform descriptors
+    const int32_t* bitmasks,              // [num_mask_rows, bitmask_stride] int32 bitmask (nullable)
+    int bitmask_stride,                   // int32 words per row ((vocab_size + 31) / 32)
+    const int32_t* pen_tok_ids,           // Flattened unique past token IDs (nullable)
+    const int32_t* pen_tok_counts,        // Flattened counts parallel to pen_tok_ids (nullable)
+    const int32_t* bias_tok_ids,          // Flattened sparse bias/EOS-suppress token IDs (nullable)
+    const float* bias_vals,               // Flattened bias values (-1e30f or -inf for hard suppress) (nullable)
+    int shard_offset,                     // rank * shard_rows
+    int shard_rows,
+    int M,
+    hipStream_t stream);
+
 // 16. GPU-side per-shard Top-K (K=64) + exact full-shard (max, sum_exp) + draft-token logit extraction
 //     Eliminates 300 MB PCIe D2H logits copy on non-greedy batched DFlash (bs=1..64: 360ms -> ~36ms, 10x faster!).
 void shard_topk64_lse_f32(

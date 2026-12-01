@@ -7,21 +7,25 @@
 #include "laminar/models/model_package.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 namespace laminar {
 
-/// Native C++20 multi-threaded POSIX HTTP/1.1 + SSE server implementing the full OpenAI API:
-/// - `GET  /health`
-/// - `GET  /metrics` (Prometheus text exposition)
-/// - `GET  /v1/metrics.json`
-/// - `GET  /v1/models`
-/// - `POST /tokenize`, `POST /detokenize`
-/// - `POST /v1/chat/completions` (streaming SSE + non-streaming, reasoning_content, tool_calls, multimodal)
-/// - `POST /v1/completions` (streaming SSE + non-streaming)
+/// Native C++20 bounded-worker-pool POSIX HTTP/1.1 + SSE server implementing the full OpenAI & vLLM/SGLang API:
+/// - `GET  /health`, `GET|POST /health_generate`
+/// - `GET  /metrics` (Prometheus text exposition incl. TTFT/ITL/E2E histograms)
+/// - `GET  /v1/metrics.json`, `GET /v1/loads`, `GET /server_info`
+/// - `GET  /v1/models`, `GET /v1/models/{id}`
+/// - `POST /tokenize`, `POST /v1/tokenize`, `POST /detokenize`, `POST /v1/detokenize`
+/// - `POST /flush_cache`, `POST /abort_request`
+/// - `POST /v1/chat/completions` (streaming SSE + non-streaming, reasoning_content, tool_calls, structured outputs, multimodal)
+/// - `POST /v1/completions` (single & multi-prompt array, streaming SSE + non-streaming)
 /// - `POST /v1/audio/transcriptions` (multipart/form-data file upload)
 class HttpServer {
 public:
@@ -56,13 +60,16 @@ private:
     static constexpr size_t kMaxBodyBytes = 64ULL * 1024 * 1024;
 
     void accept_loop();
+    void worker_loop();
     void handle_client(int fd);
     bool read_http_request(int fd, HttpRequest& req, std::string& carry_buf, bool is_first_req);
-    bool check_auth(const HttpRequest& req, int fd, bool close_conn);
+    bool check_auth(const HttpRequest& req, int fd, bool close_conn, const std::string& req_id);
     GrammarEngine* ensure_grammar_engine();
-    void handle_chat_completions(const HttpRequest& req, int fd, bool& close_conn);
-    void handle_completions(const HttpRequest& req, int fd, bool& close_conn);
-    void handle_audio_transcriptions(const HttpRequest& req, int fd, bool& close_conn);
+    void handle_chat_completions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id);
+    void handle_completions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id);
+    void handle_audio_transcriptions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id);
+    void handle_health_generate(const HttpRequest& req, int fd, bool close_conn, const std::string& req_id);
+
     LaminarConfig cfg_;
     ModelPackage& model_;
     LaminarScheduler& scheduler_;
@@ -73,5 +80,10 @@ private:
     int bound_port_ = 0;
     std::atomic<bool> stop_{false};
     std::thread accept_thread_;
+    std::mutex conn_mu_;
+    std::condition_variable conn_cv_;
+    std::deque<int> conn_queue_;
+    std::vector<std::thread> workers_;
+    std::atomic<int> active_connections_{0};
 };
 }  // namespace laminar

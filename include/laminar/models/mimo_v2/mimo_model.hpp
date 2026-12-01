@@ -547,11 +547,17 @@ private:
         float* br_ep_hist = nullptr;             // [64 * kMaxGpus] online MoE EP-rank affinity histogram
         uint64_t* br_hot_mask = nullptr;         // [64 * 4] online MoE 256-bit hot-expert mask
         hipEvent_t br_done_ev = nullptr;         // Completion event for async shadow streaming
+        // GPU-side logit transform buffers (bitmask + sparse penalties + sparse logit_bias -> zero 300MB D2H!)
+        gpu::GpuLogitRowTransform* lt_rows = nullptr;  // [1024]
+        int32_t* lt_bitmasks = nullptr;                // [512 * ((vocab+31)/32)] (~9.6 MiB/GPU)
+        int32_t* lt_pen_ids = nullptr;                 // [262144]
+        int32_t* lt_pen_cnts = nullptr;                // [262144]
+        int32_t* lt_bias_ids = nullptr;                // [16384]
+        float* lt_bias_vals = nullptr;                 // [16384]
         // Piggyback prefill metadata buffers
         int32_t* pb_pf_kv_slots = nullptr;       // [max_seq_len * 16]
         int32_t* pb_pf_q_offsets = nullptr;      // [64]
         int32_t* pb_pf_kv_offsets = nullptr;     // [64]
-
         // Dual-Topology DP4+EP4 replicated LM-Head, DFlash ctx, KV slabs, and EP4 workspaces
         uint16_t* dp_lm_bf16 = nullptr;        // [vocab_size, 4096] full replicated BF16 LM-head (exact verify!)
         uint8_t* dp_lm_fp8 = nullptr;          // [vocab_size, 4096] full replicated per-row FP8 LM-head (fast draft!)
@@ -683,6 +689,25 @@ private:
     std::unordered_map<std::string, StepOutput> spec_decode_batch_dp4_ep4(
         const std::vector<GenerationRequest*>& reqs);
     std::vector<float> compute_tp4_logits(int B, int row_offset, bool from_bulk = false, int stream_sel = -1);
+    /// Zero-D2H-logits GPU-side sampling + grammar bitmask + penalties + logit_bias + exact logprobs!
+    struct GpuRowSampleJob {
+        GenerationRequest* req = nullptr;
+        int block_size = 1;                       // 1 (single token) or W in [2..16] (speculative block)
+        int row_start = 0;                        // Starting row index in hidden/logits buffer
+        bool has_draft = false;
+        const int32_t* draft_cands = nullptr;     // [block_size - 1]
+        int generated_base = 0;                   // req->output_token_ids.size() before this step
+    };
+    void sample_rows_gpu_zero_d2h(
+        const std::vector<GpuRowSampleJob>& jobs,
+        int total_rows,
+        bool compute_lm_head,
+        bool from_bulk,
+        int stream_sel,
+        int dp_local_rank,                        // -1 = TP sharded across all tp_size_ GPUs; >=0 = single DP rank local full vocab
+        std::vector<std::vector<int32_t>>& out_accepted,
+        std::vector<std::vector<TokenLogprobInfo>>& out_logprobs,
+        const int32_t* hidden_row_indices = nullptr);
     void reset_general_ipc_state();
 
     // Active Mode 2 zero-save layer-sliced prefill state (hidden state stays in bulk pf_res0/1 + bulk_aux_cat!)

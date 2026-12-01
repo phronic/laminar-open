@@ -64,10 +64,11 @@ struct LaminarConfig {
     bool lam_write_on_miss = true;        // Automatically save `.lam` files on cache miss when lam_cache_dir is set
     std::string host = "0.0.0.0";
     int port = 8080;
-    int http_threads = 16;
+    int http_threads = 64;                // Bounded HTTP connection worker pool size (default 64)
+    int max_waiting_requests = 1024;      // Queue backpressure limit (0 = unlimited; excess -> HTTP 503 + Retry-After)
+    int default_request_timeout_ms = 0;   // Default per-request deadline in ms (0 = unlimited)
     std::string api_key;
     double log_stats_interval_s = 10.0;   // Periodic Laminar engine telemetry log interval in seconds (<= 0 disables)
-
     /// Free-form key/value options consumed by individual model packages (e.g. `--model-opt key=value`
     /// or model-specific CLI flags forwarded into `model_options`). Keeps core `LaminarConfig` free of
     /// architecture-specific fields as new models are added.

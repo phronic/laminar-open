@@ -92,6 +92,9 @@ LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model
           cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
           model.state_transfer_backend()) {
     register_builtin_parsers();
+    ttft_hist_.init({5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000});
+    itl_hist_.init({1, 2, 5, 10, 20, 35, 50, 100, 250, 500, 1000, 5000});
+    e2e_hist_.init({25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000});
 }
 LaminarScheduler::~LaminarScheduler() { stop(); }
 
@@ -110,7 +113,7 @@ void LaminarScheduler::stop() {
     if (worker_.joinable()) worker_.join();
 }
 
-void LaminarScheduler::submit(std::shared_ptr<GenerationRequest> req) {
+bool LaminarScheduler::enqueue_request(std::shared_ptr<GenerationRequest> req, bool enforce_backpressure) {
     ActiveState st;
     st.req = req;
     if (req->parse_chat) {
@@ -128,31 +131,88 @@ void LaminarScheduler::submit(std::shared_ptr<GenerationRequest> req) {
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (enforce_backpressure && cfg_.max_waiting_requests > 0 &&
+            static_cast<int>(waiting_.size()) >= cfg_.max_waiting_requests) {
+            requests_rejected_503_ += 1;
+            return false;
+        }
         std::string rid = req->request_id;
+        const int prio = req->priority;
         active_.emplace(rid, std::move(st));
-        waiting_.push_back(std::move(rid));
+        if (prio == 0 || waiting_.empty()) {
+            waiting_.push_back(std::move(rid));
+        } else {
+            auto ins_it = waiting_.end();
+            for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+                auto ait = active_.find(*it);
+                int other_prio = (ait != active_.end()) ? ait->second.req->priority : 0;
+                if (prio > other_prio) {
+                    ins_it = it;
+                    break;
+                }
+            }
+            waiting_.insert(ins_it, std::move(rid));
+        }
         requests_total_ += 1;
     }
     cv_.notify_one();
+    return true;
 }
 
-void LaminarScheduler::abort(const std::string& request_id) {
+void LaminarScheduler::submit(std::shared_ptr<GenerationRequest> req) {
+    (void)enqueue_request(std::move(req), /*enforce_backpressure=*/false);
+}
+
+bool LaminarScheduler::try_submit(std::shared_ptr<GenerationRequest> req) {
+    return enqueue_request(std::move(req), /*enforce_backpressure=*/true);
+}
+
+bool LaminarScheduler::abort(const std::string& request_id) {
+    bool found = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = active_.find(request_id);
-        if (it != active_.end()) it->second.req->aborted.store(true);
+        if (it != active_.end()) {
+            it->second.req->aborted.store(true);
+            found = true;
+        }
     }
-    cv_.notify_one();
+    if (found) cv_.notify_one();
+    return found;
+}
+
+int LaminarScheduler::flush_cache() {
+    return kv_.clear_prefix_cache();
+}
+
+void LaminarScheduler::drain(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (waiting_.empty() && prefilling_.empty() && decoding_.empty()) return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 
 void LaminarScheduler::admit_waiting() {
     std::lock_guard<std::mutex> lk(mu_);
-    // Reap any aborted waiting requests immediately even when at max_num_seqs capacity
+    const auto now = std::chrono::steady_clock::now();
     for (auto wit = waiting_.begin(); wit != waiting_.end(); ) {
         auto ait = active_.find(*wit);
-        if (ait == active_.end() || ait->second.req->aborted.load()) {
+        bool expired = false;
+        if (ait != active_.end()) {
+            int tmo = ait->second.req->timeout_ms > 0 ? ait->second.req->timeout_ms : cfg_.default_request_timeout_ms;
+            if (tmo > 0) {
+                double elapsed_ms = std::chrono::duration<double, std::milli>(now - ait->second.req->created_at).count();
+                if (elapsed_ms >= static_cast<double>(tmo)) expired = true;
+            }
+        }
+        if (ait == active_.end() || ait->second.req->aborted.load() || expired) {
             std::string dead = *wit;
             wit = waiting_.erase(wit);
+            if (expired) requests_timed_out_ += 1;
             if (ait != active_.end()) finalize_request_locked(dead, FinishReason::Aborted);
         } else {
             ++wit;
@@ -189,9 +249,9 @@ void LaminarScheduler::admit_waiting() {
         if (kv_.available_slots() < need_slots) break;
 
         waiting_.pop_front();
-        bool allow_cache = req.multimodal.empty();
-        // Furnace-modeled non-blocking hybrid admission: kicks off layer-wise Host->GPU KV & State H2D!
-        RequestCacheAllocation alloc = kv_.allocate_hybrid_for_request(rid, req.prompt_token_ids, 16, allow_cache);
+        bool allow_cache = req.multimodal.empty() && !req.disable_prefix_cache;
+        RequestCacheAllocation alloc = kv_.allocate_hybrid_for_request(
+            rid, req.prompt_token_ids, 16, allow_cache, req.cache_salt);
         req.kv_slot_ids = std::move(alloc.kv_slots);
         req.cached_prefix_len = alloc.cached_prefix_len;
         req.gpu_cached_prefix_len = alloc.gpu_cached_prefix_len;
@@ -244,23 +304,31 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
         kv_.wait_allocation_ready(st.cache_alloc);
         st.cache_restore_pending = false;
     }
-    if (reason != FinishReason::Aborted && req.multimodal.empty()) {
+    if (reason != FinishReason::Aborted && req.multimodal.empty() && !req.disable_prefix_cache) {
         model_.on_request_finished(req);
         std::vector<int32_t> committed = req.prompt_token_ids;
         committed.insert(committed.end(), req.output_token_ids.begin(), req.output_token_ids.end());
-        kv_.release_request(rid, &committed, true);
+        kv_.release_request(rid, &committed, true, req.cache_salt);
     } else {
-        kv_.release_request(rid, nullptr, false);
+        kv_.release_request(rid, nullptr, false, req.cache_salt);
     }
     if (reason == FinishReason::Aborted) requests_aborted_ += 1;
     else requests_completed_ += 1;
 
+    const auto now = std::chrono::steady_clock::now();
+    const double e2e_ms = std::chrono::duration<double, std::milli>(now - req.created_at).count();
+    if (reason != FinishReason::Aborted) {
+        e2e_hist_.observe(e2e_ms);
+    }
+
     final_delta.finish_reason = out_reason;
     final_delta.prompt_tokens = req.prompt_len();
     final_delta.completion_tokens = static_cast<int>(req.output_token_ids.size());
+    final_delta.reasoning_tokens = st.reasoning_tokens;
     final_delta.cached_tokens = req.cached_prefix_len;
     final_delta.accepted_spec_tokens = req.spec_accepted_total;
     final_delta.spec_steps = req.spec_steps_total;
+    final_delta.e2e_ms = e2e_ms;
     if (req.first_token_at) {
         final_delta.ttft_ms = std::chrono::duration<double, std::milli>(*req.first_token_at - req.created_at).count();
     }
@@ -382,18 +450,37 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     } else {
         delta.text = std::move(raw_delta);
     }
+    int req_reasoning_toks = 0;
     {
+        const auto now_tok = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lk(mu_);
         auto it = active_.find(rid);
         if (it != active_.end()) {
             it->second.emitted_text_len = safe_end;
             if (got_tools) it->second.seen_tool_calls = true;
+            if (!delta.reasoning_content.empty() && delta.text.empty() && delta.tool_calls.empty()) {
+                it->second.reasoning_tokens += static_cast<int>(accepted.size());
+            }
+            req_reasoning_toks = it->second.reasoning_tokens;
+            if (!accepted.empty()) {
+                if (!it->second.has_last_token_at) {
+                    double ttft = std::chrono::duration<double, std::milli>(now_tok - req.created_at).count();
+                    ttft_hist_.observe(ttft);
+                    it->second.has_last_token_at = true;
+                } else {
+                    double step_gap = std::chrono::duration<double, std::milli>(now_tok - it->second.last_token_at).count();
+                    double per_tok_itl = step_gap / static_cast<double>(std::max<size_t>(1, accepted.size()));
+                    itl_hist_.observe(per_tok_itl);
+                }
+                it->second.last_token_at = now_tok;
+            }
         }
     }
 
     if (!accepted.empty() || !delta.text.empty() || !delta.reasoning_content.empty() || !delta.tool_calls.empty()) {
         delta.prompt_tokens = req.prompt_len();
         delta.completion_tokens = static_cast<int>(req.output_token_ids.size());
+        delta.reasoning_tokens = req_reasoning_toks;
         delta.cached_tokens = req.cached_prefix_len;
         delta.accepted_spec_tokens = req.spec_accepted_total;
         delta.spec_steps = req.spec_steps_total;
@@ -403,7 +490,6 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         }
         if (req.on_delta) req.on_delta(delta, false);
     }
-
     if (finish != FinishReason::None) {
         std::lock_guard<std::mutex> lk(mu_);
         finalize_request_locked(rid, finish);
@@ -418,13 +504,27 @@ bool LaminarScheduler::step_once() {
     bool has_decode = false, has_prefill = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        const auto now_chk = std::chrono::steady_clock::now();
+        auto is_timed_out = [&](const GenerationRequest& r) {
+            int tmo = r.timeout_ms > 0 ? r.timeout_ms : cfg_.default_request_timeout_ms;
+            if (tmo <= 0) return false;
+            return std::chrono::duration<double, std::milli>(now_chk - r.created_at).count() >= static_cast<double>(tmo);
+        };
         for (auto rid : std::vector<std::string>(decoding_.begin(), decoding_.end())) {
             auto it = active_.find(rid);
-            if (it == active_.end() || it->second.req->aborted.load()) finalize_request_locked(rid, FinishReason::Aborted);
+            if (it == active_.end()) continue;
+            if (it->second.req->aborted.load() || is_timed_out(*it->second.req)) {
+                if (!it->second.req->aborted.load()) requests_timed_out_ += 1;
+                finalize_request_locked(rid, FinishReason::Aborted);
+            }
         }
         for (auto rid : std::vector<std::string>(prefilling_.begin(), prefilling_.end())) {
             auto it = active_.find(rid);
-            if (it == active_.end() || it->second.req->aborted.load()) finalize_request_locked(rid, FinishReason::Aborted);
+            if (it == active_.end()) continue;
+            if (it->second.req->aborted.load() || is_timed_out(*it->second.req)) {
+                if (!it->second.req->aborted.load()) requests_timed_out_ += 1;
+                finalize_request_locked(rid, FinishReason::Aborted);
+            }
         }
         has_decode = !decoding_.empty();
         has_prefill = !prefilling_.empty();
@@ -1580,6 +1680,8 @@ Json LaminarScheduler::snapshot_metrics() const {
     j["requests_total"] = requests_total_;
     j["requests_completed"] = requests_completed_;
     j["requests_aborted"] = requests_aborted_;
+    j["requests_rejected_503"] = requests_rejected_503_;
+    j["requests_timed_out"] = requests_timed_out_;
     j["prompt_tokens_total"] = prompt_tokens_total_;
     j["cached_prompt_tokens_total"] = cached_prompt_tokens_total_;
     j["completion_tokens_total"] = completion_tokens_total_;
@@ -1608,8 +1710,25 @@ Json LaminarScheduler::snapshot_metrics() const {
                               ? static_cast<double>(spec_accepted_tokens_total_) / static_cast<double>(spec_steps_total_)
                               : 0.0;
     j["uptime_s"] = uptime;
+    auto hist_to_json = [](const LatencyHistogram& h) -> Json {
+        Json hj = Json::object();
+        Json b = Json::array();
+        Json c = Json::array();
+        for (int i = 0; i < LatencyHistogram::kNumBuckets; ++i) {
+            b.push_back(h.bounds_ms[i]);
+            c.push_back(static_cast<int64_t>(h.bucket_counts[i]));
+        }
+        c.push_back(static_cast<int64_t>(h.bucket_counts[LatencyHistogram::kNumBuckets]));
+        hj["bounds_ms"] = std::move(b);
+        hj["counts"] = std::move(c);
+        hj["sum_ms"] = h.sum_ms;
+        hj["count"] = static_cast<int64_t>(h.count);
+        return hj;
+    };
+    j["ttft_ms_hist"] = hist_to_json(ttft_hist_);
+    j["itl_ms_hist"] = hist_to_json(itl_hist_);
+    j["e2e_ms_hist"] = hist_to_json(e2e_hist_);
     j["kv_cache"] = std::move(kvj);
     return j;
 }
-
 }  // namespace laminar

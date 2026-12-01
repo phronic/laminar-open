@@ -522,6 +522,36 @@ void TandemStateCacheManager::check_events(bool blocking) {
     }
 }
 
+int TandemStateCacheManager::clear_cache() {
+    check_events(/*blocking=*/true);
+    std::lock_guard<std::mutex> lk(mu_);
+    int cleared = 0;
+    for (auto it = gpu_ckpts_.begin(); it != gpu_ckpts_.end(); ) {
+        if (it->second.pin_count == 0 && it->second.pending_d2h_ack == 0) {
+            gpu_lru_.erase(it->second.lru_it);
+            if (it->second.slot >= 0) free_gpu_slots_.push_back(it->second.slot);
+            it = gpu_ckpts_.erase(it);
+            ++cleared;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = cpu_ckpts_.begin(); it != cpu_ckpts_.end(); ) {
+        if (it->second.pin_count == 0) {
+            cpu_lru_.erase(it->second.lru_it);
+            if (it->second.pinned_buf && backend_) backend_->free_pinned(it->second.pinned_buf);
+            it = cpu_ckpts_.erase(it);
+            ++cleared;
+        } else {
+            ++it;
+        }
+    }
+    known_ckpt_lens_.clear();
+    for (const auto& [_, e] : gpu_ckpts_) known_ckpt_lens_.insert(e.prefix_len);
+    for (const auto& [_, e] : cpu_ckpts_) known_ckpt_lens_.insert(e.prefix_len);
+    return cleared;
+}
+
 StateCacheStats TandemStateCacheManager::stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     StateCacheStats s;
@@ -692,7 +722,21 @@ int PagedKVCacheManager::count_host_duplicates_rec(const RadixNode* node) const 
 
 int PagedKVCacheManager::num_cached_slots() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return count_evictable_rec(root_.get());
+    int total = count_evictable_rec(root_.get());
+    for (const auto& [_, sr] : salted_roots_) total += count_evictable_rec(sr.get());
+    return total;
+}
+
+PagedKVCacheManager::RadixNode* PagedKVCacheManager::get_salt_root_locked(
+    const std::string& cache_salt, bool create) {
+    if (cache_salt.empty()) return root_.get();
+    auto it = salted_roots_.find(cache_salt);
+    if (it != salted_roots_.end()) return it->second.get();
+    if (!create) return nullptr;
+    std::unique_ptr<RadixNode> nr(make_node());
+    RadixNode* raw = nr.get();
+    salted_roots_.emplace(cache_salt, std::move(nr));
+    return raw;
 }
 
 PagedKVCacheManager::RadixNode* PagedKVCacheManager::split_node(RadixNode* node, size_t split_at) {
@@ -780,11 +824,12 @@ PagedKVCacheManager::RadixNode* PagedKVCacheManager::split_node(RadixNode* node,
 PagedKVCacheManager::DualMatch PagedKVCacheManager::match_prefix_dual(
     const std::vector<int32_t>& token_ids,
     size_t max_match,
-    bool allow_host_tier) {
+    bool allow_host_tier,
+    RadixNode* start_root) {
     DualMatch dm;
     if (!enable_prefix_cache_ || max_match == 0) return dm;
 
-    RadixNode* node = root_.get();
+    RadixNode* node = start_root ? start_root : root_.get();
     size_t pos = 0;
     bool in_host_tail = false;
 
@@ -831,6 +876,9 @@ int PagedKVCacheManager::reclaim_host_duplicates(int needed) {
     std::vector<RadixNode*> dups;
     std::vector<RadixNode*> stack;
     for (auto& [_, c] : root_->children) stack.push_back(c.get());
+    for (auto& [_, sr] : salted_roots_) {
+        for (auto& [_, c] : sr->children) stack.push_back(c.get());
+    }
     while (!stack.empty()) {
         RadixNode* n = stack.back();
         stack.pop_back();
@@ -881,6 +929,9 @@ int PagedKVCacheManager::evict_host_lru(int needed) {
         RadixNode* best_hleaf = nullptr;
         std::vector<RadixNode*> stack;
         for (auto& [_, c] : root_->children) stack.push_back(c.get());
+        for (auto& [_, sr] : salted_roots_) {
+            for (auto& [_, c] : sr->children) stack.push_back(c.get());
+        }
         while (!stack.empty()) {
             RadixNode* n = stack.back();
             stack.pop_back();
@@ -1093,7 +1144,7 @@ void PagedKVCacheManager::delete_unbacked_leaf_and_prune(RadixNode* node, int& f
     node->children.clear();
 
     RadixNode* cur = node;
-    while (cur && cur != root_.get() && cur->children.empty() &&
+    while (cur && cur->parent != nullptr && cur->children.empty() &&
            !cur->has_device() && !cur->has_host() &&
            cur->device_lock_ref == 0 && cur->host_lock_ref == 0) {
         RadixNode* par = cur->parent;
@@ -1113,6 +1164,9 @@ int PagedKVCacheManager::evict_device_lru(int needed) {
         RadixNode* best_dleaf = nullptr;
         std::vector<RadixNode*> stack;
         for (auto& [_, c] : root_->children) stack.push_back(c.get());
+        for (auto& [_, sr] : salted_roots_) {
+            for (auto& [_, c] : sr->children) stack.push_back(c.get());
+        }
         while (!stack.empty()) {
             RadixNode* n = stack.back();
             stack.pop_back();
@@ -1181,7 +1235,8 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
     const std::string& request_id,
     const std::vector<int32_t>& prompt_token_ids,
     int reserve_extra,
-    bool allow_prefix_cache) {
+    bool allow_prefix_cache,
+    const std::string& cache_salt) {
     RequestCacheAllocation alloc;
     const size_t prompt_len = prompt_token_ids.size();
     const size_t max_match = (prompt_len > 1) ? (prompt_len - 1) : 0;
@@ -1194,12 +1249,12 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
         writing_check_locked(/*blocking=*/false);
         loading_check_locked(/*blocking=*/false);
 
+        RadixNode* salt_root = get_salt_root_locked(cache_salt, /*create=*/false);
         DualMatch dm;
-        if (allow_prefix_cache && enable_prefix_cache_ && max_match > 0) {
+        if (allow_prefix_cache && enable_prefix_cache_ && max_match > 0 && salt_root != nullptr) {
             prefix_queries_tokens_ += static_cast<int64_t>(max_match);
-            dm = match_prefix_dual(prompt_token_ids, max_match, /*allow_host_tier=*/true);
+            dm = match_prefix_dual(prompt_token_ids, max_match, /*allow_host_tier=*/true, salt_root);
         }
-
         // Tandem State alignment:
         // - For true recurrent/SSM models (`has_recurrent_state && !swa_ring_decoupled`), clamp matched
         //   prefix strictly to deepest cached Markov state checkpoint `P_joint <= dm.total_matched_tokens`.
@@ -1232,11 +1287,10 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
 
         // Re-walk if state alignment shortened the matched prefix so node splits & locks are exact
         if (target_joint_len < dm.total_matched_tokens) {
-            dm = (target_joint_len > 0)
-                     ? match_prefix_dual(prompt_token_ids, static_cast<size_t>(target_joint_len), true)
+            dm = (target_joint_len > 0 && salt_root != nullptr)
+                     ? match_prefix_dual(prompt_token_ids, static_cast<size_t>(target_joint_len), true, salt_root)
                      : DualMatch{};
         }
-
         // Pin matched device-resident nodes first so GPU eviction during load-back cannot evict them!
         std::vector<RadixNode*> host_only_nodes;
         int host_tokens_to_load = 0;
@@ -1406,8 +1460,9 @@ std::pair<std::vector<int32_t>, int> PagedKVCacheManager::allocate_for_request(
     const std::string& request_id,
     const std::vector<int32_t>& prompt_token_ids,
     int reserve_extra,
-    bool allow_prefix_cache) {
-    auto alloc = allocate_hybrid_for_request(request_id, prompt_token_ids, reserve_extra, allow_prefix_cache);
+    bool allow_prefix_cache,
+    const std::string& cache_salt) {
+    auto alloc = allocate_hybrid_for_request(request_id, prompt_token_ids, reserve_extra, allow_prefix_cache, cache_salt);
     wait_allocation_ready(alloc);
     return {std::move(alloc.kv_slots), alloc.cached_prefix_len};
 }
@@ -1467,7 +1522,7 @@ bool PagedKVCacheManager::checkpoint_request_state(
 }
 
 PagedKVCacheManager::RadixNode* PagedKVCacheManager::insert_radix(
-    const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots, size_t count) {
+    const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots, size_t count, RadixNode* start_root) {
     if (!enable_prefix_cache_ || count == 0) return nullptr;
 
     // Pure-SWA models with trimmed/null slots cannot cache positions whose KV slot was reclaimed (0)
@@ -1480,9 +1535,8 @@ PagedKVCacheManager::RadixNode* PagedKVCacheManager::insert_radix(
     }
     if (valid_count == 0) return nullptr;
 
-    RadixNode* node = root_.get();
+    RadixNode* node = start_root ? start_root : root_.get();
     size_t pos = 0;
-
     while (pos < valid_count) {
         int32_t tok = tokens[pos];
         auto it = node->children.find(tok);
@@ -1527,7 +1581,8 @@ PagedKVCacheManager::RadixNode* PagedKVCacheManager::insert_radix(
 void PagedKVCacheManager::release_request(
     const std::string& request_id,
     const std::vector<int32_t>* committed_token_ids,
-    bool cache_prefix) {
+    bool cache_prefix,
+    const std::string& cache_salt) {
     if (state_mgr_ && state_mgr_->enabled()) {
         state_mgr_->release_request(request_id, committed_token_ids, cache_prefix);
     }
@@ -1562,7 +1617,8 @@ void PagedKVCacheManager::release_request(
             size_t aligned = (keep / static_cast<size_t>(spec_.page_size)) * static_cast<size_t>(spec_.page_size);
             if (aligned > 0) keep = aligned;
         }
-        RadixNode* leaf = insert_radix(*committed_token_ids, slots, keep);
+        RadixNode* salt_root = get_salt_root_locked(cache_salt, /*create=*/true);
+        RadixNode* leaf = insert_radix(*committed_token_ids, slots, keep, salt_root);
         if (leaf) {
             // Furnace `BackupKV` write-through / write-through-selective trigger!
             maybe_trigger_backup_chain(leaf);
@@ -1596,6 +1652,53 @@ void PagedKVCacheManager::flush_async_offloads() {
     }
 }
 
+int PagedKVCacheManager::clear_prefix_cache() {
+    int freed_gpu = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        writing_check_locked(/*blocking=*/true);
+        loading_check_locked(/*blocking=*/true);
+
+        auto evict_tree = [&](RadixNode* r) {
+            bool progress = true;
+            while (progress) {
+                progress = false;
+                std::vector<RadixNode*> leaves;
+                std::vector<RadixNode*> stack;
+                for (auto& [_, c] : r->children) stack.push_back(c.get());
+                while (!stack.empty()) {
+                    RadixNode* n = stack.back();
+                    stack.pop_back();
+                    if (n->children.empty() && n->device_lock_ref == 0 && n->host_lock_ref == 0 &&
+                        n->write_through_pending_id == 0 && n->load_back_pending_id == 0) {
+                        leaves.push_back(n);
+                    } else {
+                        for (auto& [_, c] : n->children) stack.push_back(c.get());
+                    }
+                }
+                for (RadixNode* leaf : leaves) {
+                    if (leaf->has_host() && host_alloc_) {
+                        host_alloc_->free(leaf->host_slots);
+                        leaf->host_slots.clear();
+                    }
+                    delete_unbacked_leaf_and_prune(leaf, freed_gpu);
+                    progress = true;
+                }
+            }
+        };
+        evict_tree(root_.get());
+        for (auto it = salted_roots_.begin(); it != salted_roots_.end(); ) {
+            evict_tree(it->second.get());
+            if (it->second->children.empty()) it = salted_roots_.erase(it);
+            else ++it;
+        }
+    }
+    if (state_mgr_) {
+        (void)state_mgr_->clear_cache();
+    }
+    return freed_gpu;
+}
+
 KVCacheStats PagedKVCacheManager::stats() const {
     KVCacheStats st;
     {
@@ -1604,6 +1707,9 @@ KVCacheStats PagedKVCacheManager::stats() const {
         st.free_slots = static_cast<int>(free_.size());
         st.active_slots = static_cast<int>(slot_refcount_.size());
         st.cached_evictable_slots = count_evictable_rec(root_.get());
+        for (const auto& [_, sr] : salted_roots_) {
+            st.cached_evictable_slots += count_evictable_rec(sr.get());
+        }
         st.swa_reclaimed_slots = static_cast<int>(swa_reclaimed_slots_);
         st.swa_ring_decoupled = spec_.swa_ring_decoupled;
         st.swa_ring_stride = spec_.swa_ring_decoupled ? spec_.swa_ring_stride : 0;

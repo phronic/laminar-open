@@ -3656,6 +3656,554 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
     std::printf("  [PASS] test_structured_outputs_logprobs_n_and_anti_poisoning (all OpenAI/guided endpoints, streaming+non-stream, 20x HTTP 400 checks, tools none/auto/req/spec, n>1, logprobs, echo, continue_final, reasoning_effort, anti-poisoning)\n");
 }
 
+void test_gpu_logit_transforms_parity() {
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) {
+        std::printf("  [SKIP] test_gpu_logit_transforms_parity (no HIP device visible)\n");
+        return;
+    }
+    (void)hipSetDevice(0);
+    hipStream_t stream = nullptr;
+    assert(hipStreamCreate(&stream) == hipSuccess);
+
+    // Simulate 4 TP shards covering V = 1024 (shard_rows = 256) and M = 6 rows with every combination:
+    // row 0: XGrammar bitmask + repetition_penalty + presence_penalty + frequency_penalty + logit_bias + min_tokens EOS
+    // row 1: bitmask only (single allowed token across shards)
+    // row 2: negative & positive logits with repetition_penalty > 1.0 (verifies sign-aware multiply vs divide!)
+    // row 3: no transforms (baseline LSE & top-k exactness)
+    // row 4: sparse logit_bias + EOS suppress (-inf)
+    // row 5: stochastic temp=0.7 with penalties + bitmask + draft probe + exact logprobs
+    const int V = 1024;
+    const int TP = 4;
+    const int S = V / TP;
+    const int M = 6;
+    const int bm_stride = (V + 31) / 32;
+
+    std::vector<float> h_logits_orig(static_cast<size_t>(M * V));
+    for (int m = 0; m < M; ++m) {
+        for (int v = 0; v < V; ++v) {
+            // Deterministic pseudo-random spread in [-8.0, +8.0]
+            uint32_t h = static_cast<uint32_t>((m + 1) * 2654435761u ^ (v + 17) * 2246822519u);
+            float u = static_cast<float>(h & 0xFFFFu) / 65535.0f;
+            h_logits_orig[static_cast<size_t>(m * V + v)] = (u * 16.0f) - 8.0f;
+        }
+    }
+    // Plant clear peaks across different shards
+    h_logits_orig[0 * V + 777] = 11.5f;   // shard 3, will be masked out by bitmask!
+    h_logits_orig[0 * V + 311] = 10.2f;   // shard 1, allowed, penalized (repeated 3x)
+    h_logits_orig[0 * V + 520] = 9.4f;    // shard 2, allowed, boosted +2.5 by logit_bias -> becomes #1!
+    h_logits_orig[1 * V + 900] = -3.0f;   // shard 3, ONLY allowed token for row 1!
+    h_logits_orig[2 * V + 10] = 15.0f;    // positive -> divided by rep=1.5 -> 10.0
+    h_logits_orig[2 * V + 11] = -2.0f;    // negative -> multiplied by rep=1.5 -> -3.0
+    h_logits_orig[2 * V + 12] = 11.0f;    // unpenalized -> becomes #1 (beats 10.0 and random [-8, 8])!
+    h_logits_orig[4 * V + 2] = 20.0f;     // EOS token 2 suppressed via -inf bias (min_tokens)
+    h_logits_orig[4 * V + 600] = 8.0f;    // boosted +3.0 -> becomes #1
+
+    // Build bitmasks (2 mask rows: mask 0 for row 0 & 5, mask 1 for row 1)
+    std::vector<int32_t> h_bitmasks(static_cast<size_t>(2 * bm_stride), 0);
+    for (int v = 0; v < V; ++v) {
+        if (v == 311 || v == 520 || v == 12 || v == 42 || (v >= 100 && v < 140) || v == 888) {
+            h_bitmasks[0 * bm_stride + (v >> 5)] |= (1 << (v & 31));
+        }
+    }
+    h_bitmasks[1 * bm_stride + (900 >> 5)] |= (1 << (900 & 31));
+
+    // Sparse penalties & biases
+    std::vector<int32_t> h_pen_ids, h_pen_cnts, h_bias_ids;
+    std::vector<float> h_bias_vals;
+    std::vector<gpu::GpuLogitRowTransform> h_rows(static_cast<size_t>(M));
+    std::vector<SamplingParams> sps(static_cast<size_t>(M));
+    std::vector<std::vector<int32_t>> pasts(static_cast<size_t>(M));
+    std::vector<float> inv_temps(static_cast<size_t>(M), 1.0f);
+    std::vector<int32_t> draft_toks = {311, 900, 10, 50, 600, 520};
+
+    // Row 0
+    sps[0].repetition_penalty = 1.25f;
+    sps[0].presence_penalty = 0.6f;
+    sps[0].frequency_penalty = 0.4f;
+    sps[0].logit_bias = {{520, 2.5f}, {42, -1.5f}};
+    sps[0].min_tokens = 3;
+    pasts[0] = {311, 311, 311, 100, 888};
+    // Row 1
+    sps[1].temperature = 0.0f;
+    // Row 2
+    sps[2].repetition_penalty = 1.5f;
+    pasts[2] = {10, 11};
+    // Row 3: plain
+    // Row 4: bias + min_tokens EOS suppress on token 2
+    sps[4].logit_bias = {{600, 3.0f}};
+    sps[4].min_tokens = 2;
+    // Row 5: temp=0.7 + bitmask + penalties
+    sps[5].temperature = 0.7f;
+    sps[5].repetition_penalty = 1.15f;
+    sps[5].frequency_penalty = 0.3f;
+    pasts[5] = {520, 311, 311};
+    inv_temps[5] = 1.0f / 0.7f;
+
+    const std::unordered_set<int32_t> eos_set = {2};
+    for (int m = 0; m < M; ++m) {
+        gpu::GpuLogitRowTransform tr{};
+        tr.rep_penalty = sps[static_cast<size_t>(m)].repetition_penalty;
+        tr.pres_penalty = sps[static_cast<size_t>(m)].presence_penalty;
+        tr.freq_penalty = sps[static_cast<size_t>(m)].frequency_penalty;
+        tr.bitmask_row = (m == 0 || m == 5) ? 0 : (m == 1 ? 1 : -1);
+        tr.pen_offset = static_cast<int32_t>(h_pen_ids.size());
+        std::unordered_map<int32_t, int32_t> cnts;
+        for (int32_t t : pasts[static_cast<size_t>(m)]) cnts[t] += 1;
+        for (const auto& [tid, c] : cnts) {
+            h_pen_ids.push_back(tid);
+            h_pen_cnts.push_back(c);
+        }
+        tr.pen_count = static_cast<int32_t>(h_pen_ids.size()) - tr.pen_offset;
+        tr.bias_offset = static_cast<int32_t>(h_bias_ids.size());
+        for (const auto& [tid, bv] : sps[static_cast<size_t>(m)].logit_bias) {
+            h_bias_ids.push_back(tid);
+            h_bias_vals.push_back(bv);
+        }
+        if (sps[static_cast<size_t>(m)].min_tokens > 0) {
+            for (int32_t eid : eos_set) {
+                h_bias_ids.push_back(eid);
+                h_bias_vals.push_back(-std::numeric_limits<float>::infinity());
+            }
+        }
+        tr.bias_count = static_cast<int32_t>(h_bias_ids.size()) - tr.bias_offset;
+        h_rows[static_cast<size_t>(m)] = tr;
+    }
+
+    // Run GPU kernel per simulated TP shard and merge top-64 + LSE exactly like MiMoV2ModelPackage::sample_rows_gpu_zero_d2h!
+    float *d_shard = nullptr, *d_bias_vals = nullptr, *d_inv_t = nullptr, *d_out_vals = nullptr, *d_out_stats = nullptr;
+    int32_t *d_bm = nullptr, *d_pen_ids = nullptr, *d_pen_cnts = nullptr, *d_bias_ids = nullptr, *d_draft = nullptr, *d_out_ids = nullptr;
+    gpu::GpuLogitRowTransform* d_rows = nullptr;
+    assert(hipMalloc(&d_shard, static_cast<size_t>(M * S) * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_rows, static_cast<size_t>(M) * sizeof(gpu::GpuLogitRowTransform)) == hipSuccess);
+    assert(hipMalloc(&d_bm, h_bitmasks.size() * sizeof(int32_t)) == hipSuccess);
+    assert(hipMalloc(&d_pen_ids, h_pen_ids.size() * sizeof(int32_t)) == hipSuccess);
+    assert(hipMalloc(&d_pen_cnts, h_pen_cnts.size() * sizeof(int32_t)) == hipSuccess);
+    assert(hipMalloc(&d_bias_ids, h_bias_ids.size() * sizeof(int32_t)) == hipSuccess);
+    assert(hipMalloc(&d_bias_vals, h_bias_vals.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_inv_t, static_cast<size_t>(M) * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_draft, static_cast<size_t>(M) * sizeof(int32_t)) == hipSuccess);
+    assert(hipMalloc(&d_out_vals, static_cast<size_t>(M * 64) * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_out_ids, static_cast<size_t>(M * 64) * sizeof(int32_t)) == hipSuccess);
+    assert(hipMalloc(&d_out_stats, static_cast<size_t>(M * 4) * sizeof(float)) == hipSuccess);
+
+    assert(hipMemcpyAsync(d_rows, h_rows.data(), h_rows.size() * sizeof(gpu::GpuLogitRowTransform), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_bm, h_bitmasks.data(), h_bitmasks.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_pen_ids, h_pen_ids.data(), h_pen_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_pen_cnts, h_pen_cnts.data(), h_pen_cnts.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_bias_ids, h_bias_ids.data(), h_bias_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_bias_vals, h_bias_vals.data(), h_bias_vals.size() * sizeof(float), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_inv_t, inv_temps.data(), static_cast<size_t>(M) * sizeof(float), hipMemcpyHostToDevice, stream) == hipSuccess);
+    assert(hipMemcpyAsync(d_draft, draft_toks.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, stream) == hipSuccess);
+
+    std::vector<std::vector<float>> sh_vals(TP, std::vector<float>(static_cast<size_t>(M * 64)));
+    std::vector<std::vector<int32_t>> sh_ids(TP, std::vector<int32_t>(static_cast<size_t>(M * 64)));
+    std::vector<std::vector<float>> sh_stats(TP, std::vector<float>(static_cast<size_t>(M * 4)));
+    std::vector<float> h_shard_tmp(static_cast<size_t>(M * S));
+
+    for (int r = 0; r < TP; ++r) {
+        for (int m = 0; m < M; ++m) {
+            std::memcpy(h_shard_tmp.data() + static_cast<size_t>(m * S),
+                        h_logits_orig.data() + static_cast<size_t>(m * V + r * S),
+                        static_cast<size_t>(S) * sizeof(float));
+        }
+        assert(hipMemcpyAsync(d_shard, h_shard_tmp.data(), h_shard_tmp.size() * sizeof(float), hipMemcpyHostToDevice, stream) == hipSuccess);
+        gpu::apply_logit_transforms_f32(
+            d_shard, d_rows, d_bm, bm_stride, d_pen_ids, d_pen_cnts, d_bias_ids, d_bias_vals,
+            r * S, S, M, stream);
+        gpu::shard_topk64_lse_f32(
+            d_shard, d_inv_t, d_draft, r * S, S, M, d_out_vals, d_out_ids, d_out_stats, stream);
+        assert(hipMemcpyAsync(sh_vals[r].data(), d_out_vals, static_cast<size_t>(M * 64) * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess);
+        assert(hipMemcpyAsync(sh_ids[r].data(), d_out_ids, static_cast<size_t>(M * 64) * sizeof(int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess);
+        assert(hipMemcpyAsync(sh_stats[r].data(), d_out_stats, static_cast<size_t>(M * 4) * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess);
+        assert(hipStreamSynchronize(stream) == hipSuccess);
+    }
+
+    // Compare every single row's merged top-1, top-5, exact LSE, exact logprobs, and draft logit against CPU reference!
+    for (int m = 0; m < M; ++m) {
+        std::vector<float> ref(h_logits_orig.begin() + m * V, h_logits_orig.begin() + (m + 1) * V);
+        const auto& spm = sps[static_cast<size_t>(m)];
+        std::unordered_map<int32_t, int> pcnt;
+        for (int32_t t : pasts[static_cast<size_t>(m)]) pcnt[t] += 1;
+        for (const auto& [tid, cnt] : pcnt) {
+            if (tid < 0 || tid >= V) continue;
+            float& x = ref[static_cast<size_t>(tid)];
+            if (spm.repetition_penalty != 1.0f) x = (x > 0.0f) ? (x / spm.repetition_penalty) : (x * spm.repetition_penalty);
+            if (spm.presence_penalty != 0.0f) x -= spm.presence_penalty;
+            if (spm.frequency_penalty != 0.0f) x -= spm.frequency_penalty * static_cast<float>(cnt);
+        }
+        for (const auto& [tid, bv] : spm.logit_bias) {
+            if (tid >= 0 && tid < V) ref[static_cast<size_t>(tid)] += bv;
+        }
+        if (spm.min_tokens > 0) {
+            for (int32_t eid : eos_set) ref[static_cast<size_t>(eid)] = -std::numeric_limits<float>::infinity();
+        }
+        if (h_rows[static_cast<size_t>(m)].bitmask_row >= 0) {
+            const int32_t* bm = h_bitmasks.data() + h_rows[static_cast<size_t>(m)].bitmask_row * bm_stride;
+            for (int v = 0; v < V; ++v) {
+                if (((bm[v >> 5] >> (v & 31)) & 1) == 0) ref[static_cast<size_t>(v)] = -std::numeric_limits<float>::infinity();
+            }
+        }
+        // CPU scaled LSE and sorted top-5
+        const float inv_t = inv_temps[static_cast<size_t>(m)];
+        float ref_max = -1e30f;
+        for (int v = 0; v < V; ++v) {
+            if (std::isfinite(ref[static_cast<size_t>(v)])) ref_max = std::max(ref_max, ref[static_cast<size_t>(v)] * inv_t);
+        }
+        double ref_sum = 0.0;
+        for (int v = 0; v < V; ++v) {
+            if (std::isfinite(ref[static_cast<size_t>(v)])) {
+                ref_sum += std::exp(static_cast<double>(ref[static_cast<size_t>(v)] * inv_t - ref_max));
+            }
+        }
+        const double ref_lse = static_cast<double>(ref_max) + std::log(std::max(ref_sum, 1e-30));
+
+        std::vector<std::pair<float, int32_t>> ref_pairs;
+        for (int v = 0; v < V; ++v) {
+            if (std::isfinite(ref[static_cast<size_t>(v)])) ref_pairs.push_back({ref[static_cast<size_t>(v)] * inv_t, v});
+        }
+        std::sort(ref_pairs.begin(), ref_pairs.end(), [](auto& a, auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+
+        // Merge GPU shards
+        float g_max = -1e30f;
+        float g_draft = -1e30f;
+        for (int r = 0; r < TP; ++r) {
+            g_max = std::max(g_max, sh_stats[r][static_cast<size_t>(m * 4 + 0)]);
+            if (sh_stats[r][static_cast<size_t>(m * 4 + 3)] > 0.5f) {
+                g_draft = sh_stats[r][static_cast<size_t>(m * 4 + 2)];
+            }
+        }
+        double g_sum = 0.0;
+        for (int r = 0; r < TP; ++r) {
+            float sm = sh_stats[r][static_cast<size_t>(m * 4 + 0)];
+            float ss = sh_stats[r][static_cast<size_t>(m * 4 + 1)];
+            if (ss > 0.0f && sm > -1e29f) g_sum += static_cast<double>(ss) * std::exp(static_cast<double>(sm - g_max));
+        }
+        const double g_lse = static_cast<double>(g_max) + std::log(std::max(g_sum, 1e-30));
+
+        std::vector<std::pair<float, int32_t>> gpu_pairs;
+        for (int r = 0; r < TP; ++r) {
+            for (int k = 0; k < 64; ++k) {
+                int32_t tid = sh_ids[r][static_cast<size_t>(m * 64 + k)];
+                float val = sh_vals[r][static_cast<size_t>(m * 64 + k)];
+                if (tid >= 0 && val > -1e29f) gpu_pairs.push_back({val, tid});
+            }
+        }
+        std::sort(gpu_pairs.begin(), gpu_pairs.end(), [](auto& a, auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+
+        assert(!gpu_pairs.empty() && !ref_pairs.empty());
+        assert(gpu_pairs[0].second == ref_pairs[0].second);
+        assert(std::abs(g_lse - ref_lse) < 1e-3);
+        int check_k = std::min<int>(5, static_cast<int>(std::min(gpu_pairs.size(), ref_pairs.size())));
+        for (int k = 0; k < check_k; ++k) {
+            assert(gpu_pairs[static_cast<size_t>(k)].second == ref_pairs[static_cast<size_t>(k)].second);
+            double gpu_lp = static_cast<double>(gpu_pairs[static_cast<size_t>(k)].first) - g_lse;
+            double ref_lp = static_cast<double>(ref_pairs[static_cast<size_t>(k)].first) - ref_lse;
+            assert(std::abs(gpu_lp - ref_lp) < 1e-3);
+        }
+        float ref_draft = ref[static_cast<size_t>(draft_toks[static_cast<size_t>(m)])] * inv_t;
+        if (std::isfinite(ref_draft)) {
+            assert(std::abs(g_draft - ref_draft) < 1e-4f);
+        }
+        // Explicit expected winners
+        if (m == 0) assert(gpu_pairs[0].second == 520);
+        if (m == 1) { assert(gpu_pairs.size() == 1 && gpu_pairs[0].second == 900); assert(std::abs(gpu_pairs[0].first - g_lse) < 1e-4); }
+        if (m == 2) assert(gpu_pairs[0].second == 12);
+        if (m == 4) assert(gpu_pairs[0].second == 600);
+    }
+
+    (void)hipFree(d_shard); (void)hipFree(d_rows); (void)hipFree(d_bm);
+    (void)hipFree(d_pen_ids); (void)hipFree(d_pen_cnts); (void)hipFree(d_bias_ids); (void)hipFree(d_bias_vals);
+    (void)hipFree(d_inv_t); (void)hipFree(d_draft); (void)hipFree(d_out_vals); (void)hipFree(d_out_ids); (void)hipFree(d_out_stats);
+    (void)hipStreamDestroy(stream);
+    std::printf("  [PASS] test_gpu_logit_transforms_parity (4-shard HIP apply_logit_transforms_f32 + shard_topk64_lse_f32 exact parity vs CPU ref for bitmask, rep/pres/freq penalties, logit_bias, min_tokens EOS, exact LSE & logprobs)\n");
+}
+
+void test_production_kv_scheduler_and_http_features() {
+    // 1. Unit test: cache_salt tenant isolation + clear_prefix_cache() (/flush_cache)
+    {
+        PagedKVCacheManager kv(512, true);
+        std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80};
+        auto a1 = kv.allocate_hybrid_for_request("tA-1", prompt, 4, true, "tenant-A");
+        assert(a1.cached_prefix_len == 0);
+        std::vector<int32_t> full = prompt;
+        full.push_back(90);
+        kv.release_request("tA-1", &full, true, "tenant-A");
+
+        // Same prompt under tenant-B MUST NOT hit tenant-A's KV cache!
+        auto b1 = kv.allocate_hybrid_for_request("tB-1", prompt, 4, true, "tenant-B");
+        assert(b1.cached_prefix_len == 0);
+        kv.release_request("tB-1", &full, true, "tenant-B");
+
+        // Same prompt under unsalted default MUST NOT hit tenant-A or tenant-B!
+        auto d1 = kv.allocate_hybrid_for_request("def-1", prompt, 4, true, "");
+        assert(d1.cached_prefix_len == 0);
+        kv.release_request("def-1", nullptr, false, "");
+
+        // Same prompt under tenant-A MUST hit tenant-A's cached prefix!
+        auto a2 = kv.allocate_hybrid_for_request("tA-2", prompt, 4, true, "tenant-A");
+        assert(a2.cached_prefix_len == static_cast<int>(prompt.size()) - 1);
+        kv.release_request("tA-2", &full, true, "tenant-A");
+
+        // clear_prefix_cache() flushes BOTH default and salted roots!
+        assert(kv.num_cached_slots() > 0);
+        int flushed = kv.clear_prefix_cache();
+        assert(flushed > 0);
+        assert(kv.num_cached_slots() == 0);
+        auto a3 = kv.allocate_hybrid_for_request("tA-3", prompt, 4, true, "tenant-A");
+        assert(a3.cached_prefix_len == 0);
+        kv.release_request("tA-3", nullptr, false, "tenant-A");
+    }
+
+    // 2. Unit test: Scheduler priority ordering + max_waiting_requests backpressure (try_submit -> false) + timeout_ms
+    {
+        class SlowMockModel final : public ModelPackage {
+        public:
+            std::mutex mu_;
+            std::vector<std::string> admit_order_;
+            std::atomic<bool> block_{false};
+            std::atomic<int> mm_prefill_seen_{0};
+            std::string model_type() const override { return "slow-mock"; }
+            std::string hf_architecture() const override { return "SlowMockForCausalLM"; }
+            int vocab_size() const override { return 32; }
+            const std::unordered_set<int32_t>& eos_token_ids() const override {
+                static std::unordered_set<int32_t> s = {2};
+                return s;
+            }
+            int num_layers() const override { return 1; }
+            int hidden_size() const override { return 16; }
+            int max_position_embeddings() const override { return 128; }
+            ModelTopologySpec topology_spec() const override { return ModelTopologySpec{}; }
+            EngineCapabilities capabilities() const override { return EngineCapabilities{}; }
+            ModelCacheSpec cache_spec() const override { return ModelCacheSpec{}; }
+            std::string default_reasoning_parser() const override { return "none"; }
+            std::string default_tool_call_parser() const override { return "none"; }
+            void load() override {}
+            std::vector<int32_t> encode_text(std::string_view t) const override {
+                std::vector<int32_t> ids;
+                for (char c : t) ids.push_back(3 + (static_cast<unsigned char>(c) % 20));
+                if (ids.empty()) ids.push_back(3);
+                return ids;
+            }
+            std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+                return std::string(ids.size(), 'x');
+            }
+            PreparedInputs prepare_chat_inputs(const Json& msgs, const Json&, bool, bool) const override {
+                PreparedInputs p;
+                p.prompt_token_ids = {4, 5, 6};
+                if (msgs.dump().find("img") != std::string::npos) {
+                    PreprocessedVisual vis;
+                    vis.grid_t = 1; vis.grid_h = 2; vis.grid_w = 2;
+                    p.multimodal.images.push_back(std::move(vis));
+                }
+                return p;
+            }
+            StepOutput prefill_chunk(GenerationRequest& req, int, int, bool, bool) override {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    admit_order_.push_back(req.request_id);
+                }
+                if (!req.multimodal.images.empty()) mm_prefill_seen_.fetch_add(1);
+                while (block_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                StepOutput out; out.next_token_ids = {7}; out.accepted_count = 1;
+                return out;
+            }
+            std::unordered_map<std::string, StepOutput> decode_step(
+                const std::vector<GenerationRequest*>& reqs) override {
+                std::unordered_map<std::string, StepOutput> res;
+                for (auto* r : reqs) {
+                    StepOutput o; o.next_token_ids = {2}; o.accepted_count = 1;
+                    res[r->request_id] = std::move(o);
+                }
+                return res;
+            }
+        };
+
+        LaminarConfig cfg;
+        cfg.kv_pool_tokens = 2048;
+        cfg.max_seq_len = 128;
+        cfg.max_num_seqs = 1;
+        cfg.max_waiting_requests = 2;
+        cfg.http_threads = 4;
+        cfg.enable_speculative = false;
+        cfg.enable_spatial_partition = false;
+        cfg.log_stats_interval_s = 0.0;
+        cfg.port = 0;
+        cfg.host = "127.0.0.1";
+
+        SlowMockModel model;
+        LaminarScheduler sched(cfg, model);
+        sched.start();
+
+        // Block the single active slot so subsequent requests sit in `waiting_`
+        model.block_.store(true);
+        std::atomic<int> done_cnt{0};
+        auto mk = [&](const std::string& id, int prio) {
+            auto r = std::make_shared<GenerationRequest>();
+            r->request_id = id;
+            r->prompt_token_ids = {4, 5, 6};
+            r->sampling.max_tokens = 2;
+            r->priority = prio;
+            r->parse_chat = false;
+            r->on_delta = [&](const EngineOutputDelta&, bool d) { if (d) done_cnt.fetch_add(1); };
+            return r;
+        };
+        assert(sched.try_submit(mk("blocker", 0)));
+        for (int ms = 0; ms < 500; ++ms) {
+            std::lock_guard<std::mutex> lk(model.mu_);
+            if (!model.admit_order_.empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // Now waiting_ holds up to 2: submit low priority (-5) then high priority (+50); 3rd MUST fail backpressure!
+        assert(sched.try_submit(mk("low-prio", -5)));
+        assert(sched.try_submit(mk("high-prio", 50)));
+        assert(!sched.try_submit(mk("overflow-503", 100)));
+        assert(sched.snapshot_metrics().at("requests_rejected_503").as_int() == 1);
+
+        // Unblock and wait for all 3 admitted requests; high-prio MUST be admitted BEFORE low-prio!
+        model.block_.store(false);
+        for (int ms = 0; ms < 2000 && done_cnt.load() < 3; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        assert(done_cnt.load() == 3);
+        {
+            std::lock_guard<std::mutex> lk(model.mu_);
+            assert(model.admit_order_.size() == 3);
+            assert(model.admit_order_[0] == "blocker");
+            assert(model.admit_order_[1] == "high-prio");
+            assert(model.admit_order_[2] == "low-prio");
+        }
+
+        // 3. Live HTTP integration tests: bounded worker pool, X-Request-Id, 503 backpressure,
+        //    multi-prompt /v1/completions (string[] + int[][]), n>1 multimodal sharing,
+        //    /v1/tokenize & /v1/detokenize aliases, /health_generate, /v1/loads, /server_info,
+        //    /flush_cache, /abort_request, OpenAI error taxonomy, and Prometheus TTFT/ITL/E2E histograms!
+        HttpServer srv(cfg, model, sched);
+        int port = srv.start_async();
+        auto http_raw = [&](const std::string& method, const std::string& path, const std::string& body = "",
+                            const std::string& extra_hdrs = "") -> std::pair<int, std::pair<std::string, std::string>> {
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in sa{}; sa.sin_family = AF_INET; sa.sin_port = htons(static_cast<uint16_t>(port));
+            ::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+            assert(::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+            std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" +
+                              extra_hdrs + "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            assert(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+            std::string resp; char buf[4096];
+            while (true) { ssize_t n = ::recv(fd, buf, sizeof(buf), 0); if (n <= 0) break; resp.append(buf, static_cast<size_t>(n)); }
+            ::close(fd);
+            size_t sep = resp.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            int status = std::atoi(resp.c_str() + 9);
+            return {status, {resp.substr(0, sep), resp.substr(sep + 4)}};
+        };
+
+        // X-Request-Id echo & /health_generate & /v1/loads & /server_info
+        auto [st_hg, p_hg] = http_raw("GET", "/health_generate", "", "X-Request-Id: trace-abc-123\r\n");
+        assert(st_hg == 200 && p_hg.first.find("X-Request-Id: trace-abc-123") != std::string::npos);
+        Json j_hg = Json::parse(p_hg.second);
+        assert(j_hg.at("status").as_string() == "ok" && j_hg.at("generated_tokens").as_int() >= 1);
+
+        auto [st_ld, p_ld] = http_raw("GET", "/v1/loads");
+        assert(st_ld == 200);
+        Json j_ld = Json::parse(p_ld.second);
+        assert(j_ld.at("http_workers").as_int() == 4 && j_ld.at("max_waiting_requests").as_int() == 2);
+
+        auto [st_si, p_si] = http_raw("GET", "/server_info");
+        assert(st_si == 200 && Json::parse(p_si.second).at("http_threads").as_int() == 4);
+
+        // /v1/tokenize & /v1/detokenize aliases
+        auto [st_tk, p_tk] = http_raw("POST", "/v1/tokenize", R"({"prompt":"abc"})");
+        assert(st_tk == 200 && Json::parse(p_tk.second).at("count").as_int() == 3);
+        auto [st_dt, p_dt] = http_raw("POST", "/v1/detokenize", R"({"tokens":[4,5,6]})");
+        assert(st_dt == 200 && Json::parse(p_dt.second).at("text").as_string() == "xxx");
+
+        // Verify HTTP 503 + Retry-After when multi-prompt fan-out exceeds `max_waiting_requests=2`!
+        {
+            model.block_.store(true);
+            auto [st_503, p_503] = http_raw("POST", "/v1/completions",
+                R"({"prompt":["a","bb","ccc"],"max_tokens":2,"n":2,"temperature":0})");
+            model.block_.store(false);
+            assert(st_503 == 503);
+            assert(p_503.first.find("Retry-After: 1") != std::string::npos);
+            Json j_503 = Json::parse(p_503.second);
+            assert(j_503.at("error").at("type").as_string() == "service_unavailable_error");
+            assert(j_503.at("error").at("code").as_string() == "server_overloaded");
+        }
+        {
+            auto [st_pm1, p_pm1] = http_raw("GET", "/metrics");
+            assert(st_pm1 == 200);
+            assert(p_pm1.second.find("laminar_requests_rejected_503 2") != std::string::npos);
+        }
+        srv.stop();
+        sched.drain(1000);
+        sched.stop();
+
+        // Start a second server with ample queue depth (max_waiting_requests=64) to test multi-prompt + n>1 multimodal!
+        cfg.max_num_seqs = 16;
+        cfg.max_waiting_requests = 64;
+        LaminarScheduler sched2(cfg, model);
+        sched2.start();
+        HttpServer srv2(cfg, model, sched2);
+        port = srv2.start_async();
+
+        // Multi-prompt /v1/completions: string array ["a","bb","ccc"] with n=2 -> 6 choices!
+        auto [st_mp, p_mp] = http_raw("POST", "/v1/completions",
+            R"({"prompt":["a","bb","ccc"],"max_tokens":2,"n":2,"echo":true,"temperature":0})");
+        assert(st_mp == 200);
+        Json j_mp = Json::parse(p_mp.second);
+        assert(j_mp.at("choices").size() == 6);
+        assert(j_mp.at("choices")[0].at("text").as_string().rfind("a", 0) == 0);
+        assert(j_mp.at("choices")[2].at("text").as_string().rfind("bb", 0) == 0);
+        assert(j_mp.at("choices")[4].at("text").as_string().rfind("ccc", 0) == 0);
+        assert(j_mp.at("usage").at("prompt_tokens").as_int() == 1 + 2 + 3);
+
+        // Multi-prompt /v1/completions: nested token-ID array [[4,5],[6,7,8]]
+        auto [st_mi, p_mi] = http_raw("POST", "/v1/completions", R"({"prompt":[[4,5],[6,7,8]],"max_tokens":2,"temperature":0})");
+        assert(st_mi == 200);
+        Json j_mi = Json::parse(p_mi.second);
+        assert(j_mi.at("choices").size() == 2 && j_mi.at("usage").at("prompt_tokens").as_int() == 5);
+
+        // n>1 multimodal sharing: ALL 3 choices must receive the image payload!
+        model.mm_prefill_seen_.store(0);
+        auto [st_mm, p_mm] = http_raw("POST", "/v1/chat/completions",
+            R"({"messages":[{"role":"user","content":"describe img"}],"n":3,"max_tokens":2,"temperature":0})");
+        assert(st_mm == 200 && Json::parse(p_mm.second).at("choices").size() == 3);
+        assert(model.mm_prefill_seen_.load() == 3);
+        // Verify completion_tokens_details.reasoning_tokens is present in usage
+        assert(Json::parse(p_mm.second).at("usage").at("completion_tokens_details").contains("reasoning_tokens"));
+
+        // /flush_cache & /abort_request
+        auto [st_fc, p_fc] = http_raw("POST", "/flush_cache", "{}");
+        assert(st_fc == 200 && Json::parse(p_fc.second).at("status").as_string() == "ok");
+        auto [st_ab, p_ab] = http_raw("POST", "/abort_request", R"({"rid":"nonexistent-id"})");
+        assert(st_ab == 200 && !Json::parse(p_ab.second).at("aborted").as_bool());
+
+        // OpenAI error taxonomy: 404 model_not_found has type/code/param fields
+        auto [st_404, p_404] = http_raw("GET", "/v1/models/does-not-exist");
+        assert(st_404 == 404);
+        Json j_404 = Json::parse(p_404.second);
+        assert(j_404.at("error").at("code").as_string() == "model_not_found");
+        assert(j_404.at("error").at("param").as_string() == "model");
+
+        // Prometheus /metrics includes TTFT, ITL, E2E histograms & HTTP worker gauges
+        auto [st_pm, p_pm] = http_raw("GET", "/metrics");
+        assert(st_pm == 200);
+        assert(p_pm.second.find("laminar_time_to_first_token_ms_bucket{le=\"+Inf\"}") != std::string::npos);
+        assert(p_pm.second.find("laminar_inter_token_latency_ms_bucket{le=\"+Inf\"}") != std::string::npos);
+        assert(p_pm.second.find("laminar_e2e_request_latency_ms_bucket{le=\"+Inf\"}") != std::string::npos);
+        assert(p_pm.second.find("laminar_http_workers 4") != std::string::npos);
+
+        srv2.stop();
+        sched2.drain(1000);
+        sched2.stop();
+    }
+    std::printf("  [PASS] test_production_kv_scheduler_and_http_features (cache_salt isolation, /flush_cache, priority ordering, 503 backpressure, bounded pool, X-Request-Id, multi-prompt completions, n>1 multimodal, /health_generate, /v1/loads, /server_info, /v1/tokenize, /abort_request, TTFT/ITL/E2E histograms)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3681,6 +4229,8 @@ int main() {
     test_grammar_engine_and_schema_validation();
     test_sampler_logprobs_bias_min_tokens_and_spec_grammar();
     test_structured_outputs_logprobs_n_and_anti_poisoning();
+    test_gpu_logit_transforms_parity();
+    test_production_kv_scheduler_and_http_features();
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

@@ -153,11 +153,13 @@ struct EngineOutputDelta {
     FinishReason finish_reason = FinishReason::None;
     int prompt_tokens = 0;
     int completion_tokens = 0;
+    int reasoning_tokens = 0;
     int cached_tokens = 0;
     int accepted_spec_tokens = 0;
     int spec_steps = 0;
     double ttft_ms = 0.0;
     double decode_ms = 0.0;
+    double e2e_ms = 0.0;
 };
 
 /// Result returned by a single model forward/verify/decode call (`prefill_chunk`, `decode_step`,
@@ -221,6 +223,10 @@ struct GenerationRequest {
     Json tool_choice = Json("auto");
     bool parse_chat = true;
     std::shared_ptr<RequestGrammarMatcher> grammar_matcher;  // Optional per-request XGrammar matcher
+    std::string cache_salt;                                  // Optional tenant isolation key for KV prefix cache
+    bool disable_prefix_cache = false;                       // Per-request bypass of KV prefix cache lookup & commit
+    int priority = 0;                                        // Higher priority admitted earlier from waiting_ (default 0)
+    int timeout_ms = 0;                                      // Per-request timeout in ms (0 = server default / unlimited)
     DeltaCallback on_delta;
 
     bool needs_slow_sampling() const {
