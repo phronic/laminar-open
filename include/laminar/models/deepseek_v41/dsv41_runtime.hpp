@@ -515,6 +515,68 @@ struct AuxDsparkCommitKv3StageParams {
     float eps;
 };
 
+struct AuxDsparkShardedAcceptXgmiParams4 {
+    void* ipc[4];
+    const void* target_logits;
+    const float* draft_logits;
+    const void* candidates;
+    const float* temperatures;
+    const int64_t* offset_ptr;
+    const void* verify_lens;
+    void* correct_len_out;
+    int64_t* bonus_out;
+    int32_t* cap_trim_lens_out;
+    const void* seq_lens;
+    const int32_t* gate;
+    const void* req_pool_indices;
+    int32_t* commit_lens_out;
+    void* new_seq_lens_out;
+    int64_t* out_tokens_out;
+    int32_t* block_accept_lens_out;
+    int32_t* gated_commit_lens_out;
+    void* engram_history;
+    void* relay_new_seq_lens;
+    int64_t* relay_output_tokens;
+    const void* stage_cache_loc_src;
+    int64_t* stage_cache_loc_dst;
+    const void* stage_positions_src;
+    int64_t* stage_positions_dst;
+    int32_t* stage_commit_lens_dst;
+    int64_t* stage_state_slot_dst;
+    uint32_t* scratch;
+    uint32_t* flags;
+    uint32_t* ctl;
+    uint64_t philox_key;
+    int64_t target_stride;
+    int64_t target_off;
+    int bs;
+    int slots;
+    int gamma;
+    int vocab_start;
+    int width;
+    int padded;
+    int cand_stride;
+    int out_tokens_stride;
+    int engram_history_stride;
+    int engram_history_width;
+    int stage_max_bs;
+    int rank;
+    int tp;
+    int skip_ar;
+    int target_fp32;
+    int has_cutoff;
+    int cand_i64;
+    int seq_i64;
+    int verify_i64;
+    int req_pool_i64;
+    int correct_out_i64;
+    int new_seq_out_i64;
+    int engram_i64;
+    int relay_seq_i64;
+    int stage_loc_i64;
+    int stage_pos_i64;
+};
+
 struct MarkovDraftParams4 {
     void* ipc[4];
     const void* base_logits;
@@ -563,6 +625,8 @@ public:
     int markov_flags_u32() const { return markov_flags_u32_; }
     size_t commit_kv_partial_f32() const { return commit_kv_partial_f32_; }
     int commit_kv_bank_u32() const { return commit_kv_bank_u32_; }
+    int sharded_accept_scratch_u32() const { return sharded_accept_scratch_u32_; }
+    int sharded_accept_flags_u32() const { return sharded_accept_flags_u32_; }
 
     // Function pointers (direct C calls, zero overhead)
     using Launch1Fn = int (*)(const void*, void*);
@@ -618,6 +682,7 @@ public:
     Launch1Fn aux_engram_gather_xgmi = nullptr;
     Launch1Fn aux_engram_gate_xgmi = nullptr;
     Launch1Fn aux_mhc_combine_rmsnorm = nullptr;
+    Launch1Fn aux_dspark_sharded_accept_xgmi = nullptr;
 
     // 8. dsv41_markov_draft
     Launch1Fn markov_draft = nullptr;
@@ -652,6 +717,8 @@ private:
     int markov_flags_u32_ = 0;
     size_t commit_kv_partial_f32_ = 0;
     int commit_kv_bank_u32_ = 0;
+    int sharded_accept_scratch_u32_ = 0;
+    int sharded_accept_flags_u32_ = 0;
 };
 
 }  // namespace laminar::dsv41

@@ -517,7 +517,8 @@ dsv41_embed_xgmi_hc_kernel(EmbedXgmiHcParams p) {
     }
     bar();
 
-    const unsigned flag_val = (ep << 1) | (owned ? 1u : 0u);
+    const unsigned ep31 = ep & 0x7fffffffu;
+    const unsigned flag_val = (ep31 << 1) | (owned ? 1u : 0u);
     if (tid == 0) {
       const int foff = slot * EMB_SLOT_BYTES + p.rank * EMB_PEER_STRIDE + EMB_FLAG_OFF + m * 64;
 #pragma nounroll
@@ -532,7 +533,7 @@ dsv41_embed_xgmi_hc_kernel(EmbedXgmiHcParams p) {
         const auto r_loc = rsrc(p.ipc[p.rank]);
         const int foff = slot * EMB_SLOT_BYTES + tid * EMB_PEER_STRIDE + EMB_FLAG_OFF + m * 64;
         unsigned f = (unsigned)BLD1(r_loc, foff, A_SYS);
-        for (int spin = 0; (f >> 1) != ep; spin++) {
+        for (int spin = 0; (f >> 1) != ep31; spin++) {
           if (spin > (1 << 26)) {
             trip_ctl(p.ctl, __LINE__);
             break;

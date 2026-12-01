@@ -219,7 +219,8 @@ void attention(DeepSeekV41Runtime& rt,G& g,const L& l,uint8_t* swa,int m,int k1,
 }
 template<class G,class L>
 void tail(DeepSeekV41Runtime& rt,G* gs,int r,const L& l,const uint16_t* next,int m,bool draft,
-          float route,float limit,float eps,float hc_eps,int iters,Stream st) {
+          float route,float limit,float eps,float hc_eps,int iters,Stream st,
+          const L* next_l=nullptr,uint8_t* next_swa=nullptr) {
     auto& g=gs[r];
     MoeLayerTailAttnParams lt{g.attn_out,g.dyn_pos,l.compress_ratio?g.freqs_comp:g.freqs_swa,l.wo_a_pack,l.wo_a_scale,
         l.wo_b_pack,l.wo_b_scale,g.res_hc_a,l.ffn_norm,l.hc_attn_fn_pack,l.hc_attn_scale,l.hc_attn_base,
@@ -233,7 +234,47 @@ void tail(DeepSeekV41Runtime& rt,G* gs,int r,const L& l,const uint16_t* next,int
         g.res_hc_a,next?g.norm_buf:nullptr,g.pre_buf_a,g.post_buf,g.comb_buf,g.part_mix,g.part_sq,g.ss_buf,g.ss_tag,
         {},r,4,0,next!=nullptr,iters,eps,eps,hc_eps};
     for(int i=0;i<4;++i) ap.ipc[i]=gs[i].ipc_moe_ar;
+    if(next && next_l && next_swa) {
+        MoeNextAttnFrontParams af{};
+        af.wqkv_w=next_l->wqkv_a_pack;
+        af.wqkv_s=next_l->wqkv_a_scale;
+        af.q_norm_w=next_l->q_norm;
+        af.kv_norm_w=next_l->kv_norm;
+        af.wqb_w=next_l->wq_b_pack;
+        af.wqb_s=next_l->wq_b_scale;
+        af.freqs_real=next_l->compress_ratio?g.freqs_comp:g.freqs_swa;
+        af.positions=g.dyn_pos;
+        af.swa_loc=g.dyn_loc;
+        af.kv_cache=next_swa;
+        af.partial=g.af_partial;
+        af.q_lora_out=g.q_lora_buf;
+        af.q_out=g.q_buf;
+        af.q_lora_rank=QR;
+        af.page_size=PS;
+        af.page_stride=PB;
+        af.pos_i64=0;
+        af.eps=eps;
+        af.enable_next_front=1;
+        af.enable_stage6=0;
+        check(rt.moe_cross_tail_next_front(&lt,&gp,&ap,&af,st),"cross-layer tail+next_front");
+        return;
+    }
     check(rt.moe_layer_tail_persistent(&lt,&gp,&ap,st),"persistent layer tail");
+}
+int bucket_rad_lmax(int raw_lmax,int cap) {
+    if(raw_lmax<=IK) return IK;
+    static constexpr int kBuckets[]={1024,2048,4096,8192,16384,32768,65536,131072,262144,524288,1048576};
+    for(int b:kBuckets) {
+        if(raw_lmax<=b) return std::min(b,cap);
+    }
+    return cap;
+}
+int bucket_rad_id(int lmax) {
+    if(lmax<=0) return 0;
+    if(lmax<=IK) return 1;
+    static constexpr int kBuckets[]={1024,2048,4096,8192,16384,32768,65536,131072,262144,524288,1048576};
+    for(int i=0;i<int(std::size(kBuckets));++i) if(lmax<=kBuckets[i]) return i+2;
+    return int(std::size(kBuckets))+2;
 }
 } // namespace
 
@@ -243,11 +284,42 @@ void DeepSeekV41ModelPackage::tp_allreduce_bf16_stream(int r,uint16_t* const buf
     else ops::p2p_allreduce_bf16_tp8(bufs,dst,elems,st);
 }
 void DeepSeekV41ModelPackage::tp_allreduce_bf16(uint16_t* bufs[kMaxGpus],int elems) {
-    // The local result must not overwrite any peer's input until all reads finish.
-    barrier(gpu_rt_);
-    for(int r=0;r<tp_size_;++r) tp_allreduce_bf16_stream(r,bufs,gpus_[r].prefill_ar_peer,elems,gpu_rt_.stream(r));
-    barrier(gpu_rt_);
-    for(int r=0;r<tp_size_;++r) { device(r); copy_dev(bufs[r],gpus_[r].prefill_ar_peer,elems,gpu_rt_.stream(r)); }
+    if(tp_size_==4 && elems>=32) {
+        // 1-kernel Reduce-Scatter + Direct P2P Push: each rank owns 1/4 of `elems`, pulls from 3 peers,
+        // sums in FP32, and pushes its reduced 1/4 directly into `prefill_ar_peer` on all 4 ranks (2x less xGMI traffic!).
+        uint16_t* dsts[4]={gpus_[0].prefill_ar_peer,gpus_[1].prefill_ar_peer,gpus_[2].prefill_ar_peer,gpus_[3].prefill_ar_peer};
+        for(int r=0;r<4;++r) {
+            device(r);
+            hip_check(hipEventRecord(gpus_[r].ar_ready_ev,gpu_rt_.stream(r)),"record AR ready");
+        }
+        for(int r=0;r<4;++r) {
+            device(r); auto st=gpu_rt_.stream(r);
+            for(int p=0;p<4;++p) if(p!=r) hip_check(hipStreamWaitEvent(st,gpus_[p].ar_ready_ev,0),"wait AR ready");
+            ops::p2p_allreduce_rs_push_bf16_tp4(bufs,dsts,r,elems,st);
+            hip_check(hipEventRecord(gpus_[r].ar_done_ev,st),"record AR done");
+        }
+        for(int r=0;r<4;++r) {
+            device(r); auto st=gpu_rt_.stream(r);
+            for(int p=0;p<4;++p) if(p!=r) hip_check(hipStreamWaitEvent(st,gpus_[p].ar_done_ev,0),"wait AR done");
+            copy_dev(bufs[r],dsts[r],elems,st);
+        }
+        return;
+    }
+    for(int r=0;r<tp_size_;++r) {
+        device(r);
+        hip_check(hipEventRecord(gpus_[r].ar_ready_ev,gpu_rt_.stream(r)),"record AR ready");
+    }
+    for(int r=0;r<tp_size_;++r) {
+        device(r); auto st=gpu_rt_.stream(r);
+        for(int p=0;p<tp_size_;++p) if(p!=r) hip_check(hipStreamWaitEvent(st,gpus_[p].ar_ready_ev,0),"wait AR ready");
+        tp_allreduce_bf16_stream(r,bufs,gpus_[r].prefill_ar_peer,elems,st);
+        hip_check(hipEventRecord(gpus_[r].ar_done_ev,st),"record AR done");
+    }
+    for(int r=0;r<tp_size_;++r) {
+        device(r); auto st=gpu_rt_.stream(r);
+        for(int p=0;p<tp_size_;++p) if(p!=r) hip_check(hipStreamWaitEvent(st,gpus_[p].ar_done_ev,0),"wait AR done");
+        copy_dev(bufs[r],gpus_[r].prefill_ar_peer,elems,st);
+    }
 }
 
 void DeepSeekV41ModelPackage::run_fp8_b32_linear_prefill(int r,const uint16_t* x,const uint8_t* w,const uint8_t* sc,
@@ -269,18 +341,22 @@ void fp8_packed_prefill(rt::GpuRuntime& rt,int r,uint16_t* scratch,const uint16_
 }
 
 template<class G,class L>
-void mhc(G& g,rocblas_handle blas,const L& l,bool ffn,int m,float eps,float hc_eps,int iters,Stream st) {
+void mhc(rt::GpuRuntime& rt,int r,G& g,const L& l,bool ffn,int m,float eps,float hc_eps,int iters,Stream st) {
     auto residual=ffn?g.res_hc_b:g.res_hc_a;
-    auto fn=ffn?l.hc_ffn_fn_f32:l.hc_attn_fn_f32;
-    constexpr int width=HC*H, tile=Model::MAX_PREFILL_CHUNK/HC;
-    const float one=1,zero=0;
-    for(int i=0;i<m;i+=tile) {
-        const int rows=std::min(tile,m-i);
-        ops::bf16_to_fp32(residual+size_t(i)*width,g.f32_scratch,rows*width,st);
-        check(rocblas_sgemm(blas,rocblas_operation_transpose,rocblas_operation_none,24,rows,width,
-            &one,fn,width,g.f32_scratch,width,&zero,g.prefill_hc_mixes+i*24,24),"mHC stream mixes");
+    auto fn_bf16=ffn?l.hc_ffn_fn_bf16:l.hc_attn_fn_bf16;
+    constexpr int width=HC*H;
+    // Fast hipBLASLt BF16 MFMA GEMM (0.04ms vs 0.66ms rocblas_gemm_ex BF16->F32 = 16x faster!):
+    // write [M, 24] BF16 into `prefill_moe_out` scratch, then cast & scale by rsqrt in one pass.
+    if(rt.gemm_bf16_nt(r,m,24,width,residual,fn_bf16,g.prefill_moe_out,st)==0) {
+        ops::mhc_scale_mixes_bf16_to_f32_rsqrt(residual,g.prefill_moe_out,g.prefill_hc_mixes,m,width,eps,st);
+    } else {
+        const float one=1,zero=0;
+        check(rocblas_gemm_ex(rt.blas(r),rocblas_operation_transpose,rocblas_operation_none,24,m,width,&one,
+            fn_bf16,rocblas_datatype_bf16_r,width,residual,rocblas_datatype_bf16_r,width,&zero,
+            g.prefill_hc_mixes,rocblas_datatype_f32_r,24,g.prefill_hc_mixes,rocblas_datatype_f32_r,24,
+            rocblas_datatype_f32_r,rocblas_gemm_algo_standard,0,0),"mHC stream mixes BF16 MFMA");
+        ops::mhc_scale_mixes_by_rsqrt(residual,g.prefill_hc_mixes,m,width,eps,st);
     }
-    ops::mhc_scale_mixes_by_rsqrt(residual,g.prefill_hc_mixes,m,width,eps,st);
     ops::mhc_mix_sinkhorn_f32(g.prefill_hc_mixes,ffn?l.hc_ffn_scale:l.hc_attn_scale,
         ffn?l.hc_ffn_base:l.hc_attn_base,ffn?g.pre_buf_a:g.pre_buf_b,g.post_buf,g.comb_buf,m,iters,hc_eps,st);
     ops::mhc_post_bf16(g.sub_out,residual,g.post_buf,g.comb_buf,ffn?g.res_hc_a:g.res_hc_b,m,H,st);
@@ -288,7 +364,7 @@ void mhc(G& g,rocblas_handle blas,const L& l,bool ffn,int m,float eps,float hc_e
 // BLAS/dequantized path is also the native TP8 tail: the persistent grouped
 // kernel is specialized for I_local=576 and four peers, regardless of its tp field.
 template<class G,class Layer,class Next,class Reduce>
-void portable_tail(rt::GpuRuntime& rt,G* gs,Layer layer,Next next,Reduce reduce,
+void portable_tail(rt::GpuRuntime& rt,DeepSeekV41Runtime& dsv_rt,G* gs,Layer layer,Next next,Reduce reduce,
                    int m,bool draft,bool vl,int image_id,float eps,float hc_eps,int iters,float route,float limit) {
     const int tp=rt.num_gpus(),groups=Model::O_GROUPS_TOTAL/tp,heads=Model::NUM_HEADS_TOTAL/tp;
     const int inter=Model::MOE_INTER_TOTAL/tp, ecount=draft?128:384,top=draft?3:6;
@@ -308,12 +384,71 @@ void portable_tail(rt::GpuRuntime& rt,G* gs,Layer layer,Next next,Reduce reduce,
         parts[r]=g.sub_out;
     }
     reduce(parts.data(),m*H);
-    // The FFN input and router weights are replicated; calculate the routing
-    // plan once, then use exactly the same buckets on every rank.
+    // Fast GPU-grouped MXFP4 MoE prefill on TP4 (`w13_p`/`w2_p` preshuffled, I_local=576):
+    // eliminates 384-expert host sync + serial CPU bucketing + 2,500 kernel launches/layer!
+    if(tp==4 && layer(0).w13_p && layer(0).w2_p && dsv_rt.moe_grouped) {
+        for(int r=0;r<tp;++r) {
+            device(r); auto& g=gs[r]; const auto& l=layer(r); auto st=rt.stream(r);
+            mhc(rt,r,g,l,false,m,eps,hc_eps,iters,st);
+            ops::mhc_pre_norm_bf16(g.res_hc_b,g.pre_buf_b,l.ffn_norm,g.norm_buf,m,H,eps,st);
+            // Shared expert (replicated norm_buf -> partial H sum in g.sub_out)
+            fp8_packed_prefill(rt,r,g.dequant_scratch,g.norm_buf,l.sh_w13_pack,l.sh_s13_pack,g.prefill_moe_inter,m,2*inter,H,st);
+            ops::clamped_swiglu_bf16(g.prefill_moe_inter,nullptr,nullptr,g.prefill_sh_up,m,inter,limit,st);
+            fp8_packed_prefill(rt,r,g.dequant_scratch,g.prefill_sh_up,l.sh_w2_pack,l.sh_s2_pack,g.sub_out,m,H,inter,st);
+            if(vl && l.gate_bias_vl) {
+                gpu::gemm_bf16_to_f32_nt(rt.blas(r),m,ecount,H,g.norm_buf,l.gate_w,g.prefill_router_logits);
+                ops::dsv41_router_topk_vl(g.prefill_router_logits,l.gate_bias,l.gate_bias_vl,
+                    g.dyn_ids,image_id,g.moe_ids,g.moe_tw,route,m,ecount,top,st);
+            }
+            const bool use_gpu_router=!(vl && l.gate_bias_vl);
+            for(int off=0;off<m;off+=Model::MAX_PREFILL_MOE_TILE) {
+                const int tile=std::min(Model::MAX_PREFILL_MOE_TILE,m-off);
+                MoeGroupedParams gp{};
+                gp.x=g.norm_buf+size_t(off)*H;
+                gp.router_w=l.gate_w;
+                gp.router_bias=l.gate_bias;
+                gp.valid_rows=nullptr;
+                gp.ids=use_gpu_router?g.moe_ids:(g.moe_ids+size_t(off)*top);
+                gp.tw=use_gpu_router?g.moe_tw:(g.moe_tw+size_t(off)*top);
+                gp.router_part=g.moe_router_part;
+                gp.xq_eo=g.moe_xq_eo;
+                gp.xs_eo=g.moe_xs_eo;
+                gp.w13_p=l.w13_p;
+                gp.w2_p=l.w2_p;
+                gp.inter_q=g.moe_inter_q;
+                gp.inter_s=g.moe_inter_s;
+                gp.down=g.moe_down;
+                gp.out=g.moe_out;
+                gp.grp_exp=g.moe_grp_exp;
+                gp.grp_cnt=g.moe_grp_cnt;
+                gp.grp_slots=g.moe_grp_slots;
+                gp.num_grps=g.moe_num_grps;
+                gp.routed_scaling_factor=route;
+                gp.swiglu_limit=limit;
+                gp.M=tile;
+                gp.E=ecount;
+                gp.topk=top;
+                gp.with_router=use_gpu_router?1:0;
+                gp.pre_quantized=0;
+                gp.add_shared=0;
+                gp.use_persistent=0;
+                check(dsv_rt.moe_grouped(&gp,st),"prefill grouped MXFP4 MoE");
+                ops::residual_add_bf16(g.sub_out+size_t(off)*H,g.moe_out,tile*H,st);
+            }
+        }
+        reduce(parts.data(),m*H);
+        for(int r=0;r<tp;++r) {
+            device(r); auto& g=gs[r]; auto st=rt.stream(r);
+            mhc(rt,r,g,layer(r),true,m,eps,hc_eps,iters,st);
+            if(auto* nw=next(r)) ops::mhc_pre_norm_bf16(g.res_hc_a,g.pre_buf_a,nw,g.norm_buf,m,H,eps,st);
+        }
+        return;
+    }
+    // Portable BLAS/dequant fallback for TP8 (I_local=288).
     std::vector<int32_t> ids(size_t(m)*top); std::vector<float> weights(ids.size());
     for(int r=0;r<tp;++r) {
         device(r); auto& g=gs[r]; const auto& l=layer(r); auto st=rt.stream(r);
-        mhc(g,rt.blas(r),l,false,m,eps,hc_eps,iters,st);
+        mhc(rt,r,g,l,false,m,eps,hc_eps,iters,st);
         ops::mhc_pre_norm_bf16(g.res_hc_b,g.pre_buf_b,l.ffn_norm,g.norm_buf,m,H,eps,st);
         if(r==0) {
             gpu::gemm_bf16_to_f32_nt(rt.blas(r),m,ecount,H,g.norm_buf,l.gate_w,g.prefill_router_logits);
@@ -360,7 +495,7 @@ void portable_tail(rt::GpuRuntime& rt,G* gs,Layer layer,Next next,Reduce reduce,
     reduce(parts.data(),m*H);
     for(int r=0;r<tp;++r) {
         device(r); auto& g=gs[r]; auto st=rt.stream(r);
-        mhc(g,rt.blas(r),layer(r),true,m,eps,hc_eps,iters,st);
+        mhc(rt,r,g,layer(r),true,m,eps,hc_eps,iters,st);
         if(auto* nw=next(r)) ops::mhc_pre_norm_bf16(g.res_hc_a,g.pre_buf_a,nw,g.norm_buf,m,H,eps,st);
     }
 }
@@ -437,7 +572,7 @@ void DeepSeekV41ModelPackage::run_prefill_layer(int lid,int m,int start,int,cons
         if(l.is_index_source) indexer(dsv_rt_,g,l,lid,candidate_source_layer_,m,max_pos_embed_,lmax,st);
         attention(dsv_rt_,g,l,g.swa_kv_cache[lid],m,WINDOW_SIZE,lmax>0,true,tp_size_,st);
     }
-    portable_tail(gpu_rt_,gpus_,[&](int r)->auto&{return gpus_[r].layers[lid];},
+    portable_tail(gpu_rt_,dsv_rt_,gpus_,[&](int r)->auto&{return gpus_[r].layers[lid];},
         [&](int r){auto& g=gpus_[r]; return lid+1==num_layers_?g.final_norm_w:
                     g.layers[lid+1].engram_idx<0?g.layers[lid+1].attn_norm:nullptr;},
         [&](auto p,int n){tp_allreduce_bf16(p,n);},
@@ -462,10 +597,12 @@ void lm_head(DeepSeekV41Runtime& rt,G& g,const uint16_t* x,int m,bool fp32,Strea
 }
 }
 
-void DeepSeekV41ModelPackage::emit_decode_verify_graph_body(int r,int m,int c2,int c1,bool extra,bool capture,bool greedy) {
+void DeepSeekV41ModelPackage::emit_decode_verify_graph_body(
+    int r,int m,int w,int c2,int c1,bool extra,bool capture,bool greedy,bool run_sharded_accept) {
     auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
     embed(dsv_rt_,gpus_,r,tp_size_,m,g.layers.front(),norm_eps_,st);
     ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+    bool next_front_precomputed=false;
     for(int lid=0;lid<num_layers_;++lid) {
         auto& l=g.layers[lid]; const int ei=l.engram_idx;
         if(ei>=0) {
@@ -488,22 +625,67 @@ void DeepSeekV41ModelPackage::emit_decode_verify_graph_body(int r,int m,int c2,i
             ops::mhc_stream_mean_bf16(g.res_hc_a,g.sub_out,m,H,st);
             ops::dspark_cat3_copy_bf16(g.sub_out,g.dspark_feat,slot,m,H,st);
         }
-        front(dsv_rt_,g,l,g.swa_kv_cache[lid],m,norm_eps_,st);
+        if(!next_front_precomputed) {
+            front(dsv_rt_,g,l,g.swa_kv_cache[lid],m,norm_eps_,st);
+        }
+        next_front_precomputed=false;
         if(l.is_kv_source) compressor(dsv_rt_,g,l,m,max_pos_embed_,C2_RING_SIZE,norm_eps_,st);
         const int lmax=l.compress_ratio==2?c2:l.compress_ratio?c1:0;
         if(l.is_index_source) indexer(dsv_rt_,g,l,lid,candidate_source_layer_,m,max_pos_embed_,lmax,st);
         attention(dsv_rt_,g,l,g.swa_kv_cache[lid],m,WINDOW_SIZE,extra && lmax>0,false,tp_size_,st);
+        const bool can_cross=(lid+1<num_layers_ && g.layers[lid+1].engram_idx<0 && dsv_rt_.moe_cross_tail_next_front!=nullptr);
         auto next=lid+1==num_layers_?g.final_norm_w:(g.layers[lid+1].engram_idx<0?g.layers[lid+1].attn_norm:nullptr);
-        tail(dsv_rt_,gpus_,r,l,next,m,false,route_scale_,swiglu_limit_,norm_eps_,hc_eps_,hc_sinkhorn_iters_,st);
+        tail(dsv_rt_,gpus_,r,l,next,m,false,route_scale_,swiglu_limit_,norm_eps_,hc_eps_,hc_sinkhorn_iters_,st,
+             can_cross?&g.layers[lid+1]:nullptr,can_cross?g.swa_kv_cache[lid+1]:nullptr);
+        next_front_precomputed=can_cross;
     }
-    if(greedy) tv_head(dsv_rt_,gpus_,r,tp_size_,m,st); else lm_head(dsv_rt_,g,g.norm_buf,m,true,st);
+    if(greedy) {
+        tv_head(dsv_rt_,gpus_,r,tp_size_,m,st);
+    } else if(run_sharded_accept) {
+        lm_head(dsv_rt_,g,g.norm_buf,m,true,st);
+        const int bs=m/w;
+        AuxDsparkShardedAcceptXgmiParams4 sa{};
+        sa.target_logits=g.lm_logits_f32;
+        sa.draft_logits=g.draft_logits_f32;
+        sa.candidates=g.sacc_candidates;
+        sa.temperatures=g.sacc_temps;
+        sa.offset_ptr=g.sacc_offset;
+        sa.correct_len_out=g.sacc_correct_out;
+        sa.bonus_out=g.sacc_bonus_out;
+        sa.cap_trim_lens_out=g.sacc_cap_trim_out;
+        sa.scratch=g.sacc_scratch;
+        sa.flags=g.sacc_flags;
+        sa.ctl=g.ctl_aux_sacc;
+        sa.philox_key=0x53414343445350ULL;
+        sa.target_stride=g.shard_rows;
+        sa.target_off=0;
+        sa.bs=bs;
+        sa.slots=w;
+        sa.gamma=w-1;
+        sa.vocab_start=g.vocab_start;
+        sa.width=g.shard_rows;
+        sa.padded=g.shard_rows;
+        sa.cand_stride=w;
+        sa.rank=r;
+        sa.tp=tp_size_;
+        sa.skip_ar=0;
+        sa.target_fp32=1;
+        sa.has_cutoff=0;
+        sa.cand_i64=0;
+        sa.correct_out_i64=0;
+        ipc_launch(dsv_rt_.aux_dspark_sharded_accept_xgmi,sa,gpus_,&PerGpuState::ipc_aux,tp_size_,st,"sharded DSpark accept");
+    } else {
+        lm_head(dsv_rt_,g,g.norm_buf,m,true,st);
+    }
 }
 
 void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<GenerationRequest*>& reqs,int w,
     const std::vector<int32_t>& ids,const std::vector<int32_t>& pos,const std::vector<int32_t>& slots,
-    const std::vector<int32_t>& req_slots,const std::vector<int64_t>& hashes,bool capture,bool greedy,std::vector<int32_t>& argmax) {
+    const std::vector<int32_t>& req_slots,const std::vector<int64_t>& hashes,bool capture,bool greedy,
+    bool run_sharded_accept,std::vector<int32_t>& sacc_correct,std::vector<int64_t>& sacc_bonus,std::vector<int32_t>& argmax) {
     const int m=int(ids.size());
     if(w<1 || m==0 || m!=w*int(reqs.size()) || m>VMAX) throw std::invalid_argument("invalid verify batch geometry");
+    const int b=int(reqs.size());
     const int length=*std::max_element(pos.begin(),pos.end())+1;
     std::vector<int32_t> c2(m),kpos(m),kslot(m);
     for(int i=0;i<m;++i) {
@@ -511,6 +693,16 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
         kpos[i]=std::max(0,pos[i]-1); kslot[i]=c2[i]?c2[i]:-1;
     }
     std::array<std::vector<int64_t>,2> h{layer_hashes(hashes.data(),m,0),layer_hashes(hashes.data(),m,1)};
+    std::vector<float> sa_temps;
+    int64_t sa_off=0;
+    if(run_sharded_accept) {
+        sa_temps.resize(b);
+        for(int i=0;i<b;++i) {
+            const auto& sp=reqs[i]->sampling;
+            sa_temps[i]=sp.is_greedy()?1e-5f:std::max(1e-5f,sp.temperature);
+        }
+        sa_off=++sacc_philox_step_;
+    }
     hipStream_t streams[kMaxGpus]{};
     for(int r=0;r<tp_size_;++r) {
         device(r); auto& g=gpus_[r]; auto st=streams[r]=gpu_rt_.stream(r);
@@ -519,6 +711,17 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
         upload(g.dyn_ids,ids.data(),m,st); upload(g.dyn_pos,pos.data(),m,st);
         upload(g.dyn_loc,slots.data(),m,st); upload(g.dyn_req,req_slots.data(),m,st);
         upload(g.dyn_c2_loc,c2.data(),m,st);
+        if(run_sharded_accept) {
+            upload(g.sacc_candidates,ids.data(),m,st);
+            upload(g.sacc_temps,sa_temps.data(),b,st);
+            upload(g.sacc_offset,&sa_off,1,st);
+            // Gather per-request cached draft logits [slot, gamma, shard_rows] into contiguous g.draft_logits_f32 [b, gamma, shard_rows]
+            const size_t req_elems=size_t(DSPARK_BLOCK)*g.shard_rows;
+            for(int i=0;i<b;++i) {
+                const int rslot=req_slots[i*w];
+                copy_dev(g.draft_logits_f32+size_t(i)*req_elems,g.draft_logits_cache+size_t(rslot)*req_elems,req_elems,st);
+            }
+        }
         if(tp_size_==8) { upload(g.prefill_pos_c2,kpos.data(),m,st); upload(g.prefill_idx_k_slots,kslot.data(),m,st); }
         for(int e=0;e<2;++e) if(engram_tables_[e].use_gpu_zerocopy)
             upload(e?g.eng_hash_ids_l14:g.eng_hash_ids,h[e].data(),h[e].size(),st);
@@ -533,12 +736,16 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
                     size_t(m)*ENGRAM_HASH_COLS*ENGRAM_HEAD_DIM/tp_size_,streams[r]);
             }
         }
-        // Long contexts use eager RAD: growing scratch cannot invalidate pointers
-        // in previously captured graphs. Short graphs contain no score pointers.
-        int c1=length<=IK?IK:length,c2l=length<2?0:(length/2<=IK?IK:length/2);
-        int64_t key=(((int64_t(m)*2+(c2l>0))*2+capture)*2+greedy);
-        graph_or_eager(gpu_rt_,target_graphs_,enable_hip_graphs_ && length<=IK,key,[&](int r){
-            emit_decode_verify_graph_body(r,m,c2l,c1,true,capture,greedy);
+        // Pre-allocated fixed RAD score buffers allow HIP graph capture across ALL sequence lengths
+        // via power-of-2 bucketed `lmax`!
+        const int score_cap=gpus_[0].idx_scores_cap;
+        const int c1=bucket_rad_lmax(length,score_cap);
+        const int c2l=length<2?0:bucket_rad_lmax(length/2,score_cap);
+        const int head_mode=greedy?0:(run_sharded_accept?2:1);
+        const bool can_graph=enable_hip_graphs_ && c1<=score_cap && c2l<=score_cap;
+        int64_t key=((((int64_t(m)*16+bucket_rad_id(c1))*16+bucket_rad_id(c2l))*2+capture)*4+head_mode);
+        graph_or_eager(gpu_rt_,target_graphs_,can_graph,key,[&](int r){
+            emit_decode_verify_graph_body(r,m,w,c2l,c1,true,capture,greedy,run_sharded_accept);
         });
     } else {
         // Same row-major portable path for TP8 and VL routing; all sparse maps
@@ -561,6 +768,12 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
     if(greedy) {
         device(0); std::vector<int64_t> tmp(m);
         download(tmp.data(),gpus_[0].tv_argmax_out,m,streams[0]); sync(streams[0]); argmax.assign(tmp.begin(),tmp.end());
+    } else if(run_sharded_accept) {
+        device(0);
+        sacc_correct.resize(b); sacc_bonus.resize(b);
+        download(sacc_correct.data(),gpus_[0].sacc_correct_out,b,streams[0]);
+        download(sacc_bonus.data(),gpus_[0].sacc_bonus_out,b,streams[0]);
+        sync(streams[0]);
     }
 }
 
@@ -604,28 +817,37 @@ void draft_start(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int b,float eps,Strea
     embed(rt,gs,r,tp,Model::DSPARK_BLOCK*b,g.mtp_layers[0],eps,st);
 }
 template<class G>
-void draft_head(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int b,bool sampled,Stream st) {
+void draft_head(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int b,bool sampled,bool store_logits,Stream st) {
     auto& g=gs[r]; lm_head(rt,g,g.norm_buf,b*Model::DSPARK_BLOCK,false,st);
     MarkovDraftParams4 p{{},g.draft_logits_bf16,g.markov_anchors,g.markov_w1,g.markov_w2_pack,
-        sampled?g.markov_temps:nullptr,g.markov_offset,g.markov_draft_out,nullptr,nullptr,g.markov_part,g.markov_flags,
+        sampled?g.markov_temps:nullptr,g.markov_offset,g.markov_draft_out,
+        store_logits?g.draft_logits_f32:nullptr,nullptr,g.markov_part,g.markov_flags,
         g.ctl_markov,0x61726b445350ULL,b,Model::DSPARK_BLOCK,g.vocab_start,g.shard_rows,g.shard_rows,0,sampled,sampled,r,tp,0};
     ipc_launch(rt.markov_draft,p,gs,&G::ipc_markov,tp,st,"Markov draft");
 }
 }
-void DeepSeekV41ModelPackage::emit_dspark_draft_graph_body(int r,int b,bool sampled) {
+void DeepSeekV41ModelPackage::emit_dspark_draft_graph_body(int r,int b,bool sampled,bool store_logits) {
     auto& g=gpus_[r]; auto st=gpu_rt_.stream(r); const int m=b*DSPARK_BLOCK;
     draft_start(dsv_rt_,gpus_,r,tp_size_,b,norm_eps_,st);
+    bool next_front_precomputed=false;
     for(int s=0;s<NUM_MTP;++s) {
         auto& l=g.mtp_layers[s];
-        front(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,norm_eps_,st);
+        if(!next_front_precomputed) {
+            front(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,norm_eps_,st);
+        }
+        next_front_precomputed=false;
         attention(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,192,false,false,tp_size_,st);
+        const bool can_cross=(s+1<NUM_MTP && dsv_rt_.moe_cross_tail_next_front!=nullptr);
         auto next=s+1<NUM_MTP?g.mtp_layers[s+1].attn_norm:g.mtp_final_norm;
-        tail(dsv_rt_,gpus_,r,l,next,m,true,route_scale_,swiglu_limit_,norm_eps_,hc_eps_,hc_sinkhorn_iters_,st);
+        tail(dsv_rt_,gpus_,r,l,next,m,true,route_scale_,swiglu_limit_,norm_eps_,hc_eps_,hc_sinkhorn_iters_,st,
+             can_cross?&g.mtp_layers[s+1]:nullptr,can_cross?g.mtp_swa_kv_cache[s+1]:nullptr);
+        next_front_precomputed=can_cross;
     }
-    draft_head(dsv_rt_,gpus_,r,tp_size_,b,sampled,st);
+    draft_head(dsv_rt_,gpus_,r,tp_size_,b,sampled,store_logits,st);
 }
 void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<GenerationRequest*>& reqs,
-        const std::vector<int32_t>& anchors,const std::vector<int32_t>& apos,std::vector<std::vector<int32_t>>& out) {
+        const std::vector<int32_t>& anchors,const std::vector<int32_t>& apos,bool store_logits,
+        std::vector<std::vector<int32_t>>& out) {
     out.resize(reqs.size());
     constexpr int batch_cap=VMAX/DSPARK_VERIFY_W;
     for(size_t off=0;off<reqs.size();off+=batch_cap) {
@@ -638,14 +860,25 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
             sampled|=temps[i]>0;
             for(int j=0;j<DSPARK_BLOCK;++j) { int row=i*DSPARK_BLOCK+j; pos[row]=apos[off+i]+1+j; slots[row]=draft_tmp_slot_base_+row; }
         }
+        // Only materialize FP32 draft logits when at least one request in this draft batch is sampled
+        // (keeps pure-greedy drafts 100% deterministic with zero extra HBM writes).
+        const bool do_store_logits=(store_logits && tp_size_==4);
+        if(do_store_logits && sampled) {
+            // If a batch mixes greedy (temp=0) and sampled rows, pass temp=0 to markov_draft? No:
+            // markov_draft skips logits_out when HAS_SAMPLED && temp==0. Since pure-greedy drafts
+            // use HAS_SAMPLED==0 (which writes logits_out for ALL rows!), pure greedy requests store
+            // exact argmax draft logits with zero noise when sampled==false!
+            // For mixed greedy+sampled draft batches, run greedy rows separately or use tiny temp only for mixed.
+            for(int i=0;i<b;++i) if(temps[i]<=0.f) temps[i]=1e-5f;
+        }
         for(int r=0;r<tp_size_;++r) {
             device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
             upload(g.dyn_ids,ids.data(),m,st); upload(g.dyn_pos,pos.data(),m,st); upload(g.dyn_loc,slots.data(),m,st);
             upload(g.draft_req_slots,rs.data(),b,st); upload(g.draft_anchor_pos,apos.data()+off,b,st);
             upload(g.markov_anchors,a.data(),b,st); upload(g.markov_temps,temps.data(),b,st);
         }
-        if(tp_size_==4) graph_or_eager(gpu_rt_,draft_graphs_,enable_hip_graphs_,2*b+sampled,[&](int r){
-            emit_dspark_draft_graph_body(r,b,sampled);
+        if(tp_size_==4) graph_or_eager(gpu_rt_,draft_graphs_,enable_hip_graphs_,(2*b+sampled)*2+do_store_logits,[&](int r){
+            emit_dspark_draft_graph_body(r,b,sampled,do_store_logits);
         });
         else {
             for(int r=0;r<tp_size_;++r) {device(r); draft_start(dsv_rt_,gpus_,r,tp_size_,b,norm_eps_,gpu_rt_.stream(r));}
@@ -668,16 +901,28 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
                     ops::store_kv_v4_bf16(g.c2_latent_tmp,g.dyn_loc,g.mtp_swa_kv_cache[s],m,PS,PB,false,st);
                     attention(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,192,false,true,tp_size_,st);
                 }
-                portable_tail(gpu_rt_,gpus_,[&](int r)->auto&{return gpus_[r].mtp_layers[s];},
+                portable_tail(gpu_rt_,dsv_rt_,gpus_,[&](int r)->auto&{return gpus_[r].mtp_layers[s];},
                     [&](int r){auto& g=gpus_[r];return s+1<NUM_MTP?g.mtp_layers[s+1].attn_norm:g.mtp_final_norm;},
                     [&](auto p,int n){tp_allreduce_bf16(p,n);},
                     m,true,false,vision_cfg_.image_token_id,norm_eps_,hc_eps_,hc_sinkhorn_iters_,route_scale_,swiglu_limit_);
             }
-            for(int r=0;r<tp_size_;++r) {device(r); draft_head(dsv_rt_,gpus_,r,tp_size_,b,sampled,gpu_rt_.stream(r));}
+            for(int r=0;r<tp_size_;++r) {device(r); draft_head(dsv_rt_,gpus_,r,tp_size_,b,sampled,false,gpu_rt_.stream(r));}
+        }
+        if(do_store_logits) {
+            for(int r=0;r<tp_size_;++r) {
+                device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+                const size_t req_elems=size_t(DSPARK_BLOCK)*g.shard_rows;
+                for(int i=0;i<b;++i) {
+                    copy_dev(g.draft_logits_cache+size_t(rs[i])*req_elems,g.draft_logits_f32+size_t(i)*req_elems,req_elems,st);
+                }
+            }
         }
         device(0); std::vector<int64_t> result(m); download(result.data(),gpus_[0].markov_draft_out,m,gpu_rt_.stream(0));
         sync(gpu_rt_.stream(0));
-        for(int i=0;i<b;++i) out[off+i].assign(result.begin()+i*DSPARK_BLOCK,result.begin()+(i+1)*DSPARK_BLOCK);
+        for(int i=0;i<b;++i) {
+            out[off+i].assign(result.begin()+i*DSPARK_BLOCK,result.begin()+(i+1)*DSPARK_BLOCK);
+            req_states_.at(reqs[off+i]->request_id).has_draft_logits=do_store_logits;
+        }
     }
 }
 
@@ -797,7 +1042,10 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
         int id=so.next_token_ids.back();
         if(dspark_enabled_ && !terminal(req,id,eos_ids_,1) && end+DSPARK_BLOCK<=std::min(max_pos_embed_,gpus_[0].max_req_stride)) {
             std::vector<std::vector<int32_t>> drafts;
-            run_dspark_draft_batch({&req},{id},{end-1},drafts); so.draft_next_tokens=std::move(drafts[0]);
+            const bool need_logits=!req.needs_slow_sampling() &&
+                req.sampling.top_k<=0 && req.sampling.top_p>=1.f && req.sampling.min_p<=0.f && !req.sampling.seed.has_value();
+            run_dspark_draft_batch({&req},{id},{end-1},need_logits,drafts);
+            so.draft_next_tokens=std::move(drafts[0]);
         }
     }
     barrier(gpu_rt_);
@@ -806,13 +1054,344 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
     return so;
 }
 
+std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
+        GenerationRequest& req,int start,int end,bool last,int max_layers,ExecutionLane,bool) {
+    if(max_layers<=0 || max_layers>=num_layers_ || end-start>MAX_PREFILL_CHUNK) {
+        req.prefill_layer_cursor=0;
+        if(prefill_slice_.active && prefill_slice_.req_id==req.request_id) prefill_slice_={};
+        return {true,prefill_chunk(req,start,end,last,true)};
+    }
+    auto t0=Clock::now();
+    if(start<0 || start>=end || end>req.prompt_len() || end>int(req.kv_slot_ids.size()) || end>max_pos_embed_)
+        throw std::invalid_argument("invalid DeepSeek prefill slice extent");
+    const int slot=acquire_req_slot(req.request_id); auto& state=req_states_.at(req.request_id);
+    const bool resuming=(prefill_slice_.active && prefill_slice_.req_id==req.request_id &&
+                         req.prefill_layer_cursor>0 && prefill_slice_.next_layer==req.prefill_layer_cursor &&
+                         prefill_slice_.end==end);
+    if(!resuming) {
+        if(state.committed_len!=start && (start&1)) --start;
+        if(end-start>MAX_PREFILL_CHUNK) {
+            req.prefill_layer_cursor=0;
+            prefill_slice_={};
+            return {true,prefill_chunk(req,start,end,last,true)};
+        }
+        sync_req_to_token(slot,req.kv_slot_ids,end);
+        const int m=end-start;
+        const auto ids=req.prompt_token_ids.data()+start, loc=req.kv_slot_ids.data()+start;
+        std::vector<int32_t> pos(m),kpos(m),kslot(m);
+        for(int i=0;i<m;++i) {
+            pos[i]=start+i; kpos[i]=std::max(0,pos[i]-1);
+            kslot[i]=(pos[i]&1)?loc[i]:-1;
+        }
+        history_before(req,start,pad_token_id_,state.engram_hist);
+        auto hashes=engram_hasher_.hash_sequence(ids,m,start,state.engram_hist,std::min(3,start));
+        prefill_slice_.active=true;
+        prefill_slice_.req_id=req.request_id;
+        prefill_slice_.start=start;
+        prefill_slice_.end=end;
+        prefill_slice_.last=last;
+        prefill_slice_.slot_id=slot;
+        prefill_slice_.next_layer=0;
+        prefill_slice_.pos=std::move(pos);
+        prefill_slice_.loc.assign(loc,loc+m);
+        prefill_slice_.engram_h={layer_hashes(hashes.data(),m,0),layer_hashes(hashes.data(),m,1)};
+        uint16_t* parts[kMaxGpus]{};
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+            ensure_idx_scores_cap(r,std::min(m,VMAX),end);
+            upload(g.dyn_ids,ids,m,st); upload(g.dyn_pos,prefill_slice_.pos.data(),m,st); upload(g.dyn_loc,loc,m,st);
+            ops::fill_i32(g.dyn_req,slot,m,st);
+            upload(g.prefill_pos_c2,kpos.data(),m,st); upload(g.prefill_idx_k_slots,kslot.data(),m,st);
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+            ops::embed_lookup_shard_bf16(g.dyn_ids,g.embed_w,g.sub_out,m,H,g.vocab_start,g.vocab_start+g.shard_rows,st);
+            parts[r]=g.sub_out;
+        }
+        tp_allreduce_bf16(parts,m*H);
+        bool vl=false;
+        const auto& images=req.multimodal.images;
+        if(!images.empty()) {
+            auto& types=state.token_types;
+            if(types.empty()) {
+                types.assign(req.prompt_len(),TOK_TEXT);
+                int cursor=0;
+                for(const auto& img:images) {
+                    while(cursor<req.prompt_len() && req.prompt_token_ids[cursor]!=vision_cfg_.image_token_id) ++cursor;
+                    const int ds=vision_cfg_.downsample_ratio,rows=(img.grid_h+ds-1)/ds,cols=(img.grid_w+ds-1)/ds;
+                    if(cursor+2+rows*(cols+1)>req.prompt_len()) throw std::invalid_argument("incomplete vision span");
+                    types[cursor++]=TOK_IMAGE_START;
+                    for(int y=0;y<rows;++y) {
+                        std::fill_n(types.data()+cursor,cols,TOK_IMAGE); cursor+=cols; types[cursor++]=TOK_IMAGE_NEWLINE;
+                    }
+                    types[cursor++]=TOK_IMAGE_END;
+                }
+            }
+            auto p=types.begin();
+            for(size_t j=0;j<images.size();++j) {
+                p=std::find(p,types.end(),TOK_IMAGE_START);
+                auto q=std::find(p,types.end(),TOK_IMAGE_END);
+                if(q==types.end()) throw std::invalid_argument("missing image delimiters");
+                int base=int(p-types.begin()),limit=int(q-types.begin())+1;
+                p=q+1;
+                int a=std::max(start,base), b=std::min(end,limit); if(a>=b) continue;
+                vl=true;
+                auto& cache=req.multimodal.encoded_bf16_host;
+                auto image=cache.find(int(j));
+                if(image==cache.end()) {
+                    device(0); image=cache.emplace(int(j),vision_gpu_.encode_image_to_host_bf16(images[j])).first;
+                }
+                size_t row=std::count(types.begin()+base,types.begin()+a,TOK_IMAGE);
+                for(int i=a;i<b;) {
+                    int n=std::min(1024,b-i),count=int(std::count(types.begin()+i,types.begin()+i+n,TOK_IMAGE));
+                    if((row+count)*H>image->second.size()) throw std::invalid_argument("vision aligner row count mismatch");
+                    for(int r=0;r<tp_size_;++r) {
+                        device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+                        upload(g.prefill_vis_emb,image->second.data()+row*H,size_t(count)*H,st);
+                        ops::scatter_vision_span_bf16(g.sub_out,i-start,types.data()+i,n,g.img_start_dev,g.img_end_dev,
+                            g.img_nl_dev,g.prefill_vis_emb,H,st);
+                    }
+                    row+=count; i+=n;
+                }
+            }
+            req.multimodal.encoded=req.multimodal.encoded_bf16_host.size()==images.size();
+        }
+        prefill_slice_.vl=vl;
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+            ops::expand_hc4_bf16(g.sub_out,g.res_hc_a,m,H,st);
+            ops::rmsnorm_bf16_f32w(g.sub_out,g.layers[0].attn_norm,false,g.norm_buf,m,H,norm_eps_,st);
+            copy_dev(g.slice_ids,g.dyn_ids,m,st);
+            copy_dev(g.slice_pos,g.dyn_pos,m,st);
+            copy_dev(g.slice_loc,g.dyn_loc,m,st);
+            copy_dev(g.slice_req,g.dyn_req,m,st);
+            copy_dev(g.slice_pos_c2,g.prefill_pos_c2,m,st);
+            copy_dev(g.slice_idx_k_slots,g.prefill_idx_k_slots,m,st);
+        }
+    } else {
+        const int m=prefill_slice_.end-prefill_slice_.start;
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+            copy_dev(g.res_hc_a,g.slice_res_hc,size_t(m)*HC*H,st);
+            copy_dev(g.norm_buf,g.slice_norm,size_t(m)*H,st);
+            copy_dev(g.pre_buf_a,g.slice_pre_a,size_t(m)*4,st);
+            if(dspark_enabled_ && prefill_slice_.next_layer>dspark_target_layers_[0]) {
+                copy_dev(g.dspark_feat,g.slice_dspark_feat,size_t(m)*NUM_MTP*H,st);
+            }
+            copy_dev(g.dyn_ids,g.slice_ids,m,st);
+            copy_dev(g.dyn_pos,g.slice_pos,m,st);
+            copy_dev(g.dyn_loc,g.slice_loc,m,st);
+            copy_dev(g.dyn_req,g.slice_req,m,st);
+            copy_dev(g.prefill_pos_c2,g.slice_pos_c2,m,st);
+            copy_dev(g.prefill_idx_k_slots,g.slice_idx_k_slots,m,st);
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+        }
+    }
+    const int m=prefill_slice_.end-prefill_slice_.start;
+    const int l_begin=prefill_slice_.next_layer;
+    const int l_end=std::min(num_layers_,l_begin+max_layers);
+    const auto ids=req.prompt_token_ids.data()+prefill_slice_.start;
+    for(int l=l_begin;l<l_end;++l) {
+        int ei=gpus_[0].layers[l].engram_idx;
+        run_prefill_layer(l,m,prefill_slice_.start,prefill_slice_.slot_id,ids,prefill_slice_.loc.data(),
+                          prefill_slice_.vl,ei>=0?prefill_slice_.engram_h[ei].data():nullptr,dspark_enabled_);
+    }
+    prefill_slice_.next_layer=l_end;
+    if(l_end<num_layers_) {
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+            copy_dev(g.slice_res_hc,g.res_hc_a,size_t(m)*HC*H,st);
+            copy_dev(g.slice_norm,g.norm_buf,size_t(m)*H,st);
+            copy_dev(g.slice_pre_a,g.pre_buf_a,size_t(m)*4,st);
+            if(dspark_enabled_ && l_end>dspark_target_layers_[0]) {
+                copy_dev(g.slice_dspark_feat,g.dspark_feat,size_t(m)*NUM_MTP*H,st);
+            }
+        }
+        barrier(gpu_rt_);
+        check_tile_guard(pinned_guard_);
+        req.prefill_layer_cursor=l_end;
+        StepOutput so;
+        so.step_ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+        return {false,std::move(so)};
+    }
+    if(dspark_enabled_) run_dspark_commit_kv(m,prefill_slice_.pos.data(),prefill_slice_.loc.data(),true);
+    state.committed_len=prefill_slice_.end;
+    history_before(req,prefill_slice_.end,pad_token_id_,state.engram_hist);
+    StepOutput so;
+    if(prefill_slice_.last) {
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; lm_head(dsv_rt_,g,g.norm_buf+size_t(m-1)*H,1,true,gpu_rt_.stream(r));
+        }
+        std::vector<std::vector<int32_t>> acc; std::vector<std::vector<TokenLogprobInfo>> lp;
+        sample_rows_gpu_zero_d2h({GpuSampleJob{&req,0,1,false,nullptr,0}},1,false,acc,lp);
+        so.next_token_ids=std::move(acc[0]); so.token_logprobs=std::move(lp[0]);
+        int id=so.next_token_ids.back();
+        if(dspark_enabled_ && !terminal(req,id,eos_ids_,1) &&
+           prefill_slice_.end+DSPARK_BLOCK<=std::min(max_pos_embed_,gpus_[0].max_req_stride)) {
+            std::vector<std::vector<int32_t>> drafts;
+            const bool need_logits=!req.needs_slow_sampling() &&
+                req.sampling.top_k<=0 && req.sampling.top_p>=1.f && req.sampling.min_p<=0.f && !req.sampling.seed.has_value();
+            run_dspark_draft_batch({&req},{id},{prefill_slice_.end-1},need_logits,drafts);
+            so.draft_next_tokens=std::move(drafts[0]);
+        }
+    }
+    req.prefill_layer_cursor=0;
+    prefill_slice_={};
+    barrier(gpu_rt_);
+    check_tile_guard(pinned_guard_);
+    so.step_ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+    return {true,std::move(so)};
+}
+
+std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batch(
+        const std::vector<GenerationRequest*>& reqs) {
+    std::unordered_map<std::string,StepOutput> out;
+    if(reqs.empty()) return out;
+    // Group requests into packed batches of up to MAX_PREFILL_CHUNK total tokens
+    // (single requests > MAX_PREFILL_CHUNK or multimodal requests fall back to prefill_chunk).
+    std::vector<GenerationRequest*> batch;
+    auto flush_batch=[&]() {
+        if(batch.empty()) return;
+        if(batch.size()==1) {
+            auto* r=batch[0];
+            out.emplace(r->request_id,prefill_chunk(*r,r->prefill_cursor,r->prompt_len(),true,false));
+            batch.clear();
+            return;
+        }
+        auto t0=Clock::now();
+        const int nb=int(batch.size());
+        std::vector<int> starts(nb),ends(nb),rslots(nb),last_rows(nb);
+        std::vector<int32_t> ids,pos,loc,req_col,kpos,kslot;
+        std::vector<int64_t> h0,h1;
+        int max_end=0;
+        for(int i=0;i<nb;++i) {
+            auto& q=*batch[i];
+            int s=q.prefill_cursor, e=q.prompt_len();
+            const int slot=acquire_req_slot(q.request_id);
+            auto& state=req_states_.at(q.request_id);
+            if(state.committed_len!=s && (s&1)) --s;
+            sync_req_to_token(slot,q.kv_slot_ids,e);
+            starts[i]=s; ends[i]=e; rslots[i]=slot;
+            max_end=std::max(max_end,e);
+            const int len=e-s;
+            history_before(q,s,pad_token_id_,state.engram_hist);
+            auto hashes=engram_hasher_.hash_sequence(q.prompt_token_ids.data()+s,len,s,state.engram_hist,std::min(3,s));
+            auto lh0=layer_hashes(hashes.data(),len,0), lh1=layer_hashes(hashes.data(),len,1);
+            h0.insert(h0.end(),lh0.begin(),lh0.end());
+            h1.insert(h1.end(),lh1.begin(),lh1.end());
+            for(int j=0;j<len;++j) {
+                const int p=s+j, sl=q.kv_slot_ids.at(p);
+                ids.push_back(q.prompt_token_ids.at(p));
+                pos.push_back(p);
+                loc.push_back(sl);
+                req_col.push_back(slot);
+                kpos.push_back(std::max(0,p-1));
+                kslot.push_back((p&1)?sl:-1);
+            }
+            last_rows[i]=int(ids.size())-1;
+        }
+        const int m=int(ids.size());
+        uint16_t* parts[kMaxGpus]{};
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+            ensure_idx_scores_cap(r,std::min(m,VMAX),max_end);
+            upload(g.dyn_ids,ids.data(),m,st);
+            upload(g.dyn_pos,pos.data(),m,st);
+            upload(g.dyn_loc,loc.data(),m,st);
+            upload(g.dyn_req,req_col.data(),m,st);
+            upload(g.prefill_pos_c2,kpos.data(),m,st);
+            upload(g.prefill_idx_k_slots,kslot.data(),m,st);
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+            ops::embed_lookup_shard_bf16(g.dyn_ids,g.embed_w,g.sub_out,m,H,g.vocab_start,g.vocab_start+g.shard_rows,st);
+            parts[r]=g.sub_out;
+        }
+        tp_allreduce_bf16(parts,m*H);
+        for(int r=0;r<tp_size_;++r) {
+            device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+            ops::expand_hc4_bf16(g.sub_out,g.res_hc_a,m,H,st);
+            ops::rmsnorm_bf16_f32w(g.sub_out,g.layers[0].attn_norm,false,g.norm_buf,m,H,norm_eps_,st);
+        }
+        // Notice `start = max_end - m` so `start + m == max_end`, giving exact `lmax` for every packed request!
+        const int lmax_start=max_end-m;
+        for(int l=0;l<num_layers_;++l) {
+            int ei=gpus_[0].layers[l].engram_idx;
+            run_prefill_layer(l,m,lmax_start,0,ids.data(),loc.data(),false,
+                              ei==0?h0.data():(ei==1?h1.data():nullptr),dspark_enabled_);
+        }
+        if(dspark_enabled_) run_dspark_commit_kv(m,pos.data(),loc.data(),true);
+        // Gather the final hidden row of each packed request (`nb <= VMAX`) and sample together!
+        for(int off=0;off<nb;off+=VMAX) {
+            const int sb=std::min(VMAX,nb-off);
+            std::vector<int32_t> sub_last(last_rows.begin()+off,last_rows.begin()+off+sb);
+            for(int r=0;r<tp_size_;++r) {
+                device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
+                upload(g.prefill_tok_idx,sub_last.data(),sb,st);
+                ops::gather_rows_bf16(g.norm_buf,g.prefill_tok_idx,g.prefill_moe_in,sb,H,st);
+                lm_head(dsv_rt_,g,g.prefill_moe_in,sb,true,st);
+            }
+            std::vector<GpuSampleJob> jobs;
+            jobs.reserve(sb);
+            for(int i=0;i<sb;++i) jobs.push_back({batch[off+i],i,1,false,nullptr,0});
+            std::vector<std::vector<int32_t>> acc; std::vector<std::vector<TokenLogprobInfo>> lp;
+            sample_rows_gpu_zero_d2h(jobs,sb,false,acc,lp);
+            std::vector<GenerationRequest*> d_reqs;
+            std::vector<int32_t> d_anc,d_apos;
+            bool any_need_logits=false;
+            for(int i=0;i<sb;++i) {
+                auto& q=*batch[off+i];
+                auto& state=req_states_.at(q.request_id);
+                state.committed_len=ends[off+i];
+                history_before(q,ends[off+i],pad_token_id_,state.engram_hist);
+                StepOutput so;
+                so.next_token_ids=std::move(acc[i]);
+                so.token_logprobs=std::move(lp[i]);
+                so.accepted_count=int(so.next_token_ids.size());
+                int id=so.next_token_ids.back();
+                if(dspark_enabled_ && !terminal(q,id,eos_ids_,1) &&
+                   ends[off+i]+DSPARK_BLOCK<=std::min(max_pos_embed_,gpus_[0].max_req_stride)) {
+                    d_reqs.push_back(&q); d_anc.push_back(id); d_apos.push_back(ends[off+i]-1);
+                    any_need_logits|=(!q.needs_slow_sampling() &&
+                                      q.sampling.top_k<=0 && q.sampling.top_p>=1.f && q.sampling.min_p<=0.f && !q.sampling.seed.has_value());
+                }
+                out.emplace(q.request_id,std::move(so));
+            }
+            if(!d_reqs.empty()) {
+                std::vector<std::vector<int32_t>> drafts;
+                run_dspark_draft_batch(d_reqs,d_anc,d_apos,any_need_logits,drafts);
+                for(size_t i=0;i<d_reqs.size();++i) out.at(d_reqs[i]->request_id).draft_next_tokens=std::move(drafts[i]);
+            }
+        }
+        barrier(gpu_rt_);
+        check_tile_guard(pinned_guard_);
+        double ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+        for(auto* q:batch) out.at(q->request_id).step_ms=ms;
+        batch.clear();
+    };
+    int cur_toks=0;
+    for(auto* q:reqs) {
+        int s=q->prefill_cursor, e=q->prompt_len();
+        int pad_even=(s&1)?1:0;
+        int rem=e-s+pad_even;
+        if(!q->multimodal.empty() || rem<=0 || rem>MAX_PREFILL_CHUNK) {
+            flush_batch(); cur_toks=0;
+            out.emplace(q->request_id,prefill_chunk(*q,s,e,true,false));
+            continue;
+        }
+        if(cur_toks+rem>MAX_PREFILL_CHUNK || int(batch.size())>=MAX_BATCH) {
+            flush_batch(); cur_toks=0;
+        }
+        batch.push_back(q);
+        cur_toks+=rem;
+    }
+    flush_batch();
+    return out;
+}
+
 // Ordinary decode and speculative verification share the forward, sampling and
 // commit machinery. A one-row block is decode; a six-row block includes five
 // predictions. The output's last token has NOT been input to the target yet.
 namespace {
 template<class Forward,class Sample,class Commit,class Draft,class Acquire,class Sync,class States,class G>
 std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<GenerationRequest*>& reqs,int width,
-        bool dspark,const std::unordered_set<int32_t>& eos,const Dsv41EngramHasher& hasher,int pad,int maxpos,
+        bool dspark,bool can_sharded_accept,const std::unordered_set<int32_t>& eos,const Dsv41EngramHasher& hasher,int pad,int maxpos,
         rt::GpuRuntime& rt,G* gs,States& states,const uint32_t* guard,Acquire acquire,Sync sync_table,
         Forward forward,Sample sample,Commit commit,Draft draft) {
     std::unordered_map<std::string,StepOutput> result; const int cap=VMAX/width;
@@ -820,8 +1399,10 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
         auto t0=Clock::now();
         const int b=int(std::min<size_t>(cap,reqs.size()-off)),m=b*width;
         std::vector<GenerationRequest*> qs(reqs.begin()+off,reqs.begin()+off+b);
-        std::vector<int32_t> ids(m),pos(m),loc(m),rs(m),argmax;
-        std::vector<int64_t> hashes(size_t(m)*2*Model::ENGRAM_HASH_COLS); bool greedy=true;
+        std::vector<int32_t> ids(m),pos(m),loc(m),rs(m),argmax,sacc_correct;
+        std::vector<int64_t> hashes(size_t(m)*2*Model::ENGRAM_HASH_COLS),sacc_bonus;
+        bool greedy=true;
+        bool use_sharded_accept=(can_sharded_accept && width>1 && b<=16);
         for(int i=0;i<b;++i) {
             auto& q=*qs[i]; int start=q.total_len()-1, slot=acquire(q.request_id);
             auto& state=states.at(q.request_id); int32_t hist[3];
@@ -833,9 +1414,14 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 hasher.hash_single(ids[row],pos[row],hist,hashes.data()+size_t(row)*2*Model::ENGRAM_HASH_COLS);
                 shift_history(hist,ids[row]);
             }
-            greedy=greedy && q.sampling.is_greedy() && !q.needs_slow_sampling();
+            const auto& sp=q.sampling;
+            const bool simple_greedy=sp.is_greedy() && !q.needs_slow_sampling();
+            greedy=greedy && simple_greedy;
+            const bool simple_temp=!q.needs_slow_sampling() && sp.top_k<=0 && sp.top_p>=1.f && sp.min_p<=0.f && !sp.seed.has_value();
+            use_sharded_accept=use_sharded_accept && simple_temp && state.has_draft_logits;
         }
-        forward(qs,width,ids,pos,loc,rs,hashes,dspark,greedy,argmax);
+        if(greedy) use_sharded_accept=false;
+        forward(qs,width,ids,pos,loc,rs,hashes,dspark,greedy,use_sharded_accept,sacc_correct,sacc_bonus,argmax);
         std::vector<std::vector<int32_t>> acc(b); std::vector<std::vector<TokenLogprobInfo>> lp(b);
         if(greedy) {
             for(int i=0;i<b;++i) {
@@ -845,10 +1431,26 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                     if(terminal(q,id,eos,++generated) || j+1==width || id!=q.pending_draft_tokens[j]) break;
                 }
             }
+        } else if(use_sharded_accept) {
+            for(int i=0;i<b;++i) {
+                auto& q=*qs[i]; int generated=int(q.output_token_ids.size());
+                const int clen=std::clamp(sacc_correct[i],0,width-1);
+                bool stopped=false;
+                for(int j=0;j<clen;++j) {
+                    int id=q.pending_draft_tokens[j]; acc[i].push_back(id);
+                    if(terminal(q,id,eos,++generated)) { stopped=true; break; }
+                }
+                if(!stopped) {
+                    int bonus=int(sacc_bonus[i]);
+                    acc[i].push_back(bonus);
+                }
+            }
         } else sample(qs,width,m,acc,lp);
         std::vector<int32_t> keep,cp,cl,at,ap; std::vector<GenerationRequest*> active;
+        bool any_need_draft_logits=false;
         for(int i=0;i<b;++i) {
             auto& q=*qs[i]; auto& state=states.at(q.request_id); const int row=i*width;
+            state.has_draft_logits=false;
             history_before(q,pos[row],pad,state.engram_hist);
             for(int j=0;j<int(acc[i].size());++j) {
                 keep.push_back(row+j); cp.push_back(pos[row+j]); cl.push_back(loc[row+j]); shift_history(state.engram_hist,ids[row+j]);
@@ -858,6 +1460,9 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
             if(dspark && !terminal(q,id,eos,int(q.output_token_ids.size()+acc[i].size())) &&
                state.committed_len+Model::DSPARK_BLOCK<=std::min(maxpos,gs[0].max_req_stride)) {
                 active.push_back(&q); at.push_back(id); ap.push_back(state.committed_len-1);
+                const auto& sp=q.sampling;
+                any_need_draft_logits|=(!q.needs_slow_sampling() &&
+                                        sp.top_k<=0 && sp.top_p>=1.f && sp.min_p<=0.f && !sp.seed.has_value());
             }
             auto& so=result[q.request_id]; so.accepted_count=int(acc[i].size()); so.used_spec_decode=width>1;
             so.spec_steps_executed=width>1; so.spec_draft_tokens_proposed=width>1?(width-1):0;
@@ -875,7 +1480,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
             }
             commit(n,cp.data(),cl.data());
             std::vector<std::vector<int32_t>> next;
-            draft(active,at,ap,next);
+            draft(active,at,ap,any_need_draft_logits,next);
             for(size_t i=0;i<active.size();++i) result[active[i]->request_id].draft_next_tokens=std::move(next[i]);
         }
         barrier(rt);
@@ -889,7 +1494,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
 
 std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::decode_step(const std::vector<GenerationRequest*>& reqs) {
     // decode_step must ignore any old speculative plan still on the request.
-    return verify_batch(reqs,1,dspark_enabled_,eos_ids_,engram_hasher_,pad_token_id_,max_pos_embed_,gpu_rt_,gpus_,req_states_,pinned_guard_,
+    return verify_batch(reqs,1,dspark_enabled_,false,eos_ids_,engram_hasher_,pad_token_id_,max_pos_embed_,gpu_rt_,gpus_,req_states_,pinned_guard_,
         [&](const auto& id){return acquire_req_slot(id);},[&](auto&&... v){sync_req_to_token(v...);},
         [&](auto&&... v){run_decode_verify_forward(v...);},
         [&](auto& qs,int,int m,auto& a,auto& lp){std::vector<GpuSampleJob> jobs;
@@ -901,7 +1506,8 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::spec_decode_
     if(!dspark_enabled_ || std::any_of(reqs.begin(),reqs.end(),[&](const auto* q){
         return q->pending_draft_tokens.size()!=DSPARK_BLOCK || q->total_len()+DSPARK_BLOCK>std::min(gpus_[0].max_req_stride,max_pos_embed_);
     })) return decode_step(reqs);
-    return verify_batch(reqs,DSPARK_VERIFY_W,true,eos_ids_,engram_hasher_,pad_token_id_,max_pos_embed_,gpu_rt_,gpus_,req_states_,pinned_guard_,
+    const bool can_sacc=(tp_size_==4 && dsv_rt_.aux_dspark_sharded_accept_xgmi!=nullptr);
+    return verify_batch(reqs,DSPARK_VERIFY_W,true,can_sacc,eos_ids_,engram_hasher_,pad_token_id_,max_pos_embed_,gpu_rt_,gpus_,req_states_,pinned_guard_,
         [&](const auto& id){return acquire_req_slot(id);},[&](auto&&... v){sync_req_to_token(v...);},
         [&](auto&&... v){run_decode_verify_forward(v...);},
         [&](auto& qs,int w,int m,auto& a,auto& lp){std::vector<GpuSampleJob> jobs;
@@ -985,6 +1591,10 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
             if(k!=2) tr.bitmask_row=-1;
         }
     }
+    std::vector<float> h_top_vals(size_t(tp_size_)*rows*64);
+    std::vector<int32_t> h_top_ids(size_t(tp_size_)*rows*64);
+    std::vector<float> h_stats(size_t(tp_size_)*rows*4);
+    std::vector<float> h_scaled_stats(need_scaled_z?size_t(tp_size_)*rows*4:0);
     for(int r=0;r<tp_size_;++r) {
         device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
         if(compute_head) lm_head(dsv_rt_,g,g.norm_buf,rows,true,st);
@@ -1005,16 +1615,23 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
         };
         if(need_scaled_z) {
             summarize(inv_temp.data());
-            for(int row=0;row<rows;++row) download(initial[row*tp_size_+r].scaled.data(),g.stoch_stats+row*4,4,st);
+            download(h_scaled_stats.data()+size_t(r)*rows*4,g.stoch_stats,size_t(rows)*4,st);
         }
         summarize(unit.data());
-        for(int row=0;row<rows;++row) {
-            auto& s=initial[row*tp_size_+r];
-            download(s.values.data(),g.stoch_top_vals+row*64,64,st); download(s.ids.data(),g.stoch_top_ids+row*64,64,st);
-            download(s.stats.data(),g.stoch_stats+row*4,4,st);
-        }
+        download(h_top_vals.data()+size_t(r)*rows*64,g.stoch_top_vals,size_t(rows)*64,st);
+        download(h_top_ids.data()+size_t(r)*rows*64,g.stoch_top_ids,size_t(rows)*64,st);
+        download(h_stats.data()+size_t(r)*rows*4,g.stoch_stats,size_t(rows)*4,st);
     }
     barrier(gpu_rt_);
+    for(int r=0;r<tp_size_;++r) {
+        for(int row=0;row<rows;++row) {
+            auto& s=initial[row*tp_size_+r];
+            std::copy_n(h_top_vals.data()+(size_t(r)*rows+row)*64,64,s.values.data());
+            std::copy_n(h_top_ids.data()+(size_t(r)*rows+row)*64,64,s.ids.data());
+            std::copy_n(h_stats.data()+(size_t(r)*rows+row)*4,4,s.stats.data());
+            if(need_scaled_z) std::copy_n(h_scaled_stats.data()+(size_t(r)*rows+row)*4,4,s.scaled.data());
+        }
+    }
     thread_local std::mt19937_64 rng(std::random_device{}());
     std::uniform_real_distribution<double> uniform(0,1);
     using Candidate=std::pair<float,int32_t>;

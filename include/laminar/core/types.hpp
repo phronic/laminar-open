@@ -55,7 +55,7 @@ struct TokenLogprobInfo {
 
 struct SamplingParams {
     float temperature = 0.7f;
-    float top_p = 0.95f;
+    float top_p = 1.0f;
     int top_k = -1;
     float min_p = 0.0f;
     int max_tokens = 0;  // <= 0: default to remaining context window (max_cap - prompt_len)

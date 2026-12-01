@@ -339,7 +339,7 @@ SamplingParams parse_sampling_params(const Json& body) {
         if (!body.at("top_p").is_number()) {
             throw std::invalid_argument("`top_p` must be a number");
         }
-        double tp = body.at("top_p").as_double(0.95);
+        double tp = body.at("top_p").as_double(1.0);
         if (!std::isfinite(tp) || tp <= 0.0 || tp > 1.0) {
             throw std::invalid_argument("`top_p` must be in (0, 1]");
         }

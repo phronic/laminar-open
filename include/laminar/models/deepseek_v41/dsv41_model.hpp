@@ -78,6 +78,7 @@ public:
     static constexpr int MAX_BATCH = 64;
     static constexpr int MAX_VERIFY_ROWS = 48;       // up to B=8 * 6 = 48 for fused megakernel verify
     static constexpr int MAX_PREFILL_CHUNK = 4096;
+    static constexpr int MAX_PREFILL_MOE_TILE = 1024; // matches dsv41_mxfp4_moe::MAX_ROWS
     static constexpr int ENGRAM_HEAD_DIM = 256;
     static constexpr int ENGRAM_HASH_COLS = 24;
 
@@ -160,6 +161,11 @@ public:
     // 4. Execution
     StepOutput prefill_chunk(
         GenerationRequest& req, int chunk_start, int chunk_end, bool is_last_chunk, bool use_bulk_priority = false) override;
+    std::pair<bool, StepOutput> prefill_chunk_sliced(
+        GenerationRequest& req, int chunk_start, int chunk_end, bool is_last_chunk,
+        int max_layers, ExecutionLane lane = ExecutionLane::FullChip, bool enable_phase_gate = false) override;
+    std::unordered_map<std::string, StepOutput> prefill_batch(
+        const std::vector<GenerationRequest*>& reqs) override;
 
     std::unordered_map<std::string, StepOutput> decode_step(
         const std::vector<GenerationRequest*>& reqs) override;
@@ -198,11 +204,13 @@ private:
         uint8_t* wo_b_s8 = nullptr;              // raw UE8M0 [160, 64]
 
         // mHC (attn & ffn)
-        float* hc_attn_fn_f32 = nullptr;         // [24, 20480] FP32 (prefill)
+        float* hc_attn_fn_f32 = nullptr;         // [24, 20480] FP32
+        uint16_t* hc_attn_fn_bf16 = nullptr;     // [24, 20480] BF16 (fast MFMA prefill)
         uint16_t* hc_attn_fn_pack = nullptr;     // packed BF16 MFMA (decode)
         float* hc_attn_base = nullptr;           // [24] FP32
         float* hc_attn_scale = nullptr;          // [3] FP32
         float* hc_ffn_fn_f32 = nullptr;          // [24, 20480] FP32
+        uint16_t* hc_ffn_fn_bf16 = nullptr;      // [24, 20480] BF16 (fast MFMA prefill)
         uint16_t* hc_ffn_fn_pack = nullptr;      // packed BF16 MFMA
         float* hc_ffn_base = nullptr;            // [24] FP32
         float* hc_ffn_scale = nullptr;           // [3] FP32
@@ -321,6 +329,7 @@ private:
         uint32_t* ctl_aux_emb = nullptr;         // [64] ctl[0]=1
         uint32_t* ctl_aux_eng = nullptr;         // [64] ctl[0]=1
         uint32_t* ctl_aux_ckv = nullptr;         // [64] ctl[0]=1
+        uint32_t* ctl_aux_sacc = nullptr;        // [64] ctl[0]=1
         uint32_t* ctl_tv = nullptr;              // [64] ctl[0]=1
         uint32_t* ctl_markov = nullptr;          // [64] ctl[0]=1
         uint32_t* ctl_c1 = nullptr;              // [64] ctl[0]=0
@@ -456,6 +465,28 @@ private:
         int64_t* tv_cand_ids = nullptr;          // [MAX_VERIFY_ROWS] optional draft candidates for tv_w8a16
         float* ckv_partial = nullptr;
         uint32_t* ckv_bank = nullptr;
+        uint32_t* sacc_scratch = nullptr;        // [sharded_accept_scratch_u32]
+        uint32_t* sacc_flags = nullptr;          // [sharded_accept_flags_u32]
+        int32_t* sacc_candidates = nullptr;      // [16 * 6]
+        float* sacc_temps = nullptr;             // [16]
+        int64_t* sacc_offset = nullptr;          // [1]
+        int32_t* sacc_correct_out = nullptr;     // [16]
+        int64_t* sacc_bonus_out = nullptr;       // [16]
+        int32_t* sacc_cap_trim_out = nullptr;    // [16]
+        float* draft_logits_cache = nullptr;     // [MAX_BATCH, DSPARK_BLOCK, shard_rows] FP32
+        // Dedicated slice checkpoint buffers so prefill_chunk_sliced survives interleaved decode/verify!
+        uint16_t* slice_res_hc = nullptr;        // [MAX_PREFILL_CHUNK, 4, 5120]
+        uint16_t* slice_norm = nullptr;          // [MAX_PREFILL_CHUNK, 5120]
+        float* slice_pre_a = nullptr;            // [MAX_PREFILL_CHUNK, 4]
+        uint16_t* slice_dspark_feat = nullptr;   // [MAX_PREFILL_CHUNK, 3 * 5120]
+        int32_t* slice_ids = nullptr;            // [MAX_PREFILL_CHUNK]
+        int32_t* slice_pos = nullptr;            // [MAX_PREFILL_CHUNK]
+        int32_t* slice_loc = nullptr;            // [MAX_PREFILL_CHUNK]
+        int32_t* slice_req = nullptr;            // [MAX_PREFILL_CHUNK]
+        int32_t* slice_pos_c2 = nullptr;         // [MAX_PREFILL_CHUNK]
+        int32_t* slice_idx_k_slots = nullptr;    // [MAX_PREFILL_CHUNK]
+        hipEvent_t ar_ready_ev = nullptr;        // GPU-side prefill AR input ready event
+        hipEvent_t ar_done_ev = nullptr;         // GPU-side prefill AR reduce done event
 
         // Per-step dynamic metadata buffers
         int32_t* dyn_ids = nullptr;              // [MAX_PREFILL_CHUNK]
@@ -534,8 +565,9 @@ private:
     bool enable_hip_graphs_ = true;
 
     void emit_decode_verify_graph_body(
-        int r, int M, int lmax_c2, int lmax_c1, bool has_extra, bool capture_dspark_feat, bool run_greedy_tv_head);
-    void emit_dspark_draft_graph_body(int r, int B, bool has_sampled);
+        int r, int M, int W, int lmax_c2, int lmax_c1, bool has_extra,
+        bool capture_dspark_feat, bool run_greedy_tv_head, bool run_sharded_accept);
+    void emit_dspark_draft_graph_body(int r, int B, bool has_sampled, bool store_logits);
     // Per-request state tracked across prefill, decode, and DSpark verify
     struct ReqRuntimeState {
         int slot_id = -1;                        // row in req_to_token & c2_state_pool [0..MAX_BATCH-1]
@@ -543,6 +575,7 @@ private:
         int committed_len = 0;                   // tokens committed to SWA/comp/DSpark KV
         std::vector<int8_t> token_types;         // Dsv41TokenType for VL image spans (empty for text-only)
         int last_synced_len = 0;                 // len synced into req_to_token[slot_id]
+        bool has_draft_logits = false;           // true when draft_logits_cache[slot_id] matches pending_draft_tokens
     };
     // Internal helpers
     void parse_hf_config(const Json& hf_cfg);
@@ -573,6 +606,9 @@ private:
         const std::vector<int64_t>& h_engram_hashes,
         bool capture_dspark_feat,
         bool run_greedy_tv_head,
+        bool run_sharded_accept,
+        std::vector<int32_t>& out_sacc_correct,
+        std::vector<int64_t>& out_sacc_bonus,
         std::vector<int32_t>& out_greedy_ids);
     void run_dspark_commit_kv(
         int M, const int32_t* h_positions, const int32_t* h_slots, bool from_prefill_dspark_feat = false);
@@ -580,6 +616,7 @@ private:
         const std::vector<GenerationRequest*>& reqs,
         const std::vector<int32_t>& anchor_tokens,
         const std::vector<int32_t>& anchor_positions,
+        bool store_draft_logits,
         std::vector<std::vector<int32_t>>& out_drafts);
     void ensure_idx_scores_cap(int r, int M, int lmax);
     struct GpuSampleJob {
@@ -652,6 +689,21 @@ private:
     std::unordered_map<std::string, ReqRuntimeState> req_states_;
     bool req_slot_used_[MAX_BATCH] = {};
     int32_t draft_tmp_slot_base_ = 0;            // reserved top slots of kv_pool for DSpark bidirectional draft block
+    struct PrefillSliceState {
+        bool active = false;
+        std::string req_id;
+        int start = 0;
+        int end = 0;
+        bool last = false;
+        bool vl = false;
+        int slot_id = -1;
+        int next_layer = 0;
+        std::vector<int32_t> pos;
+        std::vector<int32_t> loc;
+        std::array<std::vector<int64_t>, 2> engram_h;
+    };
+    PrefillSliceState prefill_slice_;
+    int64_t sacc_philox_step_ = 0;
 };
 
 void register_deepseek_v41_package(ModelRegistry& registry);

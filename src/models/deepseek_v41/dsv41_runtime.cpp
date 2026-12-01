@@ -107,6 +107,7 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
         check_abi(h_aux_, "dsv41_aux_embed_params_size", sizeof(AuxEmbedXgmiHcParams4), "AuxEmbedXgmiHcParams4");
         check_abi(h_aux_, "dsv41_aux_engram_params_size", sizeof(AuxEngramGatherXgmiParams4), "AuxEngramGatherXgmiParams4");
         check_abi(h_aux_, "dsv41_aux_engram_gate_params_size", sizeof(AuxEngramGateXgmiParams4), "AuxEngramGateXgmiParams4");
+        check_abi(h_aux_, "dsv41_aux_sharded_accept_params_size", sizeof(AuxDsparkShardedAcceptXgmiParams4), "AuxDsparkShardedAcceptXgmiParams4");
         check_abi(h_markov_, "dsv41_markov_params_size", sizeof(MarkovDraftParams4), "MarkovDraftParams4");
     }
     check_abi(h_aux_, "dsv41_aux_mhc_combine_rmsnorm_params_size", sizeof(AuxMhcCombineRmsnormParams), "AuxMhcCombineRmsnormParams");
@@ -151,6 +152,7 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_aux_, "dsv41_aux_engram_gather_xgmi_launch", aux_engram_gather_xgmi);
     must_dlsym(h_aux_, "dsv41_aux_engram_gate_xgmi_launch", aux_engram_gate_xgmi);
     must_dlsym(h_aux_, "dsv41_aux_mhc_combine_rmsnorm_launch", aux_mhc_combine_rmsnorm);
+    must_dlsym(h_aux_, "dsv41_aux_dspark_sharded_accept_xgmi_launch", aux_dspark_sharded_accept_xgmi);
 
     must_dlsym(h_markov_, "dsv41_markov_draft_launch", markov_draft);
 
@@ -162,6 +164,8 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_aux_, "dsv41_aux_ipc_bytes", get_sz); aux_ipc_bytes_ = get_sz();
     must_dlsym(h_aux_, "dsv41_aux_commit_kv_partial_f32", get_sz); commit_kv_partial_f32_ = get_sz();
     must_dlsym(h_aux_, "dsv41_aux_commit_kv_bank_u32", get_i); commit_kv_bank_u32_ = get_i();
+    must_dlsym(h_aux_, "dsv41_aux_sharded_accept_scratch_u32", get_i); sharded_accept_scratch_u32_ = get_i();
+    must_dlsym(h_aux_, "dsv41_aux_sharded_accept_flags_u32", get_i); sharded_accept_flags_u32_ = get_i();
     must_dlsym(h_tv_w8a16_, "dsv41_tv_w8a16_ipc_bytes", get_sz); tv_w8a16_ipc_bytes_ = get_sz();
     must_dlsym(h_markov_, "dsv41_markov_ipc_bytes", get_sz); markov_ipc_bytes_ = get_sz();
     must_dlsym(h_markov_, "dsv41_markov_part_u32", get_i); markov_part_u32_ = get_i();

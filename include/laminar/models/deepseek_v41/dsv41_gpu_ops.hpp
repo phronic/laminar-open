@@ -129,6 +129,9 @@ void mhc_mix_sinkhorn_f32(
 /// Compute per-token rsqrt of flattened `[M, 20480]` BF16 residual and multiply `mixes_raw[M, 24]` in-place.
 void mhc_scale_mixes_by_rsqrt(
     const uint16_t* x_hc, float* mixes_raw, int M, int hc_dim, float norm_eps, hipStream_t stream);
+void mhc_scale_mixes_bf16_to_f32_rsqrt(
+    const uint16_t* x_hc, const uint16_t* mixes_bf16, float* mixes_f32_out,
+    int M, int hc_dim, float norm_eps, hipStream_t stream);
 
 /// mHC `hc_pre`: `y[M, H] = sum_k pre[M, k] * x[M, k, H]` + optional RMSNorm (`norm_w` nullable).
 void mhc_pre_norm_bf16(
@@ -279,6 +282,8 @@ void embed_lookup_shard_bf16(
     int M, int H, int vocab_start, int vocab_end, hipStream_t stream);
 void p2p_allreduce_bf16_tp4(
     uint16_t* const peer_ptrs[4], uint16_t* out_local, int total_elems, hipStream_t stream);
+void p2p_allreduce_rs_push_bf16_tp4(
+    uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4], int rank, int total_elems, hipStream_t stream);
 void gather_rows_bf16(
     const uint16_t* src, const int32_t* indices, uint16_t* out, int rows, int H, hipStream_t stream);
 void p2p_allreduce_bf16_tp8(

@@ -612,9 +612,15 @@ __global__ void mhc_scale_mixes_by_rsqrt_kernel(
     const int tid = threadIdx.x;
     const uint16_t* xr = x_hc + static_cast<size_t>(m) * hc_dim;
     float s = 0.0f;
-    for (int i = tid; i < hc_dim; i += blockDim.x) {
-        float v = bf16_to_f32(xr[i]);
-        s += v * v;
+    const int n8 = hc_dim >> 3;
+    const BF16x8* xr8 = reinterpret_cast<const BF16x8*>(xr);
+    for (int i = tid; i < n8; i += blockDim.x) {
+        const BF16x8 v = xr8[i];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float f = bf16_to_f32(v[k]);
+            s = fmaf(f, f, s);
+        }
     }
     __shared__ float sm[4];
     float ws = wave_sum(s);
@@ -623,6 +629,33 @@ __global__ void mhc_scale_mixes_by_rsqrt_kernel(
     float rsq = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(hc_dim) + norm_eps);
     if (tid < 24) {
         mixes_raw[static_cast<size_t>(m) * 24 + tid] *= rsq;
+    }
+}
+
+__global__ void mhc_scale_mixes_bf16_to_f32_rsqrt_kernel(
+    const uint16_t* __restrict__ x_hc, const uint16_t* __restrict__ mixes_bf16,
+    float* __restrict__ mixes_f32, int M, int hc_dim, float norm_eps) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int n8 = hc_dim >> 3;
+    const BF16x8* xr8 = reinterpret_cast<const BF16x8*>(x_hc + static_cast<size_t>(m) * hc_dim);
+    float s = 0.0f;
+    for (int i = tid; i < n8; i += blockDim.x) {
+        const BF16x8 v = xr8[i];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float f = bf16_to_f32(v[k]);
+            s = fmaf(f, f, s);
+        }
+    }
+    __shared__ float sm[4];
+    float ws = wave_sum(s);
+    if ((tid & 63) == 0) sm[tid >> 6] = ws;
+    __syncthreads();
+    float rsq = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(hc_dim) + norm_eps);
+    if (tid < 24) {
+        mixes_f32[static_cast<size_t>(m) * 24 + tid] = bf16_to_f32(mixes_bf16[static_cast<size_t>(m) * 24 + tid]) * rsq;
     }
 }
 
@@ -676,40 +709,56 @@ __global__ void mhc_pre_norm_bf16_kernel(
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
+    const int n8 = H >> 3;
     const float p0 = pre ? pre[static_cast<size_t>(m) * 4 + 0] : 1.0f;
     const float p1 = pre ? pre[static_cast<size_t>(m) * 4 + 1] : 0.0f;
     const float p2 = pre ? pre[static_cast<size_t>(m) * 4 + 2] : 0.0f;
     const float p3 = pre ? pre[static_cast<size_t>(m) * 4 + 3] : 0.0f;
-    const uint16_t* b0 = x_hc + static_cast<size_t>(m) * 4 * H;
-    const uint16_t* b1 = b0 + H;
-    const uint16_t* b2 = b1 + H;
-    const uint16_t* b3 = b2 + H;
-    uint16_t* yr = out + static_cast<size_t>(m) * H;
+    const BF16x8* b0 = reinterpret_cast<const BF16x8*>(x_hc + static_cast<size_t>(m) * 4 * H);
+    const BF16x8* b1 = b0 + n8, *b2 = b1 + n8, *b3 = b2 + n8;
+    BF16x8* yr = reinterpret_cast<BF16x8*>(out + static_cast<size_t>(m) * H);
     if (!norm_w) {
-        for (int i = tid; i < H; i += blockDim.x) {
-            float v = p0 * bf16_to_f32(b0[i]) + p1 * bf16_to_f32(b1[i]) +
-                      p2 * bf16_to_f32(b2[i]) + p3 * bf16_to_f32(b3[i]);
-            yr[i] = f32_to_bf16(v);
+        for (int i = tid; i < n8; i += blockDim.x) {
+            const BF16x8 v0 = b0[i], v1 = b1[i], v2 = b2[i], v3 = b3[i];
+            BF16x8 y;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                y[k] = f32_to_bf16(p0 * bf16_to_f32(v0[k]) + p1 * bf16_to_f32(v1[k]) +
+                                   p2 * bf16_to_f32(v2[k]) + p3 * bf16_to_f32(v3[k]));
+            }
+            yr[i] = y;
         }
         return;
     }
     float s = 0.0f;
-    for (int i = tid; i < H; i += blockDim.x) {
-        float v = bf16_to_f32(f32_to_bf16(
-            p0 * bf16_to_f32(b0[i]) + p1 * bf16_to_f32(b1[i]) +
-            p2 * bf16_to_f32(b2[i]) + p3 * bf16_to_f32(b3[i])));
-        s += v * v;
+    for (int i = tid; i < n8; i += blockDim.x) {
+        const BF16x8 v0 = b0[i], v1 = b1[i], v2 = b2[i], v3 = b3[i];
+        BF16x8 comb;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint16_t b = f32_to_bf16(p0 * bf16_to_f32(v0[k]) + p1 * bf16_to_f32(v1[k]) +
+                                     p2 * bf16_to_f32(v2[k]) + p3 * bf16_to_f32(v3[k]));
+            comb[k] = b;
+            float f = bf16_to_f32(b);
+            s = fmaf(f, f, s);
+        }
+        yr[i] = comb;
     }
     __shared__ float sm[4];
     float ws = wave_sum(s);
     if ((tid & 63) == 0) sm[tid >> 6] = ws;
     __syncthreads();
-    float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(H) + eps);
-    for (int i = tid; i < H; i += blockDim.x) {
-        float v = bf16_to_f32(f32_to_bf16(
-            p0 * bf16_to_f32(b0[i]) + p1 * bf16_to_f32(b1[i]) +
-            p2 * bf16_to_f32(b2[i]) + p3 * bf16_to_f32(b3[i])));
-        yr[i] = f32_to_bf16(v * inv * bf16_to_f32(norm_w[i]));
+    const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(H) + eps);
+    const BF16x8* nw = reinterpret_cast<const BF16x8*>(norm_w);
+    for (int i = tid; i < n8; i += blockDim.x) {
+        const BF16x8 comb = yr[i];
+        const BF16x8 w = nw[i];
+        BF16x8 y;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            y[k] = f32_to_bf16(bf16_to_f32(comb[k]) * inv * bf16_to_f32(w[k]));
+        }
+        yr[i] = y;
     }
 }
 
@@ -720,22 +769,36 @@ __global__ void mhc_post_bf16_kernel(
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
-    const uint16_t* sr = sub + static_cast<size_t>(m) * H;
-    const uint16_t* r0 = res_in + static_cast<size_t>(m) * 4 * H;
-    const uint16_t* r1 = r0 + H, *r2 = r1 + H, *r3 = r2 + H;
-    uint16_t* o0 = res_out + static_cast<size_t>(m) * 4 * H;
+    const int n8 = H >> 3;
+    const BF16x8* sr = reinterpret_cast<const BF16x8*>(sub + static_cast<size_t>(m) * H);
+    const BF16x8* r0 = reinterpret_cast<const BF16x8*>(res_in + static_cast<size_t>(m) * 4 * H);
+    const BF16x8* r1 = r0 + n8, *r2 = r1 + n8, *r3 = r2 + n8;
+    BF16x8* o0 = reinterpret_cast<BF16x8*>(res_out + static_cast<size_t>(m) * 4 * H);
     const float* po = post + static_cast<size_t>(m) * 4;
     const float* cm = comb + static_cast<size_t>(m) * 16;
-    for (int i = tid; i < H; i += blockDim.x) {
-        float sv = bf16_to_f32(sr[i]);
-        float rv0 = bf16_to_f32(r0[i]), rv1 = bf16_to_f32(r1[i]),
-              rv2 = bf16_to_f32(r2[i]), rv3 = bf16_to_f32(r3[i]);
-        for (int c = 0; c < 4; ++c) {
-            // Match HF model.py hc_post & dsv41_xgpu_o_mhc.hip: sum_k comb[k, c] * res[k]
-            float y = po[c] * sv + cm[0 * 4 + c] * rv0 + cm[1 * 4 + c] * rv1 +
-                      cm[2 * 4 + c] * rv2 + cm[3 * 4 + c] * rv3;
-            o0[c * H + i] = f32_to_bf16(y);
+    const float p0 = po[0], p1 = po[1], p2 = po[2], p3 = po[3];
+    const float c00 = cm[0], c01 = cm[1], c02 = cm[2], c03 = cm[3];
+    const float c10 = cm[4], c11 = cm[5], c12 = cm[6], c13 = cm[7];
+    const float c20 = cm[8], c21 = cm[9], c22 = cm[10], c23 = cm[11];
+    const float c30 = cm[12], c31 = cm[13], c32 = cm[14], c33 = cm[15];
+    for (int i = tid; i < n8; i += blockDim.x) {
+        const BF16x8 sv = sr[i];
+        const BF16x8 v0 = r0[i], v1 = r1[i], v2 = r2[i], v3 = r3[i];
+        BF16x8 y0, y1, y2, y3;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float s = bf16_to_f32(sv[k]);
+            const float rv0 = bf16_to_f32(v0[k]), rv1 = bf16_to_f32(v1[k]);
+            const float rv2 = bf16_to_f32(v2[k]), rv3 = bf16_to_f32(v3[k]);
+            y0[k] = f32_to_bf16(p0 * s + c00 * rv0 + c10 * rv1 + c20 * rv2 + c30 * rv3);
+            y1[k] = f32_to_bf16(p1 * s + c01 * rv0 + c11 * rv1 + c21 * rv2 + c31 * rv3);
+            y2[k] = f32_to_bf16(p2 * s + c02 * rv0 + c12 * rv1 + c22 * rv2 + c32 * rv3);
+            y3[k] = f32_to_bf16(p3 * s + c03 * rv0 + c13 * rv1 + c23 * rv2 + c33 * rv3);
         }
+        o0[i] = y0;
+        o0[n8 + i] = y1;
+        o0[2 * n8 + i] = y2;
+        o0[3 * n8 + i] = y3;
     }
 }
 
@@ -1210,8 +1273,17 @@ __global__ void build_dspark_draft_swa_indices_i32_kernel(
 }
 
 __global__ void residual_add_bf16_kernel(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = f32_to_bf16(bf16_to_f32(dst[i]) + bf16_to_f32(src[i]));
+    const int i8 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n8 = n >> 3;
+    if (i8 < n8) {
+        BF16x8 d = reinterpret_cast<const BF16x8*>(dst)[i8];
+        const BF16x8 s = reinterpret_cast<const BF16x8*>(src)[i8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) d[k] = f32_to_bf16(bf16_to_f32(d[k]) + bf16_to_f32(s[k]));
+        reinterpret_cast<BF16x8*>(dst)[i8] = d;
+    } else if (i8 == n8) {
+        for (int i = n8 << 3; i < n; ++i) dst[i] = f32_to_bf16(bf16_to_f32(dst[i]) + bf16_to_f32(src[i]));
+    }
 }
 
 __global__ void fp32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
@@ -1240,12 +1312,57 @@ __global__ void embed_lookup_shard_bf16_kernel(
 }
 
 __global__ void p2p_allreduce_bf16_tp4_kernel(
-    const uint16_t* p0, const uint16_t* p1, const uint16_t* p2, const uint16_t* p3,
+    const uint16_t* __restrict__ p0, const uint16_t* __restrict__ p1,
+    const uint16_t* __restrict__ p2, const uint16_t* __restrict__ p3,
     uint16_t* __restrict__ out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float s = bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]) + bf16_to_f32(p2[i]) + bf16_to_f32(p3[i]);
-        out[i] = f32_to_bf16(s);
+    // Grid-strided 128-bit coalesced P2P reduce (each thread processes 8 BF16 = 16B per peer)
+    const int n8 = n >> 3;
+    for (int i8 = blockIdx.x * blockDim.x + threadIdx.x; i8 < n8; i8 += gridDim.x * blockDim.x) {
+        const BF16x8 a = reinterpret_cast<const BF16x8*>(p0)[i8];
+        const BF16x8 b = reinterpret_cast<const BF16x8*>(p1)[i8];
+        const BF16x8 c = reinterpret_cast<const BF16x8*>(p2)[i8];
+        const BF16x8 d = reinterpret_cast<const BF16x8*>(p3)[i8];
+        BF16x8 y;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            y[k] = f32_to_bf16(bf16_to_f32(a[k]) + bf16_to_f32(b[k]) + bf16_to_f32(c[k]) + bf16_to_f32(d[k]));
+        }
+        reinterpret_cast<BF16x8*>(out)[i8] = y;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int i = n8 << 3; i < n; ++i) {
+            out[i] = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]) + bf16_to_f32(p2[i]) + bf16_to_f32(p3[i]));
+        }
+    }
+}
+
+__global__ void p2p_allreduce_rs_push_bf16_tp4_kernel(
+    const uint16_t* __restrict__ p0, const uint16_t* __restrict__ p1,
+    const uint16_t* __restrict__ p2, const uint16_t* __restrict__ p3,
+    uint16_t* __restrict__ o0, uint16_t* __restrict__ o1,
+    uint16_t* __restrict__ o2, uint16_t* __restrict__ o3,
+    int slice_elems) {
+    const int n8 = slice_elems >> 3;
+    for (int i8 = blockIdx.x * blockDim.x + threadIdx.x; i8 < n8; i8 += gridDim.x * blockDim.x) {
+        const BF16x8 a = reinterpret_cast<const BF16x8*>(p0)[i8];
+        const BF16x8 b = reinterpret_cast<const BF16x8*>(p1)[i8];
+        const BF16x8 c = reinterpret_cast<const BF16x8*>(p2)[i8];
+        const BF16x8 d = reinterpret_cast<const BF16x8*>(p3)[i8];
+        BF16x8 y;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            y[k] = f32_to_bf16(bf16_to_f32(a[k]) + bf16_to_f32(b[k]) + bf16_to_f32(c[k]) + bf16_to_f32(d[k]));
+        }
+        reinterpret_cast<BF16x8*>(o0)[i8] = y;
+        reinterpret_cast<BF16x8*>(o1)[i8] = y;
+        reinterpret_cast<BF16x8*>(o2)[i8] = y;
+        reinterpret_cast<BF16x8*>(o3)[i8] = y;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int i = n8 << 3; i < slice_elems; ++i) {
+            uint16_t v = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]) + bf16_to_f32(p2[i]) + bf16_to_f32(p3[i]));
+            o0[i] = v; o1[i] = v; o2[i] = v; o3[i] = v;
+        }
     }
 }
 
@@ -1439,6 +1556,14 @@ void mhc_scale_mixes_by_rsqrt(
     hipLaunchKernelGGL(
         mhc_scale_mixes_by_rsqrt_kernel, dim3(M), dim3(256), 0, stream, x_hc, mixes_raw, M, hc_dim, norm_eps);
 }
+void mhc_scale_mixes_bf16_to_f32_rsqrt(
+    const uint16_t* x_hc, const uint16_t* mixes_bf16, float* mixes_f32_out,
+    int M, int hc_dim, float norm_eps, hipStream_t stream) {
+    if (M <= 0) return;
+    hipLaunchKernelGGL(
+        mhc_scale_mixes_bf16_to_f32_rsqrt_kernel, dim3(M), dim3(256), 0, stream,
+        x_hc, mixes_bf16, mixes_f32_out, M, hc_dim, norm_eps);
+}
 
 void mhc_mix_sinkhorn_f32(
     const float* mixes_raw, const float* hc_scale, const float* hc_base,
@@ -1628,7 +1753,8 @@ void build_dspark_draft_swa_indices_i32(
 
 void residual_add_bf16(uint16_t* dst, const uint16_t* src, int n, hipStream_t stream) {
     if (n <= 0) return;
-    hipLaunchKernelGGL(residual_add_bf16_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, dst, src, n);
+    const int work = (n + 7) >> 3;
+    hipLaunchKernelGGL(residual_add_bf16_kernel, dim3((work + 255) / 256), dim3(256), 0, stream, dst, src, n);
 }
 
 void fp32_to_bf16(const float* src, uint16_t* dst, int n, hipStream_t stream) {
@@ -1652,9 +1778,26 @@ void embed_lookup_shard_bf16(
 void p2p_allreduce_bf16_tp4(
     uint16_t* const peer_ptrs[4], uint16_t* out_local, int total_elems, hipStream_t stream) {
     if (total_elems <= 0) return;
+    const int work = (total_elems + 7) >> 3;
+    const int blocks = (work + 255) / 256;
     hipLaunchKernelGGL(
-        p2p_allreduce_bf16_tp4_kernel, dim3((total_elems + 255) / 256), dim3(256), 0, stream,
+        p2p_allreduce_bf16_tp4_kernel, dim3(blocks < 1216 ? blocks : 1216), dim3(256), 0, stream,
         peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], out_local, total_elems);
+}
+
+void p2p_allreduce_rs_push_bf16_tp4(
+    uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4], int rank, int total_elems, hipStream_t stream) {
+    if (total_elems <= 0) return;
+    const int slice0 = (total_elems / 4) & ~7;
+    const int off = rank * slice0;
+    const int len = (rank == 3) ? (total_elems - 3 * slice0) : slice0;
+    if (len <= 0) return;
+    const int work = (len + 7) >> 3;
+    const int blocks = (work + 255) / 256;
+    hipLaunchKernelGGL(
+        p2p_allreduce_rs_push_bf16_tp4_kernel, dim3(blocks < 608 ? blocks : 608), dim3(256), 0, stream,
+        in_ptrs[0] + off, in_ptrs[1] + off, in_ptrs[2] + off, in_ptrs[3] + off,
+        out_ptrs[0] + off, out_ptrs[1] + off, out_ptrs[2] + off, out_ptrs[3] + off, len);
 }
 
 void gather_rows_bf16(

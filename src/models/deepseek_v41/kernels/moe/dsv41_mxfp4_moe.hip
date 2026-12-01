@@ -27,7 +27,7 @@ constexpr int I_PAD = 640;            // 5 * 128 (zero-padded [576..639] in pres
 constexpr int NB_H128 = H / 128;      // 40
 constexpr int NB_I128 = I_PAD / 128;  // 5
 constexpr int NB_I32 = I_PAD / 32;    // 20
-constexpr int MAX_ROWS = 256;
+constexpr int MAX_ROWS = 1024;
 constexpr int RS = 4;                 // router K splits: 5120 / (4 * 4 * 32) = 10 steps
 constexpr int MAX_E = 384;
 constexpr int MAX_TOPK = 6;
@@ -53,12 +53,12 @@ constexpr int PF_OFF_FIN_DONE   = 64;    // [1] final column chunks / P4 stripes
 constexpr int PF_OFF_MIX_DONE   = 80;    // [1] ffn_hc mix_stats WGs completed (target=20)
 constexpr int PF_OFF_MIX_RDY    = 96;    // [1] ffn_hc mix_stats + Sinkhorn ready epoch
 constexpr int PF_OFF_OBANK_RDY  = 112;   // [1] opposite pflags bank zeroed (== epoch)
-constexpr int PF_OFF_P1_STR     = 128;   // [8 * 64] 256B-strided XCD-striped P1_DONE: (epoch << 12) | ng
+constexpr int PF_OFF_P1_STR     = 128;   // [8 * 64] 256B-strided XCD-striped P1_DONE: (ep20 << 12) | ng
 constexpr int PF_OFF_GU_Q       = 640;   // [1] dynamic GU work queue
 constexpr int PF_OFF_DN_Q       = 656;   // [1] dynamic DN work queue
 constexpr int PF_OFF_COL_DONE   = 768;   // [20 * 16] 64B-padded per-col-chunk DN done count
 constexpr int PF_OFF_GU_DONE    = 1152;  // [384 * 8] = 3072 u32: 32B-padded per-group GU done count (supports ng <= 384!)
-constexpr int PF_OFF_GU_RDY     = 4224;  // [384 * 8] = 3072 u32: 32B-padded ready-queue: (epoch << 12) | g
+constexpr int PF_OFF_GU_RDY     = 4224;  // [384 * 8] = 3072 u32: 32B-padded ready-queue: (ep20 << 12) | g
 // Full-layer-tail Stage 0 flags inside same bank [7296..16383]:
 constexpr int PF_OFF_WOA_SK     = 7296;  // [128] wo_a Split-K=2 per-tile done counter
 constexpr int PF_OFF_WOA_CNT    = 7424;  // [8 * 16] 64B-striped wo_a group counters
@@ -2031,6 +2031,13 @@ __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512))) __attribu
   run_dn_tile_512t<false>(p, g, blockIdx.x, tid, tid >> 6, tid & 63, tid & 15, (tid & 63) >> 4, dn);
 }
 
+__global__ void __attribute__((amdgpu_flat_work_group_size(512, 512))) __attribute__((amdgpu_waves_per_eu(4, 8))) dsv41_grouped_dn_10wg_v2_kernel(GroupedParams p) {
+  __shared__ DnLds dn;
+  const int g = blockIdx.y;
+  if (g >= p.num_grps[0]) return;
+  run_dn_tile_10wg_512t<false>(p, g, blockIdx.x, dn);
+}
+
 // ============================================================================
 // Top-K Reduce: [M * topk, H] bf16 -> [M, H] bf16 (zeroing invalid slots)
 // Vectorized 128-bit (8 BF16/thread) with unrolled topk=6/3 + parallel load issue!
@@ -2145,6 +2152,8 @@ dsv41_moe_persistent_kernel(GroupedParams p_arg) {
   bar();
   const GroupedParams& p = sp;
   const unsigned epoch = s_epoch;
+  // Non-zero 20-bit epoch tag in [1..0xfffff]: avoids permanent (tag >> 12) != epoch deadlock at epoch == 1<<20 (~2 min).
+  const unsigned ep20 = (epoch % 0xfffffu) + 1u;
   const int par = (int)(epoch & 1u);
   uint32_t* bank = p.pflags + par * PF_BANK_STRIDE;
 
@@ -2403,7 +2412,7 @@ dsv41_moe_persistent_kernel(GroupedParams p_arg) {
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();
     if (tid < 8) {
-      const uint32_t tag = (epoch << 12) | ((uint32_t)s_ng & 0xfffu);
+      const uint32_t tag = (ep20 << 12) | ((uint32_t)s_ng & 0xfffu);
       __builtin_amdgcn_raw_buffer_store_b32((int)tag, rsrc(bank), (uint32_t)((PF_OFF_P1_STR + tid * 64) * 4), 0, A_SC1);
     }
   } else if (b == coord_wg + 1) {
@@ -2451,7 +2460,7 @@ dsv41_moe_persistent_kernel(GroupedParams p_arg) {
     if (tid == 0) {
       const uint32_t off = (uint32_t)((PF_OFF_P1_STR + (b & 7) * 64) * 4);
       uint32_t tag = (uint32_t)BLD1(rsrc(bank), off, A_SC1);
-      for (int spin = 0; (tag >> 12) != epoch; spin++) {
+      for (int spin = 0; (tag >> 12) != ep20; spin++) {
         if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
         if (b > coord_wg + 1) __builtin_amdgcn_s_sleep(1);
         else __builtin_amdgcn_s_sleep(1);
@@ -2479,7 +2488,7 @@ dsv41_moe_persistent_kernel(GroupedParams p_arg) {
       const unsigned done = atomicAdd(bank + PF_OFF_GU_DONE + g * 8, 1u) + 1u;
       if (done == (unsigned)GU_TILES_PER_GRP) {
         const unsigned slot = atomicAdd(bank + PF_OFF_RDY_CNT, 1u);
-        const uint32_t rtag = (epoch << 12) | ((uint32_t)g & 0xfffu);
+        const uint32_t rtag = (ep20 << 12) | ((uint32_t)g & 0xfffu);
         __builtin_amdgcn_raw_buffer_store_b32((int)rtag, rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + slot * 8) * 4), 0, A_SC1);
       }
     }
@@ -2527,7 +2536,7 @@ dsv41_moe_persistent_kernel(GroupedParams p_arg) {
       if (tid == 0) {
         const uint32_t roff = (uint32_t)((PF_OFF_GU_RDY + r_ord * 8) * 4);
         uint32_t rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
-        for (int spin = 0; (rtag >> 12) != epoch; spin++) {
+        for (int spin = 0; (rtag >> 12) != ep20; spin++) {
           if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
           __builtin_amdgcn_s_sleep(1);
           rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
@@ -3334,6 +3343,8 @@ dsv41_moe_persistent_ar_mhc_kernel(GroupedParams p_arg, FusedArMhcParams ap_arg)
   const GroupedParams& p = sp;
   const FusedArMhcParams& ap = sap;
   const unsigned epoch = __builtin_amdgcn_readfirstlane(s_epoch);
+  // Non-zero 20-bit epoch tag in [1..0xfffff]: avoids permanent (tag >> 12) != epoch deadlock at epoch == 1<<20.
+  const unsigned ep20 = (epoch % 0xfffffu) + 1u;
   const int par = (int)(epoch & 1u);
   uint32_t* bank = p_arg.pflags + par * PF_BANK_STRIDE;
   const int M_u       = __builtin_amdgcn_readfirstlane(p.M);
@@ -3626,7 +3637,7 @@ dsv41_moe_persistent_ar_mhc_kernel(GroupedParams p_arg, FusedArMhcParams ap_arg)
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();
     if (tid < 8) {
-      const uint32_t tag = (epoch << 12) | ((uint32_t)s_ng & 0xfffu);
+      const uint32_t tag = (ep20 << 12) | ((uint32_t)s_ng & 0xfffu);
       __builtin_amdgcn_raw_buffer_store_b32((int)tag, rsrc(bank), (uint32_t)((PF_OFF_P1_STR + tid * 64) * 4), 0, A_SC1);
     }
   } else if (b == coord_wg + 1) {
@@ -3709,7 +3720,7 @@ dsv41_moe_persistent_ar_mhc_kernel(GroupedParams p_arg, FusedArMhcParams ap_arg)
     if (tid == 0) {
       const uint32_t off = (uint32_t)((PF_OFF_P1_STR + (b & 7) * 64) * 4);
       uint32_t tag = (uint32_t)BLD1(rsrc(bank), off, A_SC1);
-      for (int spin = 0; (tag >> 12) != epoch; spin++) {
+      for (int spin = 0; (tag >> 12) != ep20; spin++) {
         if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
         if (b >= 256) __builtin_amdgcn_s_sleep(4);
         else if (spin >= 512) __builtin_amdgcn_s_sleep(1);
@@ -3744,7 +3755,7 @@ dsv41_moe_persistent_ar_mhc_kernel(GroupedParams p_arg, FusedArMhcParams ap_arg)
       const unsigned done = atomicAdd(bank + PF_OFF_GU_DONE + g * 8, 1u) + 1u;
       if (done == (unsigned)gu_wpg) {
         const unsigned slot = atomicAdd(bank + PF_OFF_RDY_CNT, 1u);
-        const uint32_t rtag = (epoch << 12) | ((uint32_t)g & 0xfffu);
+        const uint32_t rtag = (ep20 << 12) | ((uint32_t)g & 0xfffu);
         __builtin_amdgcn_raw_buffer_store_b32((int)rtag, rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + slot * 8) * 4), 0, A_SC1);
       }
     }
@@ -3791,7 +3802,7 @@ dsv41_moe_persistent_ar_mhc_kernel(GroupedParams p_arg, FusedArMhcParams ap_arg)
       if (t_p == 0) {
         const uint32_t roff = (uint32_t)((PF_OFF_GU_RDY + r_ord * 8) * 4);
         uint32_t rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
-        for (int spin = 0; (rtag >> 12) != epoch; spin++) {
+        for (int spin = 0; (rtag >> 12) != ep20; spin++) {
           if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
           if (spin >= 256) __builtin_amdgcn_s_sleep(1);
           rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
@@ -3961,6 +3972,9 @@ dsv41_layer_tail_persistent_kernel(
   const GroupedParams& p = sp;
   const FusedArMhcParams& ap = sap;
   const unsigned epoch = __builtin_amdgcn_readfirstlane(s_epoch);
+  // Non-zero 20-bit epoch tag in [1..0xfffff] and 31-bit non-zero tag for skip_ar: avoids wrap deadlock.
+  const unsigned ep20 = (epoch % 0xfffffu) + 1u;
+  const unsigned ep31 = 0x80000000u | (epoch & 0x7fffffffu);
   const int par = (int)(epoch & 1u);
   uint32_t* const bank = p_arg.pflags + par * PF_BANK_STRIDE;
   const int M_u = __builtin_amdgcn_readfirstlane(p.M);
@@ -4765,7 +4779,7 @@ dsv41_layer_tail_persistent_kernel(
           else __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rp, foff, 0, A_SYS);
         }
       } else {
-        __builtin_amdgcn_raw_buffer_store_b32((int)(0x80000000u | epoch), rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + tb * 8) * 4), 0, A_SC1);
+        __builtin_amdgcn_raw_buffer_store_b32((int)ep31, rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + tb * 8) * 4), 0, A_SC1);
       }
     }
     bar();
@@ -4799,7 +4813,7 @@ dsv41_layer_tail_persistent_kernel(
             }
           } else {
             const uint32_t foff = (uint32_t)((PF_OFF_GU_RDY + tl * 8) * 4);
-            const unsigned target = 0x80000000u | epoch;
+            const unsigned target = ep31;
             unsigned f = (unsigned)BLD1(rsrc(bank), foff, A_SC1);
             for (int spin = 0; f != target; spin++) {
               if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
@@ -4945,7 +4959,7 @@ dsv41_layer_tail_persistent_kernel(
           }
         } else {
           const uint32_t foff = (uint32_t)((PF_OFF_GU_RDY + tl * 8) * 4);
-          const unsigned target = 0x80000000u | epoch;
+          const unsigned target = ep31;
           unsigned f = (unsigned)BLD1(rsrc(bank), foff, A_SC1);
           for (int spin = 0; f != target; spin++) {
             if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
@@ -5339,7 +5353,7 @@ dsv41_layer_tail_persistent_kernel(
       if constexpr (IS_M1) {
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         if (lane < 8) {
-          const uint32_t tag = (epoch << 12) | ((uint32_t)p.topk & 0xfffu);
+          const uint32_t tag = (ep20 << 12) | ((uint32_t)p.topk & 0xfffu);
           __builtin_amdgcn_raw_buffer_store_b32((int)tag, rsrc(bank), (uint32_t)((PF_OFF_P1_STR + lane * 64) * 4), 0, A_SC1);
         }
       }
@@ -5417,7 +5431,7 @@ dsv41_layer_tail_persistent_kernel(
       asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       bar();
       if (tid < 8) {
-        const uint32_t tag = (epoch << 12) | ((uint32_t)s_ng & 0xfffu);
+        const uint32_t tag = (ep20 << 12) | ((uint32_t)s_ng & 0xfffu);
         __builtin_amdgcn_raw_buffer_store_b32((int)tag, rsrc(bank), (uint32_t)((PF_OFF_P1_STR + tid * 64) * 4), 0, A_SC1);
       }
     } else {
@@ -5487,7 +5501,7 @@ dsv41_layer_tail_persistent_kernel(
     if (tid == 0) {
       const uint32_t off = (uint32_t)((PF_OFF_P1_STR + (b & 7) * 64) * 4);
       uint32_t tag = (uint32_t)BLD1(rsrc(bank), off, A_SC1);
-      for (int spin = 0; (tag >> 12) != epoch; spin++) {
+      for (int spin = 0; (tag >> 12) != ep20; spin++) {
         if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
         if (b >= stage1_end) __builtin_amdgcn_s_sleep(4);
         else if (spin >= 8) __builtin_amdgcn_s_sleep(2);
@@ -5527,7 +5541,7 @@ dsv41_layer_tail_persistent_kernel(
       const unsigned done = atomicAdd(bank + PF_OFF_GU_DONE + g * 8, 1u) + 1u;
       if (done == (unsigned)gu_wpg) {
         const unsigned slot = atomicAdd(bank + PF_OFF_RDY_CNT, 1u);
-        const uint32_t rtag = (epoch << 12) | ((uint32_t)g & 0xfffu);
+        const uint32_t rtag = (ep20 << 12) | ((uint32_t)g & 0xfffu);
         __builtin_amdgcn_raw_buffer_store_b32((int)rtag, rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + slot * 8) * 4), 0, A_SC1);
       }
     }
@@ -5606,7 +5620,7 @@ dsv41_layer_tail_persistent_kernel(
       if (t_p == 0) {
         const uint32_t roff = (uint32_t)((PF_OFF_GU_RDY + r_ord * 8) * 4);
         uint32_t rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
-        for (int spin = 0; (rtag >> 12) != epoch; spin++) {
+        for (int spin = 0; (rtag >> 12) != ep20; spin++) {
           if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
           if (spin >= 16) __builtin_amdgcn_s_sleep(2);
           rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
@@ -5833,9 +5847,15 @@ extern "C" int dsv41_moe_grouped_launch(const void* params_ptr, void* stream) {
   hipLaunchKernelGGL(
       dsv41_moe::dsv41_grouped_gu_v2_kernel,
       dim3(dsv41_moe::GU_TILES_PER_GRP, max_g), dim3(512), 0, s, p);
-  hipLaunchKernelGGL(
-      dsv41_moe::dsv41_grouped_dn_v2_kernel,
-      dim3(dsv41_moe::DN_TILES_PER_GRP, max_g), dim3(512), 0, s, p);
+  if (p.M >= 64) {
+    hipLaunchKernelGGL(
+        dsv41_moe::dsv41_grouped_dn_10wg_v2_kernel,
+        dim3(dsv41_moe::H / 512, max_g), dim3(512), 0, s, p);
+  } else {
+    hipLaunchKernelGGL(
+        dsv41_moe::dsv41_grouped_dn_v2_kernel,
+        dim3(dsv41_moe::DN_TILES_PER_GRP, max_g), dim3(512), 0, s, p);
+  }
   hipLaunchKernelGGL(
       dsv41_moe::dsv41_topk_reduce_kernel,
       dim3((dsv41_moe::H + 2047) / 2048, p.M), dim3(256), 0, s,
@@ -7511,6 +7531,9 @@ dsv41_tail_plus_next_front_kernel(
   const FusedArMhcParams& ap = sap;
   const NextAttnFrontParams& af = saf;
   const unsigned epoch = __builtin_amdgcn_readfirstlane(s_epoch);
+  // Non-zero 20-bit epoch tag in [1..0xfffff] and 31-bit non-zero tag for skip_ar: avoids wrap deadlock.
+  const unsigned ep20 = (epoch % 0xfffffu) + 1u;
+  const unsigned ep31 = 0x80000000u | (epoch & 0x7fffffffu);
   const int par = (int)(epoch & 1u);
   uint32_t* const bank = p_arg.pflags + par * PF_BANK_STRIDE;
   const int M_u = __builtin_amdgcn_readfirstlane(p.M);
@@ -8321,7 +8344,7 @@ dsv41_tail_plus_next_front_kernel(
           else __builtin_amdgcn_raw_buffer_store_b32((int)epoch, rp, foff, 0, A_SYS);
         }
       } else {
-        __builtin_amdgcn_raw_buffer_store_b32((int)(0x80000000u | epoch), rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + tb * 8) * 4), 0, A_SC1);
+        __builtin_amdgcn_raw_buffer_store_b32((int)ep31, rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + tb * 8) * 4), 0, A_SC1);
       }
     }
     bar();
@@ -8355,7 +8378,7 @@ dsv41_tail_plus_next_front_kernel(
             }
           } else {
             const uint32_t foff = (uint32_t)((PF_OFF_GU_RDY + tl * 8) * 4);
-            const unsigned target = 0x80000000u | epoch;
+            const unsigned target = ep31;
             unsigned f = (unsigned)BLD1(rsrc(bank), foff, A_SC1);
             for (int spin = 0; f != target; spin++) {
               if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
@@ -8501,7 +8524,7 @@ dsv41_tail_plus_next_front_kernel(
           }
         } else {
           const uint32_t foff = (uint32_t)((PF_OFF_GU_RDY + tl * 8) * 4);
-          const unsigned target = 0x80000000u | epoch;
+          const unsigned target = ep31;
           unsigned f = (unsigned)BLD1(rsrc(bank), foff, A_SC1);
           for (int spin = 0; f != target; spin++) {
             if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
@@ -8899,7 +8922,7 @@ dsv41_tail_plus_next_front_kernel(
       if constexpr (IS_M1) {
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         if (lane < 8) {
-          const uint32_t tag = (epoch << 12) | ((uint32_t)p.topk & 0xfffu);
+          const uint32_t tag = (ep20 << 12) | ((uint32_t)p.topk & 0xfffu);
           __builtin_amdgcn_raw_buffer_store_b32((int)tag, rsrc(bank), (uint32_t)((PF_OFF_P1_STR + lane * 64) * 4), 0, A_SC1);
         }
       }
@@ -8977,7 +9000,7 @@ dsv41_tail_plus_next_front_kernel(
       asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       bar();
       if (tid < 8) {
-        const uint32_t tag = (epoch << 12) | ((uint32_t)s_ng & 0xfffu);
+        const uint32_t tag = (ep20 << 12) | ((uint32_t)s_ng & 0xfffu);
         __builtin_amdgcn_raw_buffer_store_b32((int)tag, rsrc(bank), (uint32_t)((PF_OFF_P1_STR + tid * 64) * 4), 0, A_SC1);
       }
     } else {
@@ -9047,7 +9070,7 @@ dsv41_tail_plus_next_front_kernel(
     if (tid == 0) {
       const uint32_t off = (uint32_t)((PF_OFF_P1_STR + (b & 7) * 64) * 4);
       uint32_t tag = (uint32_t)BLD1(rsrc(bank), off, A_SC1);
-      for (int spin = 0; (tag >> 12) != epoch; spin++) {
+      for (int spin = 0; (tag >> 12) != ep20; spin++) {
         if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
         if constexpr (IS_M1) {
           if (spin >= 64) __builtin_amdgcn_s_sleep(1);
@@ -9091,7 +9114,7 @@ dsv41_tail_plus_next_front_kernel(
       const unsigned done = atomicAdd(bank + PF_OFF_GU_DONE + g * 8, 1u) + 1u;
       if (done == (unsigned)gu_wpg) {
         const unsigned slot = atomicAdd(bank + PF_OFF_RDY_CNT, 1u);
-        const uint32_t rtag = (epoch << 12) | ((uint32_t)g & 0xfffu);
+        const uint32_t rtag = (ep20 << 12) | ((uint32_t)g & 0xfffu);
         __builtin_amdgcn_raw_buffer_store_b32((int)rtag, rsrc(bank), (uint32_t)((PF_OFF_GU_RDY + slot * 8) * 4), 0, A_SC1);
       }
     }
@@ -9170,7 +9193,7 @@ dsv41_tail_plus_next_front_kernel(
       if (t_p == 0) {
         const uint32_t roff = (uint32_t)((PF_OFF_GU_RDY + r_ord * 8) * 4);
         uint32_t rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
-        for (int spin = 0; (rtag >> 12) != epoch; spin++) {
+        for (int spin = 0; (rtag >> 12) != ep20; spin++) {
           if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
           if (spin >= 16) __builtin_amdgcn_s_sleep(2);
           rtag = (uint32_t)BLD1(rsrc(bank), roff, A_SC1);
