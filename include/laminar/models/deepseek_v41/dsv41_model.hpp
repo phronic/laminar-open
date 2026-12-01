@@ -119,6 +119,7 @@ public:
         c.gpu_resident_burst = false;
         c.dp_ep_gpu_resident = false;
         c.targeted_verify_head = true;
+        c.graph_enabled = enable_hip_graphs_;
         return c;
     }
 

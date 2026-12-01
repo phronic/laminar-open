@@ -8,10 +8,12 @@
 #include "laminar/models/model_package.hpp"
 #include "laminar/parsers/parsers.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,34 +23,23 @@
 
 namespace laminar {
 
+/// Disjoint finite buckets on the observation path; snapshots expose cumulative counts.
+struct PromHistogram {
+    explicit PromHistogram(std::initializer_list<double> boundaries);
+    void observe(double value, uint64_t weight = 1);
+    Json snapshot(bool milliseconds = false) const;
+
+    std::vector<double> bounds;
+    std::vector<uint64_t> bucket_counts;
+    double sum = 0.0;
+    uint64_t count = 0;
+};
+
 /// Non-batching preemptive continuous scheduler running in a dedicated C++ worker thread.
 /// Express Decode preempts between bounded prefill chunks so long prompts never stall ITL;
 /// solo greedy decode routes straight to the 4-GPU Zero-CU HSA/AQL Packet Switch burst!
 class LaminarScheduler {
 public:
-    /// Fixed-bucket latency histogram for Prometheus exposition (TTFT, ITL, E2E).
-    struct LatencyHistogram {
-        static constexpr int kNumBuckets = 12;
-        double bounds_ms[kNumBuckets] = {};
-        uint64_t bucket_counts[kNumBuckets + 1] = {};  // [0..kNumBuckets-1] <= bound, [kNumBuckets] = +Inf
-        double sum_ms = 0.0;
-        uint64_t count = 0;
-
-        void init(const std::initializer_list<double>& b) {
-            int i = 0;
-            for (double v : b) if (i < kNumBuckets) bounds_ms[i++] = v;
-        }
-        void observe(double ms) {
-            if (ms < 0.0) ms = 0.0;
-            sum_ms += ms;
-            ++count;
-            for (int i = 0; i < kNumBuckets; ++i) {
-                if (ms <= bounds_ms[i]) ++bucket_counts[i];
-            }
-            ++bucket_counts[kNumBuckets];
-        }
-    };
-
     LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model);
     ~LaminarScheduler();
 
@@ -152,9 +143,37 @@ private:
     DualQueueController dq_ctrl_;
     int64_t requests_rejected_503_ = 0;
     int64_t requests_timed_out_ = 0;
-    LatencyHistogram ttft_hist_;
-    LatencyHistogram itl_hist_;
-    LatencyHistogram e2e_hist_;
+    PromHistogram ttft_hist_{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000};
+    PromHistogram itl_hist_{1, 2, 5, 10, 20, 35, 50, 100, 250, 500, 1000, 5000};
+    PromHistogram e2e_hist_{25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000};
+
+    struct RequestMetrics {
+        RequestMetrics();
+        int64_t completed = 0;
+        int64_t prompt_tokens = 0;
+        int64_t generation_tokens = 0;
+        PromHistogram ttft, tpot, e2e;
+    };
+    std::array<RequestMetrics, 2> stream_metrics_; // Non-streaming, streaming.
+    PromHistogram sgl_itl_, sgl_prompt_, sgl_uncached_prompt_, sgl_generation_;
+    PromHistogram sgl_queue_{0, .001, .005, .01, .05, .1, .2, .5, 1, 2, 5, 10, 30, 60, 120, 300, 600};
+    int64_t finished_device_hits_ = 0;
+    int64_t finished_host_hits_ = 0;
+    int64_t admitted_device_hits_ = 0;
+    int64_t admitted_host_hits_ = 0;
+    int64_t prefill_computed_tokens_ = 0;
+    int64_t structured_requests_completed_ = 0;
+    int64_t spec_draft_tokens_proposed_ = 0;
+    int64_t scheduler_iterations_ = 0;
+    double scheduler_idle_seconds_ = 0.0;
+    double forward_extend_seconds_ = 0.0;
+    double forward_decode_seconds_ = 0.0;
+    bool graph_enabled_ = false;
+    int spec_width_ = 0;
+
+    // Ten 100ms bins keep the rolling generation rate independent of stats logging.
+    struct GenerationBin { int64_t tick = -1; int64_t tokens = 0; };
+    std::array<GenerationBin, 10> generation_window_{};
     std::vector<std::string> last_woven_batch_ids_;
 };
 

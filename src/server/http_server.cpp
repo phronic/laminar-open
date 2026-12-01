@@ -14,6 +14,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <locale>
 #include <limits>
 #include <mutex>
 #include <netinet/in.h>
@@ -124,10 +125,50 @@ std::string sanitize_header_val(std::string_view sv) {
     return out;
 }
 
-void send_http_response(
-    int fd, int status, const char* status_text, const char* content_type,
-    const std::string& body, bool close_conn = true,
-    const std::string& req_id = "", const std::string& extra_headers = "") {
+std::string_view metric_endpoint(std::string_view path) {
+    static constexpr std::string_view routes[] = {
+        "/health", "/health_generate", "/metrics", "/v1/metrics.json", "/v1/loads",
+        "/server_info", "/flush_cache", "/abort_request", "/v1/models", "/tokenize",
+        "/v1/tokenize", "/detokenize", "/v1/detokenize", "/v1/chat/completions",
+        "/v1/completions", "/v1/audio/transcriptions"
+    };
+    if (path.starts_with("/v1/models/")) return "/v1/models/{id}";
+    for (std::string_view route : routes) {
+        if (route == path) return route;
+    }
+    return "unknown";
+}
+
+}  // namespace
+
+// One final response per request (including SSE, which commits its status before streaming).
+struct HttpServer::Response {
+    HttpServer& server;
+    const HttpRequest& request;
+    int fd;
+    bool committed = false;
+
+    void record_status(int status) {
+        if (committed) return;
+        const auto endpoint = metric_endpoint(request.path);
+        std::lock_guard lock(server.http_metrics_mu_);
+        ++server.http_requests_[{endpoint, status}];
+        committed = true;
+    }
+
+    void send(int status, const char* status_text, const char* content_type, const std::string& body,
+              bool close_conn = true, const std::string& req_id = "", const std::string& extra_headers = "");
+    void json(int status, const char* status_text, const Json& body, bool close_conn = true,
+              const std::string& req_id = "", const std::string& extra_headers = "");
+    void error(int status, const char* status_text, const std::string& msg, bool close_conn = true,
+               const std::string& req_id = "", const char* err_type = nullptr, const char* err_code = nullptr,
+               const char* param = nullptr, const std::string& extra_headers = "");
+    bool start_sse(const std::string& req_id);
+};
+
+void HttpServer::Response::send(
+    int status, const char* status_text, const char* content_type, const std::string& body,
+    bool close_conn, const std::string& req_id, const std::string& extra_headers) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
@@ -148,20 +189,20 @@ void send_http_response(
     }
     oss << "\r\n";
     std::string hdr = oss.str();
+    record_status(status);
     (void)send_all(fd, hdr.data(), hdr.size());
     if (!body.empty()) (void)send_all(fd, body.data(), body.size());
 }
 
-void send_json(int fd, int status, const char* status_text, const Json& body,
-               bool close_conn = true, const std::string& req_id = "",
-               const std::string& extra_headers = "") {
-    send_http_response(fd, status, status_text, "application/json", body.dump(), close_conn, req_id, extra_headers);
+void HttpServer::Response::json(int status, const char* status_text, const Json& body,
+                               bool close_conn, const std::string& req_id, const std::string& extra_headers) {
+    send(status, status_text, "application/json", body.dump(), close_conn, req_id, extra_headers);
 }
 
-void send_error(int fd, int status, const char* status_text, const std::string& msg,
-                bool close_conn = true, const std::string& req_id = "",
-                const char* err_type = nullptr, const char* err_code = nullptr,
-                const char* param = nullptr, const std::string& extra_headers = "") {
+void HttpServer::Response::error(int status, const char* status_text, const std::string& msg,
+                                bool close_conn, const std::string& req_id,
+                                const char* err_type, const char* err_code,
+                                const char* param, const std::string& extra_headers) {
     const char* default_type = "invalid_request_error";
     const char* default_code = "invalid_request";
     if (status == 401) {
@@ -197,10 +238,10 @@ void send_error(int fd, int status, const char* status_text, const std::string& 
     if (status == 503 && hdrs.find("Retry-After:") == std::string::npos) {
         hdrs += "Retry-After: 1\r\n";
     }
-    send_json(fd, status, status_text, err, close_conn, req_id, hdrs);
+    json(status, status_text, err, close_conn, req_id, hdrs);
 }
 
-bool start_sse_response(int fd, const std::string& req_id = "") {
+bool HttpServer::Response::start_sse(const std::string& req_id) {
     std::ostringstream oss;
     oss << "HTTP/1.1 200 OK\r\n"
         << "Content-Type: text/event-stream\r\n"
@@ -213,8 +254,11 @@ bool start_sse_response(int fd, const std::string& req_id = "") {
     }
     oss << "Connection: close\r\n\r\n";
     std::string hdr = oss.str();
+    record_status(200);
     return send_all(fd, hdr.data(), hdr.size());
 }
+
+namespace {
 
 bool send_sse_data(int fd, const std::string& payload) {
     std::string frame = "data: " + payload + "\n\n";
@@ -715,20 +759,36 @@ void apply_request_controls(const Json& body, const std::unordered_map<std::stri
     }
 }
 
-void append_prom_histogram(std::ostringstream& oss, const char* name, const char* help, const Json& h) {
-    if (!h.is_object() || !h.contains("bounds_ms") || !h.contains("counts")) return;
-    const auto& bounds = h.at("bounds_ms").as_array();
+void append_metric_header(std::ostream& out, std::string_view name, std::string_view type, std::string_view help) {
+    out << "# HELP " << name << ' ' << help << '\n'
+        << "# TYPE " << name << ' ' << type << '\n';
+}
+
+void append_label_value(std::string& out, std::string_view value) {
+    for (char c : value) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            default:   out += c;
+        }
+    }
+}
+
+void append_histogram_samples(std::ostream& out, std::string_view name, std::string_view labels,
+                              const Json& h, bool milliseconds = false) {
+    const auto& bounds = h.at(milliseconds ? "bounds_ms" : "bounds").as_array();
     const auto& counts = h.at("counts").as_array();
-    oss << "# HELP " << name << " " << help << "\n"
-        << "# TYPE " << name << " histogram\n";
-    for (size_t i = 0; i < bounds.size() && i < counts.size(); ++i) {
-        oss << name << "_bucket{le=\"" << bounds[i].as_double() << "\"} " << counts[i].as_int() << "\n";
+    for (size_t i = 0; i < counts.size(); ++i) {
+        out << name << "_bucket{" << labels << (labels.empty() ? "" : ",") << "le=\"";
+        if (i < bounds.size()) out << bounds[i].as_double();
+        else out << "+Inf";
+        out << "\"} " << counts[i].as_int() << '\n';
     }
-    if (counts.size() > bounds.size()) {
-        oss << name << "_bucket{le=\"+Inf\"} " << counts[bounds.size()].as_int() << "\n";
-    }
-    oss << name << "_sum " << h.at("sum_ms").as_double() << "\n"
-        << name << "_count " << h.at("count").as_int() << "\n";
+    const char* open = labels.empty() ? "" : "{";
+    const char* close = labels.empty() ? " " : "} ";
+    out << name << "_sum" << open << labels << close << h.at(milliseconds ? "sum_ms" : "sum").as_double() << '\n'
+        << name << "_count" << open << labels << close << h.at("count").as_int() << '\n';
 }
 
 void merge_output_delta(EngineOutputDelta& dst, EngineOutputDelta&& src) {
@@ -946,6 +1006,182 @@ GrammarEngine* HttpServer::ensure_grammar_engine() {
     return grammar_engine_.get();
 }
 
+std::shared_ptr<RequestGrammarMatcher> HttpServer::compile_grammar(GrammarEngine& engine,
+                                                                   const GrammarConstraintSpec& spec) {
+    const auto start = std::chrono::steady_clock::now();
+    auto matcher = engine.compile_matcher(spec);
+    if (matcher) {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::lock_guard lock(http_metrics_mu_);
+        grammar_compile_hist_.observe(seconds);
+    }
+    return matcher;
+}
+
+std::string HttpServer::render_prometheus_metrics() {
+    Json m = scheduler_.snapshot_metrics();
+    const Json& kv = m.at("kv_cache");
+    const Json& cpu = kv.at("cpu_cache");
+    const Json& st = kv.at("state_cache");
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    auto legacy = [&](std::string_view name, std::string_view type, std::string_view help, auto value) {
+        append_metric_header(out, name, type, help);
+        out << name << ' ' << value << '\n';
+    };
+    legacy("laminar_requests_total", "counter", "Total inference requests submitted", m.at("requests_total").as_int());
+    legacy("laminar_requests_completed", "counter", "Completed inference requests", m.at("requests_completed").as_int());
+    legacy("laminar_requests_aborted", "counter", "Aborted inference requests", m.at("requests_aborted").as_int());
+    legacy("laminar_requests_rejected_503", "counter", "Requests rejected due to overload", m.at("requests_rejected_503").as_int());
+    legacy("laminar_requests_timed_out", "counter", "Inference requests that timed out", m.at("requests_timed_out").as_int());
+    legacy("laminar_queue_waiting", "gauge", "Requests waiting for admission", m.at("queue_waiting").as_int());
+    legacy("laminar_queue_prefilling", "gauge", "Requests currently prefilling", m.at("queue_prefilling").as_int());
+    legacy("laminar_queue_decoding", "gauge", "Requests currently decoding", m.at("queue_decoding").as_int());
+    legacy("laminar_http_active_connections", "gauge", "Connections served by HTTP workers", active_connections_.load(std::memory_order_relaxed));
+    legacy("laminar_http_workers", "gauge", "Number of HTTP workers", workers_.size());
+    legacy("laminar_prompt_tokens_total", "counter", "Total prompt tokens", m.at("prompt_tokens_total").as_int());
+    legacy("laminar_cached_prompt_tokens_total", "counter", "Prompt tokens served from cache", m.at("cached_prompt_tokens_total").as_int());
+    legacy("laminar_completion_tokens_total", "counter", "Total completion tokens", m.at("completion_tokens_total").as_int());
+    legacy("laminar_aql_burst_steps_total", "counter", "Total AQL burst steps", m.at("aql_burst_steps_total").as_int());
+    legacy("laminar_spec_accepted_tokens_total", "counter", "Tokens accepted by speculative verification", m.at("spec_accepted_tokens_total").as_int());
+    legacy("laminar_spec_avg_accept_len", "gauge", "Mean speculative acceptance length", m.at("avg_accept_len").as_double());
+    legacy("laminar_prefill_chunks_total", "counter", "Total prefill chunks", m.at("prefill_chunks_total").as_int());
+    legacy("laminar_preemptions_total", "counter", "Total scheduler preemptions", m.at("preemptions_total").as_int());
+    legacy("laminar_piggyback_steps_total", "counter", "Total piggyback steps", m.at("piggyback_steps_total").as_int());
+    legacy("laminar_piggyback_prefill_tokens_total", "counter", "Total piggyback prefill tokens", m.at("piggyback_prefill_tokens_total").as_int());
+    legacy("laminar_last_decode_step_ms", "gauge", "Duration of the last decode step in milliseconds", m.at("last_decode_step_ms").as_double());
+    legacy("laminar_kv_free_slots", "gauge", "Free device KV slots", kv.at("free_slots").as_int());
+    legacy("laminar_kv_active_slots", "gauge", "Active device KV slots", kv.at("active_slots").as_int());
+    legacy("laminar_kv_evictable_slots", "gauge", "Evictable cached device KV slots", kv.at("cached_evictable_slots").as_int());
+    legacy("laminar_kv_prefix_hit_rate", "gauge", "Prefix cache hit ratio", kv.at("prefix_hit_rate").as_double());
+    legacy("laminar_cpu_kv_used_slots", "gauge", "Used host KV slots", cpu.at("used_host_slots").as_int());
+    legacy("laminar_cpu_kv_total_slots", "gauge", "Total host KV slots", cpu.at("total_host_slots").as_int());
+    legacy("laminar_cpu_kv_write_through_tokens_total", "counter", "Tokens written through to host KV cache", cpu.at("write_through_tokens").as_int());
+    legacy("laminar_cpu_kv_write_back_demoted_tokens_total", "counter", "Tokens demoted to host KV cache", cpu.at("write_back_demoted_tokens").as_int());
+    legacy("laminar_cpu_kv_load_back_tokens_total", "counter", "Tokens loaded from host KV cache", cpu.at("load_back_tokens").as_int());
+    legacy("laminar_state_gpu_cached_checkpoints", "gauge", "State checkpoints cached on device", st.at("gpu_cached_checkpoints").as_int());
+    legacy("laminar_state_cpu_cached_checkpoints", "gauge", "State checkpoints cached on host", st.at("cpu_cached_checkpoints").as_int());
+    legacy("laminar_state_gpu_checkpoint_hits_total", "counter", "Device state checkpoint cache hits", st.at("gpu_checkpoint_hits").as_int());
+    legacy("laminar_state_cpu_checkpoint_hits_total", "counter", "Host state checkpoint cache hits", st.at("cpu_checkpoint_hits").as_int());
+    auto legacy_hist = [&](std::string_view name, std::string_view help, std::string_view key) {
+        append_metric_header(out, name, "histogram", help);
+        append_histogram_samples(out, name, "", m.at(key), true);
+    };
+    legacy_hist("laminar_time_to_first_token_ms", "Histogram of time to first token in milliseconds", "ttft_ms_hist");
+    legacy_hist("laminar_inter_token_latency_ms", "Histogram of per-token inter-token latency in milliseconds", "itl_ms_hist");
+    legacy_hist("laminar_e2e_request_latency_ms", "Histogram of end-to-end request latency in milliseconds", "e2e_ms_hist");
+
+    std::string model_label = "model_name=\"";
+    append_label_value(model_label, cfg_.resolved_model_name());
+    model_label += '"';
+    const std::string tok = model_label + ",engine_type=\"unified\"";
+    const std::string sched = tok + ",tp_rank=\"0\",pp_rank=\"0\",moe_ep_rank=\"0\"";
+
+    Json& s = m["sglang"];
+    append_metric_header(out, "sglang:http_requests_total", "counter", "HTTP requests by endpoint and response status");
+    {
+        // No scheduler lock or socket I/O while taking the HTTP-side snapshot.
+        std::lock_guard lock(http_metrics_mu_);
+        for (const auto& [key, count] : http_requests_) {
+            const auto& [endpoint, status] = key;
+            out << "sglang:http_requests_total{" << model_label << ",endpoint=\"" << endpoint
+                << "\",status=\"" << status << "\"} " << count << '\n';
+        }
+        s["grammar_compilation_time_seconds"] = grammar_compile_hist_.snapshot();
+        s["num_grammar_total"] = s.at("grammar_compilation_time_seconds").at("count").as_int();
+        s["get_loads_duration_seconds"] = get_loads_hist_.snapshot();
+    }
+
+    out.precision(std::numeric_limits<double>::digits10);
+    constexpr std::string_view prefix = "sglang:";
+    std::string name(prefix), split_labels;
+    auto family = [&](std::string_view key, std::string_view type, std::string_view help,
+                      std::string_view labels, std::string_view dimension = {}) {
+        name.resize(prefix.size());
+        name += key;
+        append_metric_header(out, name, type, help);
+        auto samples = [&](std::string_view series_labels, const Json& value) {
+            if (type == "histogram") {
+                append_histogram_samples(out, name, series_labels, value);
+            } else {
+                out << name << '{' << series_labels << "} ";
+                if (value.is_int()) out << value.as_int();
+                else out << value.as_double();
+                out << '\n';
+            }
+        };
+        const Json& value = s.at(key);
+        if (dimension.empty()) {
+            samples(labels, value);
+        } else {
+            for (const auto& [label, sample] : value.as_object()) {
+                split_labels.assign(labels);
+                split_labels += ',';
+                split_labels += dimension;
+                split_labels += "=\"";
+                append_label_value(split_labels, label);
+                split_labels += '"';
+                samples(split_labels, sample);
+            }
+        }
+    };
+    auto gauge = [&](std::string_view key, std::string_view help) { family(key, "gauge", help, sched); };
+    gauge("num_running_reqs", "Requests running in prefill or decode");
+    gauge("num_queue_reqs", "Requests waiting for admission");
+    gauge("num_grammar_queue_reqs", "Requests queued for grammar compilation at the scheduler");
+    gauge("gen_throughput", "Recent generation throughput in tokens per second");
+    gauge("cache_hit_rate", "Fraction of prefix tokens served from cache");
+    gauge("decode_sum_seq_lens", "Sum of sequence lengths of decoding requests");
+    gauge("token_usage", "Fraction of device KV capacity used by active requests");
+    gauge("num_used_tokens", "Active and evictable device KV tokens");
+    gauge("kv_available_tokens", "Free device KV tokens");
+    gauge("kv_evictable_tokens", "Evictable device KV tokens");
+    gauge("kv_used_tokens", "Device KV tokens used by active requests");
+    gauge("spec_accept_length", "Mean accepted token count per speculative verify step");
+    gauge("spec_accept_rate", "Fraction of proposed draft tokens accepted");
+    gauge("spec_num_steps", "Number of speculative draft steps");
+    gauge("spec_num_draft_tokens", "Speculative verification width in tokens");
+    gauge("utilization", "Scheduler utilization ratio");
+    gauge("is_cuda_graph", "Whether graph execution or AQL is enabled");
+    gauge("num_retracted_reqs", "Currently retracted requests");
+    gauge("num_paused_reqs", "Currently paused requests");
+    gauge("max_total_num_tokens", "Device KV capacity in tokens");
+    gauge("page_size", "KV page size in tokens");
+    gauge("num_pages", "Number of device KV pages");
+    gauge("context_len", "Maximum context length in tokens");
+    if (s.contains("hicache_host_total_tokens")) {
+        gauge("hicache_host_used_tokens", "Used host KV tokens");
+        gauge("hicache_host_total_tokens", "Host KV capacity in tokens");
+        gauge("hicache_host_used_bytes", "Used host KV bytes");
+        gauge("hicache_host_total_bytes", "Host KV capacity in bytes");
+    }
+    family("num_requests_total", "counter", "Completed inference requests", tok, "is_streaming");
+    family("prompt_tokens_total", "counter", "Prompt tokens of completed requests", tok, "is_streaming");
+    family("generation_tokens_total", "counter", "Generated tokens of completed requests", tok, "is_streaming");
+    family("num_aborted_requests_total", "counter", "Aborted inference requests", tok);
+    family("num_so_requests_total", "counter", "Completed structured output requests", tok);
+    family("spec_verify_calls_total", "counter", "Speculative verification calls", tok);
+    family("cached_tokens_total", "counter", "Cached prompt tokens by cache source", tok, "cache_source");
+    family("realtime_tokens_total", "counter", "Tokens processed by execution mode", sched, "mode");
+    family("prefill_effective_tokens_total", "counter", "Prefill input tokens and cache hits", sched, "mode");
+    family("scheduler_iterations_total", "counter", "Scheduler iterations that performed work", sched);
+    family("scheduler_idle_seconds_total", "counter", "Time spent idle by the scheduler in seconds", sched);
+    family("num_retracted_requests_total", "counter", "Total retracted requests", sched);
+    family("num_grammar_total", "counter", "Successfully compiled request grammar matchers", sched);
+    family("forward_execution_seconds_total", "counter", "Batch forward execution time in seconds", sched, "category");
+    family("time_to_first_token_seconds", "histogram", "Time to first token in seconds", tok, "is_streaming");
+    family("inter_token_latency_seconds", "histogram", "Inter-token latency in seconds per token", tok);
+    family("request_time_per_output_token_seconds", "histogram", "Mean decode time per output token in seconds", tok, "is_streaming");
+    family("e2e_request_latency_seconds", "histogram", "End-to-end inference request latency in seconds", tok, "is_streaming");
+    family("queue_time_seconds", "histogram", "Time waiting for admission in seconds", sched);
+    family("prompt_tokens_histogram", "histogram", "Prompt length in tokens", tok);
+    family("uncached_prompt_tokens_histogram", "histogram", "Uncached prompt length in tokens", tok);
+    family("generation_tokens_histogram", "histogram", "Generation length in tokens", tok);
+    family("grammar_compilation_time_seconds", "histogram", "Grammar compilation time in seconds", sched);
+    family("get_loads_duration_seconds", "histogram", "Time to collect server load in seconds", tok);
+    return std::move(out).str();
+}
+
 int HttpServer::start_async() {
     ::signal(SIGPIPE, SIG_IGN);
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1067,30 +1303,33 @@ void HttpServer::accept_loop() {
         if (pushed) {
             conn_cv_.notify_one();
         } else {
-            send_error(cfd, 503, "Service Unavailable",
+            HttpRequest req;
+            Response response{*this, req, cfd};
+            response.error(503, "Service Unavailable",
                        "HTTP connection queue saturated; retry shortly", true);
             ::close(cfd);
         }
     }
 }
 
-bool HttpServer::check_auth(const HttpRequest& req, int fd, bool close_conn, const std::string& req_id) {
+bool HttpServer::check_auth(const HttpRequest& req, Response& response, bool close_conn, const std::string& req_id) {
     if (cfg_.api_key.empty()) return true;
     auto it = req.headers.find("authorization");
     if (it == req.headers.end() || it->second != ("Bearer " + cfg_.api_key)) {
-        send_error(fd, 401, "Unauthorized", "Invalid or missing Bearer API key", close_conn, req_id);
+        response.error(401, "Unauthorized", "Invalid or missing Bearer API key", close_conn, req_id);
         return false;
     }
     return true;
 }
 
-bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_buf, bool is_first_req) {
+bool HttpServer::read_http_request(Response& response, HttpRequest& req, std::string& carry_buf, bool is_first_req) {
+    const int fd = response.fd;
     req = HttpRequest{};
     char buf[16384];
     size_t hdr_end = carry_buf.find("\r\n\r\n");
     while (hdr_end == std::string::npos) {
         if (carry_buf.size() > kMaxHeaderBytes) {
-            send_error(fd, 431, "Request Header Fields Too Large", "HTTP header exceeds 1 MiB limit", true);
+            response.error(431, "Request Header Fields Too Large", "HTTP header exceeds 1 MiB limit", true);
             return false;
         }
         ssize_t n = recv_some(fd, buf, sizeof(buf));
@@ -1102,7 +1341,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
         hdr_end = carry_buf.find("\r\n\r\n");
     }
     if (hdr_end > kMaxHeaderBytes) {
-        send_error(fd, 431, "Request Header Fields Too Large", "HTTP header exceeds 1 MiB limit", true);
+        response.error(431, "Request Header Fields Too Large", "HTTP header exceeds 1 MiB limit", true);
         return false;
     }
 
@@ -1112,7 +1351,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
     size_t sp1 = req_line.find(' ');
     size_t sp2 = (sp1 != std::string_view::npos) ? req_line.find(' ', sp1 + 1) : std::string_view::npos;
     if (sp1 == std::string_view::npos || sp2 == std::string_view::npos || sp1 == 0 || sp2 <= sp1 + 1) {
-        send_error(fd, 400, "Bad Request", "Malformed HTTP request line", true);
+        response.error(400, "Bad Request", "Malformed HTTP request line", true);
         return false;
     }
     req.method = std::string(req_line.substr(0, sp1));
@@ -1171,7 +1410,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
         if (header_has_token(teit->second, "chunked")) {
             is_chunked = true;
         } else {
-            send_error(fd, 501, "Not Implemented", "Unsupported Transfer-Encoding: " + teit->second, true);
+            response.error(501, "Not Implemented", "Unsupported Transfer-Encoding: " + teit->second, true);
             return false;
         }
     }
@@ -1182,7 +1421,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
             size_t crlf = carry_buf.find("\r\n");
             while (crlf == std::string::npos) {
                 if (carry_buf.size() > 1024) {
-                    send_error(fd, 400, "Bad Request", "Malformed chunked transfer header", true);
+                    response.error(400, "Bad Request", "Malformed chunked transfer header", true);
                     return false;
                 }
                 ssize_t n = recv_some(fd, buf, sizeof(buf));
@@ -1196,14 +1435,14 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
             }
             std::string hex_str = trim_sv(size_line);
             if (hex_str.empty()) {
-                send_error(fd, 400, "Bad Request", "Empty chunk size", true);
+                response.error(400, "Bad Request", "Empty chunk size", true);
                 return false;
             }
             char* endp = nullptr;
             errno = 0;
             unsigned long long chunk_sz = std::strtoull(hex_str.c_str(), &endp, 16);
             if (errno != 0 || endp != hex_str.c_str() + hex_str.size()) {
-                send_error(fd, 400, "Bad Request", "Invalid hex chunk size", true);
+                response.error(400, "Bad Request", "Invalid hex chunk size", true);
                 return false;
             }
             carry_buf.erase(0, crlf + 2);
@@ -1212,7 +1451,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
                     size_t tr = carry_buf.find("\r\n");
                     while (tr == std::string::npos) {
                         if (carry_buf.size() > kMaxHeaderBytes) {
-                            send_error(fd, 400, "Bad Request", "Malformed chunked trailer", true);
+                            response.error(400, "Bad Request", "Malformed chunked trailer", true);
                             return false;
                         }
                         ssize_t n = recv_some(fd, buf, sizeof(buf));
@@ -1226,7 +1465,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
                 break;
             }
             if (chunk_sz > kMaxBodyBytes || req.body.size() > kMaxBodyBytes - static_cast<size_t>(chunk_sz)) {
-                send_error(fd, 413, "Payload Too Large", "Request body exceeds 64 MiB limit", true);
+                response.error(413, "Payload Too Large", "Request body exceeds 64 MiB limit", true);
                 return false;
             }
             size_t need = static_cast<size_t>(chunk_sz) + 2;
@@ -1237,7 +1476,7 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
             }
             if (carry_buf[static_cast<size_t>(chunk_sz)] != '\r' ||
                 carry_buf[static_cast<size_t>(chunk_sz) + 1] != '\n') {
-                send_error(fd, 400, "Bad Request", "Missing CRLF after chunk payload", true);
+                response.error(400, "Bad Request", "Missing CRLF after chunk payload", true);
                 return false;
             }
             req.body.append(carry_buf.data(), static_cast<size_t>(chunk_sz));
@@ -1249,12 +1488,12 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string& carry_
     size_t content_len = 0;
     if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
         if (!parse_strict_size_t(it->second, content_len)) {
-            send_error(fd, 400, "Bad Request", "Invalid Content-Length header", true);
+            response.error(400, "Bad Request", "Invalid Content-Length header", true);
             return false;
         }
     }
     if (content_len > kMaxBodyBytes) {
-        send_error(fd, 413, "Payload Too Large", "Request body exceeds 64 MiB limit", true);
+        response.error(413, "Payload Too Large", "Request body exceeds 64 MiB limit", true);
         return false;
     }
 
@@ -1275,7 +1514,8 @@ void HttpServer::handle_client(int fd) {
 
     while (!stop_.load()) {
         HttpRequest req;
-        if (!read_http_request(fd, req, carry_buf, is_first_req)) return;
+        Response response{*this, req, fd};
+        if (!read_http_request(response, req, carry_buf, is_first_req)) return;
         is_first_req = false;
         bool close_conn = req.close_connection || stop_.load();
         std::string req_id;
@@ -1285,7 +1525,7 @@ void HttpServer::handle_client(int fd) {
         if (req_id.empty()) req_id = gen_id("req");
 
         if (req.method == "OPTIONS") {
-            send_http_response(fd, 204, "No Content", "text/plain", "", close_conn, req_id);
+            response.send(204, "No Content", "text/plain", "", close_conn, req_id);
             if (close_conn) return;
             continue;
         }
@@ -1296,68 +1536,22 @@ void HttpServer::handle_client(int fd) {
                 j["status"] = "ok";
                 j["model"] = cfg_.resolved_model_name();
                 j["runtime"] = model_.runtime_info();
-                send_json(fd, 200, "OK", j, close_conn, req_id);
+                response.json(200, "OK", j, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if ((req.method == "GET" || req.method == "POST") && req.path == "/health_generate") {
-                handle_health_generate(req, fd, close_conn, req_id);
+                handle_health_generate(req, response, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "GET" && req.path == "/metrics") {
-                Json m = scheduler_.snapshot_metrics();
-                const Json& kv = m.at("kv_cache");
-                const Json& cpu = kv.at("cpu_cache");
-                const Json& st = kv.at("state_cache");
-                std::ostringstream oss;
-                oss << "# HELP laminar_requests_total Total inference requests submitted\n"
-                    << "# TYPE laminar_requests_total counter\n"
-                    << "laminar_requests_total " << m.at("requests_total").as_int() << "\n"
-                    << "laminar_requests_completed " << m.at("requests_completed").as_int() << "\n"
-                    << "laminar_requests_aborted " << m.at("requests_aborted").as_int() << "\n"
-                    << "laminar_requests_rejected_503 " << m.at("requests_rejected_503").as_int() << "\n"
-                    << "laminar_requests_timed_out " << m.at("requests_timed_out").as_int() << "\n"
-                    << "laminar_queue_waiting " << m.at("queue_waiting").as_int() << "\n"
-                    << "laminar_queue_prefilling " << m.at("queue_prefilling").as_int() << "\n"
-                    << "laminar_queue_decoding " << m.at("queue_decoding").as_int() << "\n"
-                    << "laminar_http_active_connections " << active_connections_.load(std::memory_order_relaxed) << "\n"
-                    << "laminar_http_workers " << workers_.size() << "\n"
-                    << "laminar_prompt_tokens_total " << m.at("prompt_tokens_total").as_int() << "\n"
-                    << "laminar_cached_prompt_tokens_total " << m.at("cached_prompt_tokens_total").as_int() << "\n"
-                    << "laminar_completion_tokens_total " << m.at("completion_tokens_total").as_int() << "\n"
-                    << "laminar_aql_burst_steps_total " << m.at("aql_burst_steps_total").as_int() << "\n"
-                    << "laminar_spec_accepted_tokens_total " << m.at("spec_accepted_tokens_total").as_int() << "\n"
-                    << "laminar_spec_avg_accept_len " << m.at("avg_accept_len").as_double() << "\n"
-                    << "laminar_prefill_chunks_total " << m.at("prefill_chunks_total").as_int() << "\n"
-                    << "laminar_preemptions_total " << m.at("preemptions_total").as_int() << "\n"
-                    << "laminar_piggyback_steps_total " << m.at("piggyback_steps_total").as_int() << "\n"
-                    << "laminar_piggyback_prefill_tokens_total " << m.at("piggyback_prefill_tokens_total").as_int() << "\n"
-                    << "laminar_last_decode_step_ms " << m.at("last_decode_step_ms").as_double() << "\n"
-                    << "laminar_kv_free_slots " << kv.at("free_slots").as_int() << "\n"
-                    << "laminar_kv_active_slots " << kv.at("active_slots").as_int() << "\n"
-                    << "laminar_kv_evictable_slots " << kv.at("cached_evictable_slots").as_int() << "\n"
-                    << "laminar_kv_prefix_hit_rate " << kv.at("prefix_hit_rate").as_double() << "\n"
-                    << "laminar_cpu_kv_used_slots " << cpu.at("used_host_slots").as_int() << "\n"
-                    << "laminar_cpu_kv_total_slots " << cpu.at("total_host_slots").as_int() << "\n"
-                    << "laminar_cpu_kv_write_through_tokens_total " << cpu.at("write_through_tokens").as_int() << "\n"
-                    << "laminar_cpu_kv_write_back_demoted_tokens_total " << cpu.at("write_back_demoted_tokens").as_int() << "\n"
-                    << "laminar_cpu_kv_load_back_tokens_total " << cpu.at("load_back_tokens").as_int() << "\n"
-                    << "laminar_state_gpu_cached_checkpoints " << st.at("gpu_cached_checkpoints").as_int() << "\n"
-                    << "laminar_state_cpu_cached_checkpoints " << st.at("cpu_cached_checkpoints").as_int() << "\n"
-                    << "laminar_state_gpu_checkpoint_hits_total " << st.at("gpu_checkpoint_hits").as_int() << "\n"
-                    << "laminar_state_cpu_checkpoint_hits_total " << st.at("cpu_checkpoint_hits").as_int() << "\n";
-                append_prom_histogram(oss, "laminar_time_to_first_token_ms",
-                                      "Histogram of time to first token in milliseconds", m.at("ttft_ms_hist"));
-                append_prom_histogram(oss, "laminar_inter_token_latency_ms",
-                                      "Histogram of per-token inter-token latency in milliseconds", m.at("itl_ms_hist"));
-                append_prom_histogram(oss, "laminar_e2e_request_latency_ms",
-                                      "Histogram of end-to-end request latency in milliseconds", m.at("e2e_ms_hist"));
-                send_http_response(fd, 200, "OK", "text/plain; version=0.0.4", oss.str(), close_conn, req_id);
+                response.send(200, "OK", "text/plain; version=0.0.4; charset=utf-8",
+                              render_prometheus_metrics(), close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
-            if (!check_auth(req, fd, close_conn, req_id)) {
+            if (!check_auth(req, response, close_conn, req_id)) {
                 if (close_conn) return;
                 continue;
             }
@@ -1370,11 +1564,12 @@ void HttpServer::handle_client(int fd) {
                 http["active_connections"] = active_connections_.load(std::memory_order_relaxed);
                 http["workers"] = workers_.size();
                 j["http"] = std::move(http);
-                send_json(fd, 200, "OK", j, close_conn, req_id);
+                response.json(200, "OK", j, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "GET" && req.path == "/v1/loads") {
+                const auto start = std::chrono::steady_clock::now();
                 Json m = scheduler_.snapshot_metrics();
                 const Json& kv = m.at("kv_cache");
                 const int total_slots = std::max(1, static_cast<int>(kv.at("total_slots").as_int()));
@@ -1393,7 +1588,12 @@ void HttpServer::handle_client(int fd) {
                 j["kv_total_slots"] = total_slots;
                 j["active_http_connections"] = active_connections_.load(std::memory_order_relaxed);
                 j["http_workers"] = workers_.size();
-                send_json(fd, 200, "OK", j, close_conn, req_id);
+                {
+                    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                    std::lock_guard lock(http_metrics_mu_);
+                    get_loads_hist_.observe(seconds);
+                }
+                response.json(200, "OK", j, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
@@ -1412,7 +1612,7 @@ void HttpServer::handle_client(int fd) {
                 j["enable_speculative"] = cfg_.enable_speculative;
                 j["system_fingerprint"] = system_fingerprint_;
                 j["runtime"] = model_.runtime_info();
-                send_json(fd, 200, "OK", j, close_conn, req_id);
+                response.json(200, "OK", j, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
@@ -1421,14 +1621,14 @@ void HttpServer::handle_client(int fd) {
                 Json j = Json::object();
                 j["status"] = "ok";
                 j["flushed_gpu_slots"] = flushed;
-                send_json(fd, 200, "OK", j, close_conn, req_id);
+                response.json(200, "OK", j, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "POST" && req.path == "/abort_request") {
                 Json j = Json::parse(req.body);
                 if (!j.is_object()) {
-                    send_error(fd, 400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
+                    response.error(400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
                     if (close_conn) return;
                     continue;
                 }
@@ -1436,7 +1636,7 @@ void HttpServer::handle_client(int fd) {
                 if (j.contains("rid") && j.at("rid").is_string()) target_rid = j.at("rid").as_string();
                 else if (j.contains("request_id") && j.at("request_id").is_string()) target_rid = j.at("request_id").as_string();
                 if (target_rid.empty()) {
-                    send_error(fd, 400, "Bad Request", "`rid` or `request_id` string is required", close_conn, req_id);
+                    response.error(400, "Bad Request", "`rid` or `request_id` string is required", close_conn, req_id);
                     if (close_conn) return;
                     continue;
                 }
@@ -1445,7 +1645,7 @@ void HttpServer::handle_client(int fd) {
                 out["status"] = aborted ? "aborted" : "not_found";
                 out["request_id"] = target_rid;
                 out["aborted"] = aborted;
-                send_json(fd, 200, "OK", out, close_conn, req_id);
+                response.json(200, "OK", out, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
@@ -1491,16 +1691,16 @@ void HttpServer::handle_client(int fd) {
                 resp["object"] = "list";
                 resp["data"] = Json::array();
                 resp["data"].push_back(build_model_card());
-                send_json(fd, 200, "OK", resp, close_conn, req_id);
+                response.json(200, "OK", resp, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "GET" && req.path.rfind("/v1/models/", 0) == 0) {
                 std::string mid = req.path.substr(11);
                 if (mid == cfg_.resolved_model_name() || mid == model_.model_type()) {
-                    send_json(fd, 200, "OK", build_model_card(), close_conn, req_id);
+                    response.json(200, "OK", build_model_card(), close_conn, req_id);
                 } else {
-                    send_error(fd, 404, "Not Found", "Model '" + mid + "' not found", close_conn, req_id,
+                    response.error(404, "Not Found", "Model '" + mid + "' not found", close_conn, req_id,
                                "invalid_request_error", "model_not_found", "model");
                 }
                 if (close_conn) return;
@@ -1509,7 +1709,7 @@ void HttpServer::handle_client(int fd) {
             if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/v1/tokenize")) {
                 Json j = Json::parse(req.body);
                 if (!j.is_object()) {
-                    send_error(fd, 400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
+                    response.error(400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
                     if (close_conn) return;
                     continue;
                 }
@@ -1517,14 +1717,14 @@ void HttpServer::handle_client(int fd) {
                 if (j.contains("messages")) {
                     const Json& msgs = j.at("messages");
                     if (!msgs.is_array() || msgs.empty()) {
-                        send_error(fd, 400, "Bad Request", "`messages` must be a non-empty array", close_conn, req_id);
+                        response.error(400, "Bad Request", "`messages` must be a non-empty array", close_conn, req_id);
                         if (close_conn) return;
                         continue;
                     }
                     Json tools = Json::array();
                     if (j.contains("tools") && !j.at("tools").is_null()) {
                         if (!j.at("tools").is_array()) {
-                            send_error(fd, 400, "Bad Request", "`tools` must be an array", close_conn, req_id);
+                            response.error(400, "Bad Request", "`tools` must be an array", close_conn, req_id);
                             if (close_conn) return;
                             continue;
                         }
@@ -1542,13 +1742,13 @@ void HttpServer::handle_client(int fd) {
                     ids = std::move(prep.prompt_token_ids);
                 } else if (j.contains("prompt")) {
                     if (!j.at("prompt").is_string()) {
-                        send_error(fd, 400, "Bad Request", "`prompt` must be a string", close_conn, req_id);
+                        response.error(400, "Bad Request", "`prompt` must be a string", close_conn, req_id);
                         if (close_conn) return;
                         continue;
                     }
                     ids = model_.encode_text(j.at("prompt").as_string());
                 } else {
-                    send_error(fd, 400, "Bad Request", "Provide either `prompt` or `messages`", close_conn, req_id);
+                    response.error(400, "Bad Request", "Provide either `prompt` or `messages`", close_conn, req_id);
                     if (close_conn) return;
                     continue;
                 }
@@ -1558,14 +1758,14 @@ void HttpServer::handle_client(int fd) {
                 out["tokens"] = std::move(arr);
                 out["count"] = ids.size();
                 out["max_model_len"] = cfg_.max_seq_len;
-                send_json(fd, 200, "OK", out, close_conn, req_id);
+                response.json(200, "OK", out, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "POST" && (req.path == "/detokenize" || req.path == "/v1/detokenize")) {
                 Json j = Json::parse(req.body);
                 if (!j.is_object() || !j.contains("tokens") || !j.at("tokens").is_array()) {
-                    send_error(fd, 400, "Bad Request", "`tokens` must be an array of integers", close_conn, req_id);
+                    response.error(400, "Bad Request", "`tokens` must be an array of integers", close_conn, req_id);
                     if (close_conn) return;
                     continue;
                 }
@@ -1580,7 +1780,7 @@ void HttpServer::handle_client(int fd) {
                     ids.push_back(static_cast<int32_t>(v.as_int()));
                 }
                 if (bad_tok) {
-                    send_error(fd, 400, "Bad Request", "`tokens` elements must be integers", close_conn, req_id);
+                    response.error(400, "Bad Request", "`tokens` elements must be integers", close_conn, req_id);
                     if (close_conn) return;
                     continue;
                 }
@@ -1589,34 +1789,34 @@ void HttpServer::handle_client(int fd) {
                                         : true;
                 Json out = Json::object();
                 out["text"] = model_.decode_tokens(ids, skip_special);
-                send_json(fd, 200, "OK", out, close_conn, req_id);
+                response.json(200, "OK", out, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "POST" && req.path == "/v1/chat/completions") {
-                handle_chat_completions(req, fd, close_conn, req_id);
+                handle_chat_completions(req, response, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "POST" && req.path == "/v1/completions") {
-                handle_completions(req, fd, close_conn, req_id);
+                handle_completions(req, response, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
             if (req.method == "POST" && req.path == "/v1/audio/transcriptions") {
-                handle_audio_transcriptions(req, fd, close_conn, req_id);
+                handle_audio_transcriptions(req, response, close_conn, req_id);
                 if (close_conn) return;
                 continue;
             }
-            send_error(fd, 404, "Not Found", "Unknown endpoint: " + req.path, close_conn, req_id);
+            response.error(404, "Not Found", "Unknown endpoint: " + req.path, close_conn, req_id);
         } catch (const std::exception& e) {
-            send_error(fd, 400, "Bad Request", e.what(), close_conn, req_id);
+            response.error(400, "Bad Request", e.what(), close_conn, req_id);
         }
         if (close_conn) return;
     }
 }
 
-void HttpServer::handle_health_generate(const HttpRequest& req, int fd, bool close_conn, const std::string& req_id) {
+void HttpServer::handle_health_generate(const HttpRequest& req, Response& response, bool close_conn, const std::string& req_id) {
     (void)req;
     auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> probe_ids = model_.encode_text("hi");
@@ -1634,7 +1834,7 @@ void HttpServer::handle_health_generate(const HttpRequest& req, int fd, bool clo
     greq->parse_chat = false;
     greq->on_delta = [chan](const EngineOutputDelta& d, bool done) { chan->push(d, done); };
     if (!scheduler_.try_submit(greq)) {
-        send_error(fd, 503, "Service Unavailable", "Scheduler queue full during /health_generate", close_conn, req_id);
+        response.error(503, "Service Unavailable", "Scheduler queue full during /health_generate", close_conn, req_id);
         return;
     }
     EngineOutputDelta d;
@@ -1659,7 +1859,7 @@ void HttpServer::handle_health_generate(const HttpRequest& req, int fd, bool clo
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!done || fin == FinishReason::Aborted) {
         scheduler_.abort(greq->request_id);
-        send_error(fd, 503, "Service Unavailable", "Health generate probe failed or timed out", close_conn, req_id);
+        response.error(503, "Service Unavailable", "Health generate probe failed or timed out", close_conn, req_id);
         return;
     }
     Json j = Json::object();
@@ -1667,24 +1867,24 @@ void HttpServer::handle_health_generate(const HttpRequest& req, int fd, bool clo
     j["model"] = cfg_.resolved_model_name();
     j["generated_tokens"] = gen_toks;
     j["latency_ms"] = ms;
-    send_json(fd, 200, "OK", j, close_conn, req_id);
+    response.json(200, "OK", j, close_conn, req_id);
 }
 
-void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id) {
+void HttpServer::handle_chat_completions(const HttpRequest& req, Response& response, bool& close_conn, const std::string& req_id) {
     Json body = Json::parse(req.body);
     if (!body.is_object()) {
-        send_error(fd, 400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
+        response.error(400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
         return;
     }
     if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
-        send_error(fd, 400, "Bad Request", "`messages` must be a non-empty array", close_conn, req_id,
+        response.error(400, "Bad Request", "`messages` must be a non-empty array", close_conn, req_id,
                    "invalid_request_error", "invalid_request", "messages");
         return;
     }
     const Json& messages = body.at("messages");
     for (const auto& m : messages.as_array()) {
         if (!m.is_object() || !m.contains("role") || !m.at("role").is_string() || m.at("role").as_string().empty()) {
-            send_error(fd, 400, "Bad Request",
+            response.error(400, "Bad Request",
                        "Each message in `messages` must be an object with a non-empty string `role`", close_conn, req_id,
                        "invalid_request_error", "invalid_request", "messages");
             return;
@@ -1693,7 +1893,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     Json tools = Json::array();
     if (body.contains("tools") && !body.at("tools").is_null()) {
         if (!body.at("tools").is_array()) {
-            send_error(fd, 400, "Bad Request", "`tools` must be an array", close_conn, req_id,
+            response.error(400, "Bad Request", "`tools` must be an array", close_conn, req_id,
                        "invalid_request_error", "invalid_request", "tools");
             return;
         }
@@ -1720,11 +1920,11 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     if (gspec.active()) {
         GrammarEngine* ge = ensure_grammar_engine();
         if (!ge) {
-            send_error(fd, 400, "Bad Request", "Structured outputs / grammar engine is unavailable", close_conn, req_id);
+            response.error(400, "Bad Request", "Structured outputs / grammar engine is unavailable", close_conn, req_id);
             return;
         }
         for (int i = 0; i < n_choices; ++i) {
-            matchers[static_cast<size_t>(i)] = ge->compile_matcher(gspec);
+            matchers[static_cast<size_t>(i)] = compile_grammar(*ge, gspec);
         }
     }
 
@@ -1757,12 +1957,12 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
         prep.prompt_token_ids.insert(prep.prompt_token_ids.end(), extra.begin(), extra.end());
     }
     if (prep.prompt_token_ids.empty()) {
-        send_error(fd, 400, "Bad Request", "Rendered prompt produced 0 tokens", close_conn, req_id);
+        response.error(400, "Bad Request", "Rendered prompt produced 0 tokens", close_conn, req_id);
         return;
     }
     int max_cap = std::min(cfg_.max_seq_len, cfg_.kv_pool_tokens - 16);
     if (static_cast<int>(prep.prompt_token_ids.size()) >= max_cap) {
-        send_error(fd, 400, "Bad Request", "Prompt length exceeds server max_seq_len / kv_pool_tokens", close_conn, req_id,
+        response.error(400, "Bad Request", "Prompt length exceeds server max_seq_len / kv_pool_tokens", close_conn, req_id,
                    "invalid_request_error", "context_length_exceeded", "messages");
         return;
     }
@@ -1776,6 +1976,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     const int prompt_len_val = static_cast<int>(prep.prompt_token_ids.size());
     for (int ci = 0; ci < n_choices; ++ci) {
         auto greq = std::make_shared<GenerationRequest>();
+        greq->is_streaming = stream;
         greq->request_id = (n_choices == 1) ? req_id : (req_id + "-c" + std::to_string(ci));
         greq->prompt_token_ids = (ci + 1 == n_choices) ? std::move(prep.prompt_token_ids) : prep.prompt_token_ids;
         greq->sampling = sp;
@@ -1798,7 +1999,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     for (size_t i = 0; i < greqs.size(); ++i) {
         if (!scheduler_.try_submit(greqs[i])) {
             for (size_t j = 0; j < i; ++j) scheduler_.abort(greqs[j]->request_id);
-            send_error(fd, 503, "Service Unavailable",
+            response.error(503, "Service Unavailable",
                        "Server queue overloaded (`max_waiting_requests` reached); retry shortly", close_conn, req_id);
             return;
         }
@@ -1809,7 +2010,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
 
     if (stream) {
         close_conn = true;
-        if (!start_sse_response(fd, req_id)) {
+        if (!response.start_sse(req_id)) {
             abort_all();
             return;
         }
@@ -1824,7 +2025,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
         while (!mchan->all_done()) {
             int prc = mchan->pop_batch_for(batch_ev, 250);
             if (prc == 0) {
-                if (stop_.load() || is_client_disconnected(fd)) {
+                if (stop_.load() || is_client_disconnected(response.fd)) {
                     abort_all();
                     return;
                 }
@@ -1900,7 +2101,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
                     ev["choices"] = Json::array();
                     ev["choices"].push_back(std::move(ch));
                     ev["usage"] = nullptr;
-                    if (!send_sse_data(fd, ev.dump())) {
+                    if (!send_sse_data(response.fd, ev.dump())) {
                         abort_all();
                         return;
                     }
@@ -1922,9 +2123,9 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
             ev["system_fingerprint"] = system_fingerprint_;
             ev["choices"] = Json::array();
             ev["usage"] = make_usage_json(last_prompt_tokens, total_comp, last_cached_tokens, total_reas);
-            (void)send_sse_data(fd, ev.dump());
+            (void)send_sse_data(response.fd, ev.dump());
         }
-        finish_sse_response(fd);
+        finish_sse_response(response.fd);
         return;
     }
 
@@ -1945,7 +2146,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     while (!mchan->all_done()) {
         int prc = mchan->pop_batch_for(batch_ev, 250);
         if (prc == 0) {
-            if (stop_.load() || is_client_disconnected(fd)) {
+            if (stop_.load() || is_client_disconnected(response.fd)) {
                 abort_all();
                 close_conn = true;
                 return;
@@ -2017,17 +2218,17 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, int fd, bool& c
     resp["system_fingerprint"] = system_fingerprint_;
     resp["choices"] = std::move(choices);
     resp["usage"] = make_usage_json(p_toks, total_c_toks, max_cached_toks, total_r_toks);
-    send_json(fd, 200, "OK", resp, close_conn, req_id);
+    response.json(200, "OK", resp, close_conn, req_id);
 }
 
-void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id) {
+void HttpServer::handle_completions(const HttpRequest& req, Response& response, bool& close_conn, const std::string& req_id) {
     Json body = Json::parse(req.body);
     if (!body.is_object()) {
-        send_error(fd, 400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
+        response.error(400, "Bad Request", "Request body must be a JSON object", close_conn, req_id);
         return;
     }
     if (!body.contains("prompt") || body.at("prompt").is_null()) {
-        send_error(fd, 400, "Bad Request", "`prompt` is required", close_conn, req_id,
+        response.error(400, "Bad Request", "`prompt` is required", close_conn, req_id,
                    "invalid_request_error", "invalid_request", "prompt");
         return;
     }
@@ -2045,7 +2246,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
         prompts.push_back(std::move(pi));
     } else if (pr.is_array()) {
         if (pr.empty()) {
-            send_error(fd, 400, "Bad Request", "`prompt` array must not be empty", close_conn, req_id,
+            response.error(400, "Bad Request", "`prompt` array must not be empty", close_conn, req_id,
                        "invalid_request_error", "invalid_request", "prompt");
             return;
         }
@@ -2054,7 +2255,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             prompts.reserve(pr.size());
             for (const auto& elem : pr.as_array()) {
                 if (!elem.is_string()) {
-                    send_error(fd, 400, "Bad Request",
+                    response.error(400, "Bad Request",
                                "`prompt` array elements must all be strings when first element is a string",
                                close_conn, req_id, "invalid_request_error", "invalid_request", "prompt");
                     return;
@@ -2069,7 +2270,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             prompts.reserve(pr.size());
             for (const auto& sub : pr.as_array()) {
                 if (!sub.is_array() || sub.empty()) {
-                    send_error(fd, 400, "Bad Request",
+                    response.error(400, "Bad Request",
                                "Each nested `prompt` token array must be a non-empty array of integers",
                                close_conn, req_id, "invalid_request_error", "invalid_request", "prompt");
                     return;
@@ -2078,7 +2279,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
                 pi.ids.reserve(sub.size());
                 for (const auto& v : sub.as_array()) {
                     if (!v.is_number()) {
-                        send_error(fd, 400, "Bad Request", "Nested `prompt` array elements must be integers",
+                        response.error(400, "Bad Request", "Nested `prompt` array elements must be integers",
                                    close_conn, req_id, "invalid_request_error", "invalid_request", "prompt");
                         return;
                     }
@@ -2093,7 +2294,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             pi.ids.reserve(pr.size());
             for (const auto& v : pr.as_array()) {
                 if (!v.is_number()) {
-                    send_error(fd, 400, "Bad Request", "`prompt` array elements must be token IDs or strings",
+                    response.error(400, "Bad Request", "`prompt` array elements must be token IDs or strings",
                                close_conn, req_id, "invalid_request_error", "invalid_request", "prompt");
                     return;
                 }
@@ -2103,7 +2304,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             prompts.push_back(std::move(pi));
         }
     } else {
-        send_error(fd, 400, "Bad Request", "`prompt` must be a string or array", close_conn, req_id,
+        response.error(400, "Bad Request", "`prompt` must be a string or array", close_conn, req_id,
                    "invalid_request_error", "invalid_request", "prompt");
         return;
     }
@@ -2113,18 +2314,18 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     const int num_prompts = static_cast<int>(prompts.size());
     const int total_choices = num_prompts * n_choices;
     if (total_choices > 256) {
-        send_error(fd, 400, "Bad Request", "Total completion choices (`len(prompt) * n`) exceeds limit of 256",
+        response.error(400, "Bad Request", "Total completion choices (`len(prompt) * n`) exceeds limit of 256",
                    close_conn, req_id, "invalid_request_error", "invalid_request", "prompt");
         return;
     }
     for (const auto& pi : prompts) {
         if (pi.ids.empty()) {
-            send_error(fd, 400, "Bad Request", "Prompt must contain at least 1 token", close_conn, req_id,
+            response.error(400, "Bad Request", "Prompt must contain at least 1 token", close_conn, req_id,
                        "invalid_request_error", "invalid_request", "prompt");
             return;
         }
         if (static_cast<int>(pi.ids.size()) >= max_cap) {
-            send_error(fd, 400, "Bad Request", "Prompt length exceeds server max_seq_len / kv_pool_tokens",
+            response.error(400, "Bad Request", "Prompt length exceeds server max_seq_len / kv_pool_tokens",
                        close_conn, req_id, "invalid_request_error", "context_length_exceeded", "prompt");
             return;
         }
@@ -2136,11 +2337,11 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     if (gspec.active()) {
         GrammarEngine* ge = ensure_grammar_engine();
         if (!ge) {
-            send_error(fd, 400, "Bad Request", "Structured outputs / grammar engine is unavailable", close_conn, req_id);
+            response.error(400, "Bad Request", "Structured outputs / grammar engine is unavailable", close_conn, req_id);
             return;
         }
         for (int i = 0; i < total_choices; ++i) {
-            matchers[static_cast<size_t>(i)] = ge->compile_matcher(gspec);
+            matchers[static_cast<size_t>(i)] = compile_grammar(*ge, gspec);
         }
     }
 
@@ -2162,6 +2363,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             const int ci = p * n_choices + ni;
             choice_echo[static_cast<size_t>(ci)] = prompts[static_cast<size_t>(p)].text_echo;
             auto greq = std::make_shared<GenerationRequest>();
+            greq->is_streaming = stream;
             greq->request_id = (total_choices == 1) ? req_id : (req_id + "-c" + std::to_string(ci));
             greq->prompt_token_ids = (ni + 1 == n_choices)
                                          ? std::move(prompts[static_cast<size_t>(p)].ids)
@@ -2184,7 +2386,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     for (size_t i = 0; i < greqs.size(); ++i) {
         if (!scheduler_.try_submit(greqs[i])) {
             for (size_t j = 0; j < i; ++j) scheduler_.abort(greqs[j]->request_id);
-            send_error(fd, 503, "Service Unavailable",
+            response.error(503, "Service Unavailable",
                        "Server queue overloaded (`max_waiting_requests` reached); retry shortly", close_conn, req_id);
             return;
         }
@@ -2195,7 +2397,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
 
     if (stream) {
         close_conn = true;
-        if (!start_sse_response(fd, req_id)) {
+        if (!response.start_sse(req_id)) {
             abort_all();
             return;
         }
@@ -2214,7 +2416,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
         while (!mchan->all_done()) {
             int prc = mchan->pop_batch_for(batch_ev, 250);
             if (prc == 0) {
-                if (stop_.load() || is_client_disconnected(fd)) {
+                if (stop_.load() || is_client_disconnected(response.fd)) {
                     abort_all();
                     return;
                 }
@@ -2272,7 +2474,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
                     ev["choices"] = Json::array();
                     ev["choices"].push_back(std::move(ch));
                     ev["usage"] = nullptr;
-                    if (!send_sse_data(fd, ev.dump())) {
+                    if (!send_sse_data(response.fd, ev.dump())) {
                         abort_all();
                         return;
                     }
@@ -2294,9 +2496,9 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
             ev["system_fingerprint"] = system_fingerprint_;
             ev["choices"] = Json::array();
             ev["usage"] = make_usage_json(total_prompt_tokens, total_comp, total_cached);
-            (void)send_sse_data(fd, ev.dump());
+            (void)send_sse_data(response.fd, ev.dump());
         }
-        finish_sse_response(fd);
+        finish_sse_response(response.fd);
         return;
     }
 
@@ -2317,7 +2519,7 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     while (!mchan->all_done()) {
         int prc = mchan->pop_batch_for(batch_ev, 250);
         if (prc == 0) {
-            if (stop_.load() || is_client_disconnected(fd)) {
+            if (stop_.load() || is_client_disconnected(response.fd)) {
                 abort_all();
                 close_conn = true;
                 return;
@@ -2370,13 +2572,13 @@ void HttpServer::handle_completions(const HttpRequest& req, int fd, bool& close_
     resp["system_fingerprint"] = system_fingerprint_;
     resp["choices"] = std::move(choices);
     resp["usage"] = make_usage_json(total_prompt_tokens, total_c_toks, total_cached_toks);
-    send_json(fd, 200, "OK", resp, close_conn, req_id);
+    response.json(200, "OK", resp, close_conn, req_id);
 }
 
-void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id) {
+void HttpServer::handle_audio_transcriptions(const HttpRequest& req, Response& response, bool& close_conn, const std::string& req_id) {
     auto ctit = req.headers.find("content-type");
     if (ctit == req.headers.end() || lower_str(ctit->second).find("multipart/form-data") == std::string::npos) {
-        send_error(fd, 400, "Bad Request", "Expected multipart/form-data for /v1/audio/transcriptions", close_conn, req_id);
+        response.error(400, "Bad Request", "Expected multipart/form-data for /v1/audio/transcriptions", close_conn, req_id);
         return;
     }
     auto parts = parse_multipart(ctit->second, req.body);
@@ -2397,7 +2599,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
         }
     }
     if (file_bytes.empty()) {
-        send_error(fd, 400, "Bad Request", "Uploaded audio `file` is empty", close_conn, req_id);
+        response.error(400, "Bad Request", "Uploaded audio `file` is empty", close_conn, req_id);
         return;
     }
 
@@ -2431,7 +2633,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
     auto prep = model_.prepare_chat_inputs(messages, Json::array(), false, true);
     int max_cap = std::min(cfg_.max_seq_len, cfg_.kv_pool_tokens - 16);
     if (prep.prompt_token_ids.empty() || static_cast<int>(prep.prompt_token_ids.size()) >= max_cap) {
-        send_error(fd, 400, "Bad Request", "Audio transcription prompt length exceeds server limit", close_conn, req_id);
+        response.error(400, "Bad Request", "Audio transcription prompt length exceeds server limit", close_conn, req_id);
         return;
     }
     auto chan = std::make_shared<DeltaChannel>();
@@ -2445,7 +2647,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
     greq->parse_chat = true;
     greq->on_delta = [chan](const EngineOutputDelta& d, bool done) { chan->push(d, done); };
     if (!scheduler_.try_submit(greq)) {
-        send_error(fd, 503, "Service Unavailable",
+        response.error(503, "Service Unavailable",
                    "Server queue overloaded (`max_waiting_requests` reached); retry shortly", close_conn, req_id);
         return;
     }
@@ -2456,7 +2658,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
     while (true) {
         int prc = chan->pop_for(d, done, 250);
         if (prc == 0) {
-            if (stop_.load() || is_client_disconnected(fd)) {
+            if (stop_.load() || is_client_disconnected(response.fd)) {
                 scheduler_.abort(greq->request_id);
                 close_conn = true;
                 return;
@@ -2470,7 +2672,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
     transcript = trim_sv(transcript);
 
     if (response_format == "text") {
-        send_http_response(fd, 200, "OK", "text/plain", transcript, close_conn, req_id);
+        response.send(200, "OK", "text/plain", transcript, close_conn, req_id);
         return;
     }
     Json out = Json::object();
@@ -2479,7 +2681,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, int fd, boo
         out["task"] = "transcribe";
         out["language"] = language.empty() ? "auto" : language;
     }
-    send_json(fd, 200, "OK", out, close_conn, req_id);
+    response.json(200, "OK", out, close_conn, req_id);
 }
 
 }  // namespace laminar

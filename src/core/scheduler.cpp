@@ -68,6 +68,21 @@ std::string sanitize_utf8(std::string_view s) {
 
 namespace {
 
+constexpr std::initializer_list<double> kInterTokenSeconds{
+    .002, .004, .006, .008, .01, .015, .02, .025, .03, .035, .04, .06, .08, .1, .2, .4, .6, .8, 1, 2, 4, 6, 8};
+constexpr std::initializer_list<double> kTokenLengths{
+    100, 300, 500, 700, 1000, 1500, 2000, 3000, 4000, 6000, 8000, 10000, 15000, 20000, 30000,
+    40000, 60000, 80000, 100000, 200000};
+
+int64_t generation_tick(std::chrono::steady_clock::time_point now) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 100;
+}
+
+double forward_seconds(const StepOutput& out) {
+    // Native burst execution reports a per-verify-step mean, not elapsed time for the whole burst.
+    return out.step_ms * .001 * std::max(1, out.spec_steps_executed);
+}
+
 ModelCacheSpec build_effective_cache_spec(const LaminarConfig& cfg, const ModelPackage& model) {
     ModelCacheSpec spec = model.cache_spec();
     if (cfg.kv_page_size > 0) spec.page_size = cfg.kv_page_size;
@@ -75,6 +90,41 @@ ModelCacheSpec build_effective_cache_spec(const LaminarConfig& cfg, const ModelP
 }
 
 }  // namespace
+
+PromHistogram::PromHistogram(std::initializer_list<double> boundaries)
+    : bounds(boundaries), bucket_counts(bounds.size()) {}
+
+void PromHistogram::observe(double value, uint64_t weight) {
+    value = std::max(0.0, value);
+    auto it = std::lower_bound(bounds.begin(), bounds.end(), value);
+    if (it != bounds.end()) bucket_counts[it - bounds.begin()] += weight;
+    sum += value * static_cast<double>(weight);
+    count += weight;
+}
+
+Json PromHistogram::snapshot(bool milliseconds) const {
+    Json::Array limits, counts;
+    limits.reserve(bounds.size());
+    counts.reserve(bounds.size() + 1);
+    uint64_t cumulative = 0;
+    for (size_t i = 0; i < bounds.size(); ++i) {
+        limits.emplace_back(bounds[i]);
+        cumulative += bucket_counts[i];
+        counts.emplace_back(cumulative);
+    }
+    counts.emplace_back(count); // +Inf
+    Json h = Json::object();
+    h[milliseconds ? "bounds_ms" : "bounds"] = std::move(limits);
+    h["counts"] = std::move(counts);
+    h[milliseconds ? "sum_ms" : "sum"] = sum;
+    h["count"] = count;
+    return h;
+}
+
+LaminarScheduler::RequestMetrics::RequestMetrics()
+    : ttft{.005, .01, .025, .05, .1, .2, .4, .6, .8, 1, 2, 4, 6, 8, 10, 20, 40, 60, 80, 100, 200, 400},
+      tpot(kInterTokenSeconds),
+      e2e{.1, .2, .4, .6, .8, 1, 2, 4, 6, 8, 10, 20, 40, 60, 80, 100, 200, 400, 600, 1200, 1800, 2400} {}
 
 LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model)
     : cfg_(cfg),
@@ -90,11 +140,13 @@ LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model
               ? model.effective_state_pool_slots()
               : (cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots),
           cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
-          model.state_transfer_backend()) {
+          model.state_transfer_backend()),
+      sgl_itl_(kInterTokenSeconds), sgl_prompt_(kTokenLengths), sgl_uncached_prompt_(kTokenLengths),
+      sgl_generation_(kTokenLengths) {
     register_builtin_parsers();
-    ttft_hist_.init({5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000});
-    itl_hist_.init({1, 2, 5, 10, 20, 35, 50, 100, 250, 500, 1000, 5000});
-    e2e_hist_.init({25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000});
+    const auto caps = model.capabilities();
+    graph_enabled_ = caps.graph_enabled;
+    if (cfg.enable_speculative && model.supports_speculative()) spec_width_ = caps.max_spec_block;
 }
 LaminarScheduler::~LaminarScheduler() { stop(); }
 
@@ -268,6 +320,9 @@ void LaminarScheduler::admit_waiting() {
         it->second.cache_alloc = std::move(alloc);
         prompt_tokens_total_ += req.prompt_len();
         cached_prompt_tokens_total_ += req.cached_prefix_len;
+        admitted_device_hits_ += req.gpu_cached_prefix_len;
+        admitted_host_hits_ += req.cpu_restored_prefix_len;
+        sgl_queue_.observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - req.created_at).count());
         prefilling_.push_back(rid);
     }
 }
@@ -319,6 +374,21 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
     const double e2e_ms = std::chrono::duration<double, std::milli>(now - req.created_at).count();
     if (reason != FinishReason::Aborted) {
         e2e_hist_.observe(e2e_ms);
+        const auto generated = static_cast<int64_t>(req.output_token_ids.size());
+        auto& metrics = stream_metrics_[req.is_streaming];
+        ++metrics.completed;
+        metrics.prompt_tokens += req.prompt_len();
+        metrics.generation_tokens += generated;
+        finished_device_hits_ += req.gpu_cached_prefix_len;
+        finished_host_hits_ += req.cpu_restored_prefix_len;
+        if (req.grammar_matcher) ++structured_requests_completed_;
+        metrics.e2e.observe(e2e_ms * .001);
+        if (generated > 1 && req.first_token_at) {
+            metrics.tpot.observe(std::chrono::duration<double>(now - *req.first_token_at).count() / (generated - 1));
+        }
+        sgl_prompt_.observe(req.prompt_len());
+        sgl_uncached_prompt_.observe(req.prompt_len() - req.cached_prefix_len);
+        sgl_generation_.observe(static_cast<double>(generated));
     }
 
     final_delta.finish_reason = out_reason;
@@ -358,9 +428,12 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     }
 
     const auto& model_eos = model_.eos_token_ids();
+    std::vector<int32_t> accepted;
+    std::vector<TokenLogprobInfo> accepted_lps;
+    const auto committed_before = req.output_token_ids.size();
     auto is_stop_id = [&](int32_t tid) {
         if (req.sampling.ignore_eos) return false;
-        if (req.sampling.min_tokens > 0 && static_cast<int>(req.output_token_ids.size()) < req.sampling.min_tokens) {
+        if (req.sampling.min_tokens > 0 && static_cast<int>(committed_before + accepted.size()) < req.sampling.min_tokens) {
             return false;
         }
         if (model_eos.count(tid)) return true;
@@ -370,8 +443,6 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         return false;
     };
 
-    std::vector<int32_t> accepted;
-    std::vector<TokenLogprobInfo> accepted_lps;
     FinishReason finish = FinishReason::None;
     const bool has_lps = (out.token_logprobs.size() == out.next_token_ids.size());
     for (size_t i = 0; i < out.next_token_ids.size(); ++i) {
@@ -382,8 +453,7 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         }
         accepted.push_back(tid);
         if (has_lps) accepted_lps.push_back(out.token_logprobs[i]);
-        req.output_token_ids.push_back(tid);
-        if (static_cast<int>(req.output_token_ids.size()) >= req.sampling.max_tokens) {
+        if (static_cast<int>(committed_before + accepted.size()) >= req.sampling.max_tokens) {
             finish = FinishReason::Length;
             break;
         }
@@ -396,6 +466,7 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     }
 
     const int max_draft_len = std::max(0, model_.capabilities().max_spec_block - 1);
+    const auto previous_drafts = static_cast<int64_t>(req.pending_draft_tokens.size());
     req.pending_draft_tokens = (!out.draft_next_tokens.empty() &&
                                 static_cast<int>(out.draft_next_tokens.size()) <= std::max(15, max_draft_len))
                                    ? out.draft_next_tokens
@@ -403,6 +474,8 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // snapshot_metrics() reads total_len() while serving concurrent scrapes.
+        req.output_token_ids.insert(req.output_token_ids.end(), accepted.begin(), accepted.end());
         if (out.used_spec_decode || out.used_aql_switch) {
             int acc_n = std::max(1, static_cast<int>(accepted.size()));
             int s_cnt = std::max(1, out.spec_steps_executed);
@@ -410,6 +483,9 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
             req.spec_steps_total += s_cnt;
             spec_steps_total_ += s_cnt;
             spec_accepted_tokens_total_ += acc_n;
+            spec_draft_tokens_proposed_ += out.spec_draft_tokens_proposed >= 0 ? out.spec_draft_tokens_proposed :
+                (s_cnt == 1 ? previous_drafts : static_cast<int64_t>(s_cnt) * std::max(1, max_draft_len));
+            if (out.used_aql_switch) graph_enabled_ = true;
             aql_burst_steps_total_ += s_cnt;
         }
         completion_tokens_total_ += static_cast<int64_t>(accepted.size());
@@ -463,14 +539,21 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
             }
             req_reasoning_toks = it->second.reasoning_tokens;
             if (!accepted.empty()) {
+                const int64_t tick = generation_tick(now_tok);
+                auto& bin = generation_window_[static_cast<size_t>(tick) % generation_window_.size()];
+                if (bin.tick != tick) bin = {tick, 0};
+                bin.tokens += static_cast<int64_t>(accepted.size());
                 if (!it->second.has_last_token_at) {
                     double ttft = std::chrono::duration<double, std::milli>(now_tok - req.created_at).count();
                     ttft_hist_.observe(ttft);
+                    stream_metrics_[req.is_streaming].ttft.observe(
+                        std::chrono::duration<double>(*req.first_token_at - req.created_at).count());
                     it->second.has_last_token_at = true;
                 } else {
                     double step_gap = std::chrono::duration<double, std::milli>(now_tok - it->second.last_token_at).count();
                     double per_tok_itl = step_gap / static_cast<double>(std::max<size_t>(1, accepted.size()));
                     itl_hist_.observe(per_tok_itl);
+                    sgl_itl_.observe(per_tok_itl * .001, accepted.size());
                 }
                 it->second.last_token_at = now_tok;
             }
@@ -528,6 +611,7 @@ bool LaminarScheduler::step_once() {
         }
         has_decode = !decoding_.empty();
         has_prefill = !prefilling_.empty();
+        if (has_decode || has_prefill) ++scheduler_iterations_;
     }
 
     if (!has_decode && !has_prefill) return false;
@@ -786,14 +870,18 @@ bool LaminarScheduler::step_once() {
         if (!pb_items.empty()) {
             // Fused Chunked-Prefill + Speculative Decode Piggybacking (ONE shared 48L MoE pass!)
             auto outputs = model_.spec_decode_and_prefill_batch(reqs_raw, pb_items);
-            double step_ms = 0.0;
+            if (!outputs.empty()) {
+                // This mixed batch is one forward containing extend rows; never charge it to both categories.
+                std::lock_guard<std::mutex> lk(mu_);
+                forward_extend_seconds_ += forward_seconds(outputs.begin()->second);
+                prefill_computed_tokens_ += pb_total_toks;
+            }
             for (auto* r : reqs_raw) {
                 auto oit = outputs.find(r->request_id);
                 if (oit != outputs.end()) {
-                    step_ms = oit->second.step_ms;
                     {
                         std::lock_guard<std::mutex> lk(mu_);
-                        last_decode_step_ms_ = step_ms;
+                        last_decode_step_ms_ = oit->second.step_ms;
                     }
                     handle_new_tokens(r->request_id, oit->second);
                 }
@@ -893,6 +981,19 @@ bool LaminarScheduler::step_once() {
         const bool mixed_decode = bulk_running ||
             (spatial_enabled && dq_ctrl_.mode == DualQueueMode::CooperativeFullChip && has_prefill);
 
+        auto finish_decode_batch = [&](const auto& outputs) {
+            bool first = true;
+            for (const auto& [rid, out] : outputs) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_decode_step_ms_ = out.step_ms;
+                    if (first) forward_decode_seconds_ += forward_seconds(out);
+                }
+                first = false;
+                handle_new_tokens(rid, out);
+            }
+        };
+
         if (solo_greedy_aql) {
             auto* req = reqs_raw[0];
             int burst = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
@@ -903,6 +1004,7 @@ bool LaminarScheduler::step_once() {
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 last_decode_step_ms_ = out.step_ms;
+                forward_decode_seconds_ += forward_seconds(out);
                 if (spatial_enabled || !bulk_running) dq_ctrl_.observe_decode(1, dec_lane, out.step_ms, mixed_decode);
             }
             handle_new_tokens(req->request_id, out);
@@ -1097,6 +1199,7 @@ bool LaminarScheduler::step_once() {
                             const double step_ms = outputs.begin()->second.step_ms;
                             std::lock_guard<std::mutex> lk(mu_);
                             last_decode_step_ms_ = step_ms;
+                            forward_decode_seconds_ += forward_seconds(outputs.begin()->second);
                             if (spatial_tp_batch(dec_n) && (spatial_enabled || !bulk_running)) {
                                 dq_ctrl_.observe_decode(dec_n, dec_lane, step_ms, mixed_decode);
                             }
@@ -1136,34 +1239,13 @@ bool LaminarScheduler::step_once() {
                     }
                 } else {
                     if (dec_lane != ExecutionLane::FullChip) model_.sync_bulk_slice();
-                    auto outputs = model_.spec_decode_batch(reqs_raw);
-                    for (const auto& [rid, out] : outputs) {
-                        {
-                            std::lock_guard<std::mutex> lk(mu_);
-                            last_decode_step_ms_ = out.step_ms;
-                        }
-                        handle_new_tokens(rid, out);
-                    }
+                    finish_decode_batch(model_.spec_decode_batch(reqs_raw));
                 }
             } else {
-                auto outputs = model_.spec_decode_batch(reqs_raw);
-                for (const auto& [rid, out] : outputs) {
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        last_decode_step_ms_ = out.step_ms;
-                    }
-                    handle_new_tokens(rid, out);
-                }
+                finish_decode_batch(model_.spec_decode_batch(reqs_raw));
             }
         } else {
-            auto outputs = model_.decode_step(reqs_raw);
-            for (const auto& [rid, out] : outputs) {
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    last_decode_step_ms_ = out.step_ms;
-                }
-                handle_new_tokens(rid, out);
-            }
+            finish_decode_batch(model_.decode_step(reqs_raw));
         }
 
         prefill_turns_since_decode_ = 0;
@@ -1238,6 +1320,11 @@ bool LaminarScheduler::step_once() {
         }
         if (batch_raw.size() >= 2) {
             auto outs = model_.prefill_batch(batch_raw);
+            if (!outs.empty()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                forward_extend_seconds_ += forward_seconds(outs.begin()->second);
+                prefill_computed_tokens_ += sum_toks;
+            }
             for (size_t i = 0; i < batch_rids.size(); ++i) {
                 const auto& brid = batch_rids[i];
                 auto* br = batch_raw[i];
@@ -1369,6 +1456,7 @@ bool LaminarScheduler::step_once() {
         // Intermediate layer slice completed -> yield back to step_once() so Express Decode preempts immediately!
         std::lock_guard<std::mutex> lk(mu_);
         last_prefill_chunk_ms_ = out.step_ms;
+        forward_extend_seconds_ += forward_seconds(out);
         return true;
     }
     req_sp->h2d_layer_consumer_id = -1;
@@ -1383,6 +1471,8 @@ bool LaminarScheduler::step_once() {
         std::lock_guard<std::mutex> lk(mu_);
         prefill_chunks_total_ += 1;
         last_prefill_chunk_ms_ = out.step_ms;
+        forward_extend_seconds_ += forward_seconds(out);
+        prefill_computed_tokens_ += c1 - c0;
         if (is_last) {
             if (!prefilling_.empty() && prefilling_.front() == rid) prefilling_.pop_front();
             req_sp->state = RequestState::Decoding;
@@ -1622,9 +1712,11 @@ void LaminarScheduler::worker_loop() {
         maybe_log_stats();
         if (!did_work) {
             std::unique_lock<std::mutex> lk(mu_);
+            const auto idle_start = std::chrono::steady_clock::now();
             cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                 return stop_.load() || !waiting_.empty() || !prefilling_.empty() || !decoding_.empty();
             });
+            scheduler_idle_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_start).count();
         }
     }
 }
@@ -1710,24 +1802,84 @@ Json LaminarScheduler::snapshot_metrics() const {
                               ? static_cast<double>(spec_accepted_tokens_total_) / static_cast<double>(spec_steps_total_)
                               : 0.0;
     j["uptime_s"] = uptime;
-    auto hist_to_json = [](const LatencyHistogram& h) -> Json {
-        Json hj = Json::object();
-        Json b = Json::array();
-        Json c = Json::array();
-        for (int i = 0; i < LatencyHistogram::kNumBuckets; ++i) {
-            b.push_back(h.bounds_ms[i]);
-            c.push_back(static_cast<int64_t>(h.bucket_counts[i]));
-        }
-        c.push_back(static_cast<int64_t>(h.bucket_counts[LatencyHistogram::kNumBuckets]));
-        hj["bounds_ms"] = std::move(b);
-        hj["counts"] = std::move(c);
-        hj["sum_ms"] = h.sum_ms;
-        hj["count"] = static_cast<int64_t>(h.count);
-        return hj;
-    };
-    j["ttft_ms_hist"] = hist_to_json(ttft_hist_);
-    j["itl_ms_hist"] = hist_to_json(itl_hist_);
-    j["e2e_ms_hist"] = hist_to_json(e2e_hist_);
+    j["ttft_ms_hist"] = ttft_hist_.snapshot(true);
+    j["itl_ms_hist"] = itl_hist_.snapshot(true);
+    j["e2e_ms_hist"] = e2e_hist_.snapshot(true);
+
+    Json s = Json::object();
+    const auto running = prefilling_.size() + decoding_.size();
+    const double usage = std::clamp(static_cast<double>(kvs.active_slots) / std::max(1, kvs.total_slots), 0.0, 1.0);
+    const int64_t tick = generation_tick(std::chrono::steady_clock::now());
+    int64_t recent_tokens = 0, decode_lengths = 0;
+    for (const auto& bin : generation_window_) {
+        if (bin.tick >= 0 && tick - bin.tick < static_cast<int64_t>(generation_window_.size())) recent_tokens += bin.tokens;
+    }
+    for (const auto& id : decoding_) decode_lengths += active_.at(id).req->total_len();
+    s["num_running_reqs"] = running;
+    s["num_queue_reqs"] = waiting_.size();
+    s["num_grammar_queue_reqs"] = 0;
+    s["gen_throughput"] = static_cast<double>(recent_tokens); // Tokens in the last one-second window.
+    s["cache_hit_rate"] = kvs.prefix_hit_rate;
+    s["decode_sum_seq_lens"] = decode_lengths;
+    s["token_usage"] = usage;
+    s["num_used_tokens"] = kvs.total_slots - kvs.free_slots;
+    s["kv_available_tokens"] = kvs.free_slots;
+    s["kv_evictable_tokens"] = kvs.cached_evictable_slots;
+    s["kv_used_tokens"] = kvs.active_slots;
+    s["spec_accept_length"] = j.at("avg_accept_len");
+    s["spec_accept_rate"] = spec_steps_total_ == 0 ? 0.0 : std::clamp(
+        static_cast<double>(spec_accepted_tokens_total_ - spec_steps_total_) /
+            std::max<int64_t>(1, spec_draft_tokens_proposed_), 0.0, 1.0);
+    s["spec_num_steps"] = std::max(0, spec_width_ - 1);
+    s["spec_num_draft_tokens"] = spec_width_;
+    s["utilization"] = std::min(1.0, std::max(static_cast<double>(running) / std::max(1, cfg_.max_num_seqs), usage / .9));
+    s["is_cuda_graph"] = graph_enabled_ ? 1 : 0;
+    s["num_retracted_reqs"] = 0;
+    s["num_paused_reqs"] = 0;
+    s["max_total_num_tokens"] = kvs.total_slots;
+    s["page_size"] = kv_.spec().page_size;
+    s["num_pages"] = kvs.total_slots / std::max(1, kv_.spec().page_size);
+    s["context_len"] = cfg_.max_seq_len;
+    if (kvs.cpu_cache.enabled) {
+        s["hicache_host_used_tokens"] = kvs.cpu_cache.used_host_slots;
+        s["hicache_host_total_tokens"] = kvs.cpu_cache.total_host_slots;
+        s["hicache_host_used_bytes"] = kvs.cpu_cache.used_bytes;
+        s["hicache_host_total_bytes"] = kvs.cpu_cache.capacity_bytes;
+    }
+
+    for (size_t i = 0; i < stream_metrics_.size(); ++i) {
+        const auto& group = stream_metrics_[i];
+        const char* label = i == 0 ? "false" : "true";
+        s["num_requests_total"][label] = group.completed;
+        s["prompt_tokens_total"][label] = group.prompt_tokens;
+        s["generation_tokens_total"][label] = group.generation_tokens;
+        s["time_to_first_token_seconds"][label] = group.ttft.snapshot();
+        s["request_time_per_output_token_seconds"][label] = group.tpot.snapshot();
+        s["e2e_request_latency_seconds"][label] = group.e2e.snapshot();
+    }
+    s["num_aborted_requests_total"] = requests_aborted_;
+    s["num_so_requests_total"] = structured_requests_completed_;
+    s["spec_verify_calls_total"] = spec_steps_total_;
+    s["cached_tokens_total"]["device"] = finished_device_hits_;
+    s["cached_tokens_total"]["host"] = finished_host_hits_;
+    s["realtime_tokens_total"]["prefill_compute"] = prefill_computed_tokens_;
+    s["realtime_tokens_total"]["prefill_cache"] = cached_prompt_tokens_total_;
+    s["realtime_tokens_total"]["decode"] = completion_tokens_total_;
+    s["prefill_effective_tokens_total"]["input"] = prefill_computed_tokens_;
+    s["prefill_effective_tokens_total"]["device_hit"] = admitted_device_hits_;
+    s["prefill_effective_tokens_total"]["host_hit"] = admitted_host_hits_;
+    s["prefill_effective_tokens_total"]["storage_hit"] = 0;
+    s["scheduler_iterations_total"] = scheduler_iterations_;
+    s["scheduler_idle_seconds_total"] = scheduler_idle_seconds_;
+    s["num_retracted_requests_total"] = 0;
+    s["forward_execution_seconds_total"]["extend"] = forward_extend_seconds_;
+    s["forward_execution_seconds_total"]["decode"] = forward_decode_seconds_;
+    s["inter_token_latency_seconds"] = sgl_itl_.snapshot();
+    s["queue_time_seconds"] = sgl_queue_.snapshot();
+    s["prompt_tokens_histogram"] = sgl_prompt_.snapshot();
+    s["uncached_prompt_tokens_histogram"] = sgl_uncached_prompt_.snapshot();
+    s["generation_tokens_histogram"] = sgl_generation_.snapshot();
+    j["sglang"] = std::move(s);
     j["kv_cache"] = std::move(kvj);
     return j;
 }

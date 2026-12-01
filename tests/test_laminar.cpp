@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <arpa/inet.h>
+#include <charconv>
 #include <cstddef>
 #include <dlfcn.h>
 #include <cassert>
@@ -35,7 +36,11 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include <png.h>
+#include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
@@ -117,7 +122,10 @@ std::string http_request(int port, const std::string& raw_req) {
 
 class ScriptedModel final : public ModelPackage {
 public:
-    explicit ScriptedModel(std::string script) : script_(std::move(script)) { eos_.insert(0); }
+    explicit ScriptedModel(std::string script, double step_ms = 0, int decode_width = 1)
+        : script_(std::move(script)), step_ms_(step_ms), decode_width_(decode_width) {
+        eos_.insert(0);
+    }
     std::string model_type() const override { return "scripted_cpp"; }
     std::string hf_architecture() const override { return "ScriptedForCausalLM"; }
     int vocab_size() const override { return 256; }
@@ -156,6 +164,7 @@ public:
     }
     StepOutput prefill_chunk(GenerationRequest& req, int, int, bool is_last, bool) override {
         StepOutput o;
+        o.step_ms = step_ms_;
         if (is_last) o.next_token_ids = {next_ch(req.request_id)};
         return o;
     }
@@ -163,7 +172,13 @@ public:
         std::unordered_map<std::string, StepOutput> m;
         for (auto* r : reqs) {
             StepOutput o;
-            o.next_token_ids = {next_ch(r->request_id)};
+            o.step_ms = step_ms_;
+            o.next_token_ids.reserve(decode_width_);
+            for (int i = 0; i < decode_width_; ++i) {
+                const auto token = next_ch(r->request_id);
+                o.next_token_ids.push_back(token);
+                if (token == 0) break;
+            }
             m.emplace(r->request_id, std::move(o));
         }
         return m;
@@ -171,6 +186,8 @@ public:
 
 private:
     std::string script_;
+    double step_ms_;
+    int decode_width_;
     std::unordered_set<int32_t> eos_;
     std::unordered_map<std::string, size_t> cursors_;
 };
@@ -887,6 +904,306 @@ void test_http_server_e2e() {
     srv.stop();
     sched.stop();
     std::printf("  [PASS] test_http_server_e2e (health, chat JSON, reasoning, tools, SSE, /tokenize, 400 validation, metrics)\n");
+}
+
+using PromLabels = std::map<std::string, std::string>;
+
+struct PromSeries {
+    std::vector<double> bounds, counts;
+    double value = -1, sum = -1, count = -1;
+};
+
+struct PromFamily {
+    std::string help, type;
+    std::map<PromLabels, PromSeries> series;
+};
+
+// Parse the wire format, not a scheduler snapshot: label order is immaterial, but
+// escaping, distinct series and cumulative bucket order are part of the contract.
+std::map<std::string, PromFamily> parse_prometheus_scrape(const std::string& body) {
+    const std::regex metadata(R"(# (HELP|TYPE) ([a-zA-Z_:][a-zA-Z0-9_:]*) (.+))");
+    const std::regex sample(R"(([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?[ \t]+([^ \t]+))");
+    const std::regex label(R"prom(([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\["\\n])*)"(,|$))prom");
+    const auto number = [](const std::string& s) {
+        double v;
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        if (ec != std::errc{} || p != s.data() + s.size() || !std::isfinite(v))
+            throw std::runtime_error("Invalid finite Prometheus number: " + s);
+        return v;
+    };
+    std::map<std::string, PromFamily> families;
+    assert(!body.empty() && body.back() == '\n');
+    std::istringstream input(body);
+    for (std::string line; std::getline(input, line);) {
+        std::smatch m;
+        if (std::regex_match(line, m, metadata)) {
+            auto& family = families[m[2].str()];
+            auto& field = m[1] == "HELP" ? family.help : family.type;
+            assert(field.empty() && family.series.empty());
+            field = m[3].str();
+            continue;
+        }
+        if (!std::regex_match(line, m, sample))
+            throw std::runtime_error("Invalid Prometheus sample: " + line);
+        std::string name = m[1].str();
+        const std::string label_text = m[2].str();
+        const double value = number(m[3].str());
+        assert(value >= 0);  // All families in this workload are non-negative.
+        PromLabels labels;
+        auto pos = label_text.cbegin();
+        while (pos != label_text.cend()) {
+            std::smatch kv;
+            if (!std::regex_search(pos, label_text.cend(), kv, label, std::regex_constants::match_continuous))
+                throw std::runtime_error("Invalid Prometheus labels: " + line);
+            if (!labels.emplace(kv[1].str(), kv[2].str()).second)
+                throw std::runtime_error("Duplicate Prometheus label: " + line);
+            pos = kv[0].second;
+        }
+        assert(!label_text.ends_with(','));
+        std::string part;
+        if (!families.contains(name)) {
+            const auto split = name.rfind('_');
+            assert(split != std::string::npos);
+            part = name.substr(split + 1);
+            name.erase(split);
+        }
+        auto& family = families.at(name);
+        assert(!family.help.empty() && !family.type.empty());
+        if (family.type == "histogram") {
+            if (part == "bucket") {
+                const auto le = labels.at("le");
+                labels.erase("le");
+                auto& h = family.series[labels];
+                double bound = le == "+Inf" ? std::numeric_limits<double>::infinity() : number(le);
+                assert(h.bounds.empty() || bound > h.bounds.back());
+                assert(h.counts.empty() || value >= h.counts.back());
+                assert(value == std::floor(value));
+                h.bounds.push_back(bound);
+                h.counts.push_back(value);
+            } else {
+                assert(!labels.contains("le") && (part == "sum" || part == "count"));
+                auto& h = family.series[labels];
+                auto& field = part == "sum" ? h.sum : h.count;
+                assert(field == -1);
+                field = value;
+            }
+        } else {
+            assert(part.empty() && (family.type == "counter" || family.type == "gauge"));
+            auto& series = family.series[labels];
+            assert(series.value == -1);
+            series.value = value;
+        }
+    }
+    for (const auto& [name, f] : families) {
+        assert(!f.help.empty() && !f.type.empty() && !f.series.empty());
+        if (f.type == "histogram") {
+            for (const auto& [labels, h] : f.series) {
+                assert(h.bounds.size() > 1 && std::isinf(h.bounds.back()));
+                assert(h.sum >= 0 && h.counts.back() == h.count);
+            }
+        }
+    }
+    return families;
+}
+
+void test_sglang_prometheus_metrics() {
+    LaminarConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.http_threads = 2;
+    cfg.served_model_name = "metric \"model\"\\name\nv1";
+    cfg.log_stats_interval_s = 0;
+    cfg.kv_pool_tokens = 1024;
+    cfg.max_seq_len = 512;
+    cfg.enable_prefix_cache = true;
+    cfg.cpu_kv_cache_mb = 0;
+    cfg.enable_speculative = false;
+    cfg.reasoning_parser = "none";
+    // Four tokens per decode step tests ITL weighting; the last streaming step accepts only three.
+    ScriptedModel model(std::string(101, 'x'), /*step_ms=*/2, /*decode_width=*/4);
+    LaminarScheduler sched(cfg, model);
+    sched.start();
+    HttpServer server(cfg, model, sched);
+    const int port = server.start_async();
+    auto request = [&](const std::string& route, const std::string& payload = "") {
+        const std::string raw = route + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" +
+            (payload.empty() ? "" : "Content-Type: application/json\r\nContent-Length: " +
+                                     std::to_string(payload.size()) + "\r\n") + "\r\n" + payload;
+        const auto response = http_request(port, raw);
+        const auto split = response.find("\r\n\r\n");
+        assert(split != std::string::npos);
+        return std::pair{response.substr(0, split), response.substr(split + 4)};
+    };
+    const bool grammar = GrammarEngine::available();
+    const auto chat = [&](int n, bool stream, bool constrained) {
+        Json j = Json::parse(R"({"messages":[{"role":"user","content":"same prefix"}]})");
+        j["max_tokens"] = n;
+        j["stream"] = stream;
+        if (constrained) j["guided_choice"] = Json::parse(R"(["x"])");
+        auto [headers, body] = request("POST /v1/chat/completions", j.dump());
+        assert(headers.starts_with("HTTP/1.1 200 "));
+        if (!stream) {
+            const auto result = Json::parse(body);
+            assert(result.at("choices")[0].at("message").at("content").as_string() == std::string(n, 'x'));
+            return result.at("usage");
+        }
+        assert(headers.find("text/event-stream") != std::string::npos);
+        const auto done = body.find("data: [DONE]");
+        assert(done != std::string::npos && done > 0);
+        const auto event = body.rfind("data: ", done - 1);
+        assert(event != std::string::npos);
+        return Json::parse(body.substr(event + 6, body.find('\n', event) - event - 6)).at("usage");
+    };
+    const Json cold = chat(101, false, false);
+    const Json repeat = chat(100, true, false);
+    const Json single = chat(1, false, grammar);
+    const auto cached = [](const Json& u) { return u.at("prompt_tokens_details").at("cached_tokens").as_int(); };
+    assert(cold.at("completion_tokens").as_int() == 101 && cached(cold) == 0);
+    assert(repeat.at("completion_tokens").as_int() == 100 && cached(repeat) > 0);
+    assert(single.at("completion_tokens").as_int() == 1 && cached(single) == cached(repeat));
+    const double prompt = cold.at("prompt_tokens").as_int();
+    assert(prompt == 5 && repeat.at("prompt_tokens").as_int() == prompt && single.at("prompt_tokens").as_int() == prompt);
+    const double hits = cached(repeat) + cached(single);
+    const auto invalid = request("POST /v1/chat/completions", "{bad");
+    assert(invalid.first.starts_with("HTTP/1.1 400 "));
+    auto [load_headers, load_body] = request("GET /v1/loads");
+    assert(load_headers.starts_with("HTTP/1.1 200 "));
+    const Json loads = Json::parse(load_body);
+    auto [headers, body] = request("GET /metrics");
+    assert(headers.starts_with("HTTP/1.1 200 "));
+    assert(headers.find("Content-Type: text/plain; version=0.0.4; charset=utf-8") != std::string::npos);
+    const auto families = parse_prometheus_scrape(body);
+
+    // Raw wire label values: all three escapes must survive in the same label.
+    const PromLabels tok{{"model_name", R"(metric \"model\"\\name\nv1)"}, {"engine_type", "unified"}};
+    auto with = [](PromLabels labels, std::string key, std::string val) {
+        labels.emplace(std::move(key), std::move(val));
+        return labels;
+    };
+    PromLabels rank = tok;
+    rank.insert({{"tp_rank", "0"}, {"pp_rank", "0"}, {"moe_ep_rank", "0"}});
+    const auto streaming = with(tok, "is_streaming", "true"), nonstream = with(tok, "is_streaming", "false");
+    auto scalar = [&](const std::string& name, const char* type, const PromLabels& labels) {
+        const auto& family = families.at(name);
+        assert(family.type == type);
+        return family.series.at(labels).value;
+    };
+    auto gauge = [&](const std::string& name) { return scalar("sglang:" + name, "gauge", rank); };
+    auto counter = [&](const std::string& name, const PromLabels& labels) {
+        return scalar("sglang:" + name, "counter", labels);
+    };
+    for (const char* name : {"num_running_reqs", "num_queue_reqs", "num_grammar_queue_reqs", "decode_sum_seq_lens",
+                             "num_retracted_reqs", "num_paused_reqs", "utilization", "spec_accept_rate",
+                             "spec_accept_length", "spec_num_steps", "spec_num_draft_tokens", "is_cuda_graph"})
+        assert(gauge(name) == 0);
+    assert(gauge("gen_throughput") > 0);  // Logging is disabled; this is generation, not a log-interval statistic.
+    assert(gauge("context_len") == cfg.max_seq_len && gauge("page_size") == cfg.kv_page_size);
+    assert(gauge("max_total_num_tokens") == loads.at("kv_total_slots").as_int());
+    assert(gauge("num_pages") == std::floor(gauge("max_total_num_tokens") / gauge("page_size")));
+    assert(gauge("kv_available_tokens") == loads.at("kv_free_slots").as_int());
+    assert(gauge("kv_used_tokens") == loads.at("kv_active_slots").as_int() && gauge("kv_used_tokens") == 0);
+    assert(gauge("token_usage") == loads.at("kv_cache_utilization").as_double());
+    assert(gauge("kv_evictable_tokens") == scalar("laminar_kv_evictable_slots", "gauge", {}));
+    assert(gauge("num_used_tokens") == gauge("kv_evictable_tokens") && gauge("num_used_tokens") > 0);
+    assert(gauge("cache_hit_rate") > 0 && gauge("cache_hit_rate") <= 1);
+    assert(std::abs(gauge("cache_hit_rate") - scalar("laminar_kv_prefix_hit_rate", "gauge", {})) < 1e-6);
+    for (const char* name : {"hicache_host_used_tokens", "hicache_host_total_tokens", "hicache_host_used_bytes",
+                             "hicache_host_total_bytes"})
+        assert(!families.contains(std::string("sglang:") + name));
+
+    assert(counter("num_requests_total", streaming) == 1 && counter("num_requests_total", nonstream) == 2);
+    assert(counter("prompt_tokens_total", streaming) == prompt && counter("prompt_tokens_total", nonstream) == 2 * prompt);
+    assert(counter("generation_tokens_total", streaming) == 100 && counter("generation_tokens_total", nonstream) == 102);
+    assert(counter("cached_tokens_total", with(tok, "cache_source", "device")) == hits);
+    assert(counter("cached_tokens_total", with(tok, "cache_source", "host")) == 0);
+    assert(counter("num_so_requests_total", tok) == grammar && counter("num_grammar_total", rank) == grammar);
+    assert(counter("num_aborted_requests_total", tok) == 0 && counter("spec_verify_calls_total", tok) == 0);
+    assert(counter("num_retracted_requests_total", rank) == 0);
+    assert(counter("scheduler_iterations_total", rank) > 0 && counter("scheduler_idle_seconds_total", rank) >= 0);
+    assert(counter("realtime_tokens_total", with(rank, "mode", "prefill_compute")) == 3 * prompt - hits);
+    assert(counter("realtime_tokens_total", with(rank, "mode", "prefill_cache")) == hits);
+    assert(counter("realtime_tokens_total", with(rank, "mode", "decode")) == 202);
+    assert(counter("prefill_effective_tokens_total", with(rank, "mode", "input")) == 3 * prompt - hits);
+    assert(counter("prefill_effective_tokens_total", with(rank, "mode", "device_hit")) == hits);
+    for (const char* mode : {"host_hit", "storage_hit"})
+        assert(counter("prefill_effective_tokens_total", with(rank, "mode", mode)) == 0);
+    assert(std::abs(counter("forward_execution_seconds_total", with(rank, "category", "extend")) - 3 * .002) < 1e-9);
+    assert(std::abs(counter("forward_execution_seconds_total", with(rank, "category", "decode")) - 50 * .002) < 1e-9);
+    const auto& http = families.at("sglang:http_requests_total");
+    assert(http.type == "counter");
+    auto responses = [&](const std::string& endpoint, const char* exact, const char* status_class) {
+        double n = 0;
+        for (const auto& [labels, series] : http.series)
+            if (labels.at("model_name") == tok.at("model_name") && labels.at("endpoint") == endpoint &&
+                (labels.at("status") == exact || labels.at("status") == status_class))
+                n += series.value;
+        return n;
+    };
+    assert(responses("/v1/chat/completions", "200", "2xx") == 3);
+    assert(responses("/v1/chat/completions", "400", "4xx") == 1);
+    assert(responses("/v1/loads", "200", "2xx") == 1);
+
+    const std::vector<double> ttft{.005,.01,.025,.05,.1,.2,.4,.6,.8,1,2,4,6,8,10,20,40,60,80,100,200,400};
+    const std::vector<double> itl{.002,.004,.006,.008,.01,.015,.02,.025,.03,.035,.04,.06,.08,.1,.2,.4,.6,.8,1,2,4,6,8};
+    const std::vector<double> e2e{.1,.2,.4,.6,.8,1,2,4,6,8,10,20,40,60,80,100,200,400,600,1200,1800,2400};
+    const std::vector<double> tokens{100,300,500,700,1000,1500,2000,3000,4000,6000,8000,10000,15000,20000,30000,
+                                     40000,60000,80000,100000,200000};
+    auto histogram = [&](const std::string& name, const PromLabels& labels, const std::vector<double>& bounds,
+                         double count) -> const PromSeries& {
+        const auto& family = families.at("sglang:" + name);
+        assert(family.type == "histogram");
+        const auto& h = family.series.at(labels);
+        assert(h.count == count && h.bounds.size() == bounds.size() + 1);
+        assert(std::equal(bounds.begin(), bounds.end(), h.bounds.begin()));
+        return h;
+    };
+    for (const auto& labels : {streaming, nonstream}) {
+        const double n = labels == streaming ? 1 : 2;
+        assert(histogram("time_to_first_token_seconds", labels, ttft, n).sum > 0);
+        assert(histogram("e2e_request_latency_seconds", labels, e2e, n).sum > 0);
+        assert(histogram("request_time_per_output_token_seconds", labels, itl, 1).sum > 0);
+    }
+    assert(histogram("inter_token_latency_seconds", tok, itl, 199).sum > 0);
+    assert(histogram("queue_time_seconds", rank, {0,.001,.005,.01,.05,.1,.2,.5,1,2,5,10,30,60,120,300,600}, 3).sum > 0);
+    assert(histogram("get_loads_duration_seconds", tok, {.0001,.0005,.001,.005,.01,.05,.1,.5,1}, 1).sum > 0);
+    const auto& compile = histogram("grammar_compilation_time_seconds", rank, {0,.01,.02,.05,.1,.2,.5,1,2,5,10,30}, grammar);
+    assert(grammar ? compile.sum > 0 : compile.sum == 0);
+    assert(histogram("prompt_tokens_histogram", tok, tokens, 3).sum == 3 * prompt);
+    assert(histogram("uncached_prompt_tokens_histogram", tok, tokens, 3).sum == 3 * prompt - hits);
+    const auto& generated = histogram("generation_tokens_histogram", tok, tokens, 3);
+    assert(generated.sum == 202 && generated.counts[0] == 2 && generated.counts[1] == 3);
+
+    assert(scalar("laminar_requests_completed", "counter", {}) == 3);
+    assert(scalar("laminar_http_workers", "gauge", {}) == cfg.http_threads);
+    assert(scalar("laminar_completion_tokens_total", "counter", {}) == generated.sum);
+    const auto [legacy_headers, legacy_body] = request("GET /v1/metrics.json");
+    assert(legacy_headers.starts_with("HTTP/1.1 200 "));
+    const auto snapshot = Json::parse(legacy_body).at("scheduler");
+    for (const auto& [key, family] : {std::pair{"ttft_ms_hist", "laminar_time_to_first_token_ms"},
+                                      {"itl_ms_hist", "laminar_inter_token_latency_ms"},
+                                      {"e2e_ms_hist", "laminar_e2e_request_latency_ms"}}) {
+        const auto& h = snapshot.at(key);
+        const auto& rendered = families.at(family).series.at({});
+        assert(h.at("bounds_ms").size() == 12 && h.at("counts").size() == 13);
+        assert(h.at("count").as_int() == rendered.count);
+        for (size_t i = 0; i < 12; ++i) {
+            assert(h.at("bounds_ms")[i].as_double() == rendered.bounds[i]);
+            assert(h.at("counts")[i].as_int() == rendered.counts[i]);
+        }
+        assert(h.at("counts")[12].as_int() == rendered.count && h.at("sum_ms").as_double() >= 0);
+    }
+    // The legacy ITL histogram records one per-step mean in ms. SGLang weights that
+    // mean by the three or four accepted tokens, reporting total gap time in seconds.
+    const double legacy_itl_ms = snapshot.at("itl_ms_hist").at("sum_ms").as_double();
+    const double weighted_itl_ms = 1000 * families.at("sglang:inter_token_latency_seconds").series.at(tok).sum;
+    assert(snapshot.at("itl_ms_hist").at("count").as_int() == 50);
+    assert(weighted_itl_ms >= legacy_itl_ms * 2.9999 && weighted_itl_ms <= legacy_itl_ms * 4.0001);
+    const auto& e2e_family = families.at("sglang:e2e_request_latency_seconds");
+    const double total_e2e_ms = 1000 * (e2e_family.series.at(streaming).sum + e2e_family.series.at(nonstream).sum);
+    assert(std::abs(total_e2e_ms - snapshot.at("e2e_ms_hist").at("sum_ms").as_double()) <= total_e2e_ms * 1e-5);
+    server.stop();
+    sched.stop();
+    std::printf("  [PASS] test_sglang_prometheus_metrics\n");
 }
 
 void test_dp4_ep4_config_and_kv_state_invariants() {
@@ -4544,6 +4861,7 @@ int main() {
     test_tokenizer_and_media();
     test_lam_binary_cache_format();
     test_http_server_e2e();
+    test_sglang_prometheus_metrics();
     test_fused_fp8_ar_and_v17_abi();
     test_adaptive_spec_policy_and_chain_walk();
     test_gpu_verify_sampler_and_shadow_scheduler();

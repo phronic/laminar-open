@@ -9,11 +9,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 namespace laminar {
 
@@ -53,6 +56,7 @@ private:
         std::string body;
         bool close_connection = true;
     };
+    struct Response;
 
     static constexpr int kSocketRecvTimeoutSec = 30;
     static constexpr int kSocketSendTimeoutSec = 30;
@@ -62,19 +66,26 @@ private:
     void accept_loop();
     void worker_loop();
     void handle_client(int fd);
-    bool read_http_request(int fd, HttpRequest& req, std::string& carry_buf, bool is_first_req);
-    bool check_auth(const HttpRequest& req, int fd, bool close_conn, const std::string& req_id);
+    bool read_http_request(Response& response, HttpRequest& req, std::string& carry_buf, bool is_first_req);
+    bool check_auth(const HttpRequest& req, Response& response, bool close_conn, const std::string& req_id);
     GrammarEngine* ensure_grammar_engine();
-    void handle_chat_completions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id);
-    void handle_completions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id);
-    void handle_audio_transcriptions(const HttpRequest& req, int fd, bool& close_conn, const std::string& req_id);
-    void handle_health_generate(const HttpRequest& req, int fd, bool close_conn, const std::string& req_id);
+    std::shared_ptr<RequestGrammarMatcher> compile_grammar(GrammarEngine& engine, const GrammarConstraintSpec& spec);
+    std::string render_prometheus_metrics();
+    void handle_chat_completions(const HttpRequest& req, Response& response, bool& close_conn, const std::string& req_id);
+    void handle_completions(const HttpRequest& req, Response& response, bool& close_conn, const std::string& req_id);
+    void handle_audio_transcriptions(const HttpRequest& req, Response& response, bool& close_conn, const std::string& req_id);
+    void handle_health_generate(const HttpRequest& req, Response& response, bool close_conn, const std::string& req_id);
 
     LaminarConfig cfg_;
     ModelPackage& model_;
     LaminarScheduler& scheduler_;
     std::mutex grammar_mu_;
     std::unique_ptr<GrammarEngine> grammar_engine_;
+    std::mutex http_metrics_mu_;
+    // Endpoint keys refer only to canonical route-name literals, never to request storage.
+    std::map<std::pair<std::string_view, int>, uint64_t> http_requests_;
+    PromHistogram grammar_compile_hist_{0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30};
+    PromHistogram get_loads_hist_{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1};
     std::string system_fingerprint_;
     int listen_fd_ = -1;
     int bound_port_ = 0;

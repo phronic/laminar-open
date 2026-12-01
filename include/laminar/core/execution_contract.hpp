@@ -248,6 +248,7 @@ struct EngineCapabilities {
     bool dp_ep_gpu_resident = false;      // Supports zero-CPU GPU-resident DP+EP Mega-Graph bursts
     bool piggyback_mixed_batch = false;   // Supports fused prefill + decode in one forward pass
     bool targeted_verify_head = false;    // Supports fast targeted verify + L0 prob pre-trim
+    bool graph_enabled = false;           // Uses CUDA/HIP graphs or GPU-resident AQL decode graphs
 
     /// Round a requested batch ceiling `w` up to the smallest supported bucket in `spec_width_buckets`,
     /// clamped to `[2, max(2, max_spec_block)]`. When `spec_width_buckets` is empty, returns `w` clamped directly.

@@ -183,6 +183,7 @@ struct StepOutput {
     double step_ms = 0.0;                         // Model -> Scheduler: per-step GPU latency in ms (drives DualQueueController)
     bool used_spec_decode = false;                // Model -> Scheduler: true when speculative verify ran (drives spec telemetry)
     bool used_aql_switch = false;                 // Legacy alias for `used_spec_decode` (either flag enables spec telemetry)
+    int spec_draft_tokens_proposed = -1;          // Actual draft proposals verified over all steps (-1: legacy package)
 };
 
 using DeltaCallback = std::function<void(const EngineOutputDelta& delta, bool done)>;
@@ -222,6 +223,7 @@ struct GenerationRequest {
     Json tools = Json::array();
     Json tool_choice = Json("auto");
     bool parse_chat = true;
+    bool is_streaming = false;
     std::shared_ptr<RequestGrammarMatcher> grammar_matcher;  // Optional per-request XGrammar matcher
     std::string cache_salt;                                  // Optional tenant isolation key for KV prefix cache
     bool disable_prefix_cache = false;                       // Per-request bypass of KV prefix cache lookup & commit

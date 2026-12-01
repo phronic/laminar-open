@@ -1123,6 +1123,7 @@ EngineCapabilities MiMoV2ModelPackage::capabilities() const {
     c.dp_ep_gpu_resident = (has_dflash_ && dp4_ep4_ready_);
     c.piggyback_mixed_batch = has_dflash_;
     c.targeted_verify_head = (has_dflash_ && enable_targeted_verify_i8_);
+    c.graph_enabled = (has_dflash_ || express_ready_);
     return c;
 }
 
@@ -8477,6 +8478,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
                 StepOutput so;
                 so.used_aql_switch = true;
                 so.spec_steps_executed = burst_steps;
+                so.spec_draft_tokens_proposed = burst_steps * K;
                 so.step_ms = per_step_ms;
                 so.next_token_ids.reserve(static_cast<size_t>(burst_steps) * W);
                 int total_acc = 0;
@@ -8524,6 +8526,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         StepOutput so;
         so.used_aql_switch = true;
         so.spec_steps_executed = burst_steps;
+        so.spec_draft_tokens_proposed = burst_steps * K;
         so.step_ms = per_step_ms;
         so.next_token_ids.reserve(static_cast<size_t>(burst_steps) * W);
         int total_acc = 0;
@@ -9550,6 +9553,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
             so.token_logprobs = std::move(rank_logprobs[r][b]);
             so.accepted_count = static_cast<int>(so.next_token_ids.size());
             so.spec_steps_executed = 1;
+            so.spec_draft_tokens_proposed = (rank_reqs[r][b]->pending_draft_tokens.size() >= 7) ? 7 : 0;
             so.draft_next_tokens = std::move(next_drafts[r][b]);
             so.step_ms = ms;
             so.used_aql_switch = true;
@@ -10016,6 +10020,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
         so.token_logprobs = std::move(all_logprobs[b]);
         so.accepted_count = static_cast<int>(so.next_token_ids.size());
         so.spec_steps_executed = 1;
+        so.spec_draft_tokens_proposed = req_has_draft[b] ? K : 0;
         so.draft_next_tokens = std::move(next_drafts[b]);
         so.step_ms = ms;
         so.used_aql_switch = true;
@@ -10862,6 +10867,7 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
         so.token_logprobs = std::move(dec_logprobs[b]);
         so.accepted_count = static_cast<int>(so.next_token_ids.size());
         so.spec_steps_executed = 1;
+        so.spec_draft_tokens_proposed = dec_avail_drafts[b];
         if (b < static_cast<int>(next_drafts.size()) && next_drafts[b].size() == 7) {
             so.draft_next_tokens = std::move(next_drafts[b]);
         }
@@ -11202,6 +11208,7 @@ StepOutput MiMoV2ModelPackage::spec_decode_step(GenerationRequest& req, int burs
     StepOutput out;
     out.used_aql_switch = true;
     out.spec_steps_executed = steps_done;
+    out.spec_draft_tokens_proposed = (steps_done > 0) ? (avail_draft + (steps_done - 1) * K_tgt) : 0;
     out.step_ms = (steps_done > 0) ? (elapsed_ms / static_cast<double>(steps_done)) : elapsed_ms;
     out.accepted_count = 0;
     for (int s = 0; s < steps_done; ++s) {

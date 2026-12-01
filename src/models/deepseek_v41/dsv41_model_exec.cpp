@@ -860,7 +860,8 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 active.push_back(&q); at.push_back(id); ap.push_back(state.committed_len-1);
             }
             auto& so=result[q.request_id]; so.accepted_count=int(acc[i].size()); so.used_spec_decode=width>1;
-            so.spec_steps_executed=width>1; so.next_token_ids=std::move(acc[i]); so.token_logprobs=std::move(lp[i]);
+            so.spec_steps_executed=width>1; so.spec_draft_tokens_proposed=width>1?(width-1):0;
+            so.next_token_ids=std::move(acc[i]); so.token_logprobs=std::move(lp[i]);
         }
         if(dspark) {
             int n=int(keep.size());
