@@ -2045,19 +2045,35 @@ __global__ void shard_topk64_lse_f32_kernel(
     if (tid == 0) {
         out_stats[static_cast<size_t>(m) * 4 + 0] = rmax;
         out_stats[static_cast<size_t>(m) * 4 + 1] = rsum;
-        int32_t dt = draft_toks ? draft_toks[m] : -1;
-        if (dt >= shard_offset && dt < shard_offset + shard_rows) {
-            const float raw = row[dt - shard_offset];
-            if (isfinite(raw)) {
-                out_stats[static_cast<size_t>(m) * 4 + 2] = raw * inv_t;
-                out_stats[static_cast<size_t>(m) * 4 + 3] = 1.0f;
+        if (draft_toks != nullptr) {
+            int32_t dt = draft_toks[m];
+            if (dt >= shard_offset && dt < shard_offset + shard_rows) {
+                const float raw = row[dt - shard_offset];
+                if (isfinite(raw)) {
+                    out_stats[static_cast<size_t>(m) * 4 + 2] = raw * inv_t;
+                    out_stats[static_cast<size_t>(m) * 4 + 3] = 1.0f;
+                } else {
+                    out_stats[static_cast<size_t>(m) * 4 + 2] = -1e30f;
+                    out_stats[static_cast<size_t>(m) * 4 + 3] = 0.0f;
+                }
             } else {
                 out_stats[static_cast<size_t>(m) * 4 + 2] = -1e30f;
                 out_stats[static_cast<size_t>(m) * 4 + 3] = 0.0f;
             }
         } else {
-            out_stats[static_cast<size_t>(m) * 4 + 2] = -1e30f;
-            out_stats[static_cast<size_t>(m) * 4 + 3] = 0.0f;
+            // Exact upper bound on ANY unseen token in this shard when draft_toks == nullptr:
+            // - If sm_cnt <= 256, sm_cval held EVERY token >= cutoff; the 64th extracted value (if any)
+            //   or cutoff bounds all remaining unreturned tokens.
+            // - If sm_cnt > 256 (fallback to strided thread maxes), rmax is the conservative bound.
+            float unseen_ub = rmax;
+            if (any_finite && sm_cnt > 0 && sm_cnt <= 256) {
+                if (sm_cnt <= K) unseen_ub = cutoff;
+                else unseen_ub = out_vals[static_cast<size_t>(m) * K + (K - 1)];
+            } else if (!any_finite) {
+                unseen_ub = -1e30f;
+            }
+            out_stats[static_cast<size_t>(m) * 4 + 2] = unseen_ub;
+            out_stats[static_cast<size_t>(m) * 4 + 3] = 2.0f; // tag: stats[2] is exact unseen_ub
         }
     }
 }

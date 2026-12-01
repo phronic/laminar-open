@@ -1275,10 +1275,15 @@ bool LaminarScheduler::step_once() {
             // When prefilling_ has a backlog (>=4 waiting), coalesce up to 16K tokens (including 6K..8K prompts!)
             // in one 2-MB overlapped sweep (~175ms for 16K = 92K tok/s) instead of 4-layer serial slicing!
             const bool heavy_pf_backlog = (prefilling_.size() >= 4 && has_established_decode);
-            const int pf_batch_tok_cap = (!has_established_decode || heavy_pf_backlog) ? 16384 : 8192;
+            // Keep per-turn prefill_batch token budget aligned with cfg_.prefill_chunk_size when
+            // active decoders are running (prevents 600ms+ decode stalls when packing 8K-16K tokens
+            // across 2+ consecutive 4K internal sweeps inside prefill_batch!).
+            const int pf_batch_tok_cap = has_decode
+                ? std::max(cfg_.prefill_chunk_size, 4096)
+                : ((!has_established_decode || heavy_pf_backlog) ? 16384 : 8192);
             const int pf_batch_rem_cap =
                 heavy_pf_backlog
-                    ? 8192
+                    ? std::min(8192, pf_batch_tok_cap)
                     : ((!has_decode || prefilling_.size() >= 3 || (prefilling_.size() >= 2 && has_batchable_short_prefill))
                            ? 3584
                            : 512);

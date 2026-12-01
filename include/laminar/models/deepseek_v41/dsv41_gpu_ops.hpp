@@ -284,6 +284,9 @@ void p2p_allreduce_bf16_tp4(
     uint16_t* const peer_ptrs[4], uint16_t* out_local, int total_elems, hipStream_t stream);
 void p2p_allreduce_rs_push_bf16_tp4(
     uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4], int rank, int total_elems, hipStream_t stream);
+void xgmi_allreduce_bf16_tp4_prefill(
+    uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
+    uint32_t* const flg_ptrs[4], int rank, int total_elems, uint32_t epoch, hipStream_t stream);
 void gather_rows_bf16(
     const uint16_t* src, const int32_t* indices, uint16_t* out, int rows, int H, hipStream_t stream);
 void p2p_allreduce_bf16_tp8(

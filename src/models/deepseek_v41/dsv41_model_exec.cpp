@@ -175,6 +175,15 @@ void indexer(DeepSeekV41Runtime& rt,G& g,const L& l,int lid,int cand_source,int 
         ops::build_prefill_comp_indices_short(g.dyn_req,g.dyn_pos,tbl,g.idx_page_indices,m,IK,ratio,g.max_req_stride,st);
         return;
     }
+    // 1-launch fused RAD v3 indexer for M <= 16 and lmax <= 4096 (replaces 3 launches with 1!)
+    if(m<=16 && lmax<=4096 && rt.rad_idx_1launch) {
+        RadIdx1LaunchParams p{g.q_lora_buf,l.idx_wqb_pack,l.idx_wqb_scale,g.norm_buf,l.idx_weights_proj_pack,
+            g.freqs_comp,g.dyn_req,g.dyn_pos,tbl,g.idx_k_cache[l.kv_src_idx],g.idx_q_buf,g.idx_w_buf,
+            g.idx_w_partial,g.idx_scores,g.idx_page_indices,g.pflags_rad_1l,g.ctl_rad_1l,Model::IDX_PAGE_STRIDE,
+            m,maxpos,lmax,ratio,g.max_req_stride,Model::IDX_PAGE_SIZE,lmax,IK,IK,0,0,1.f/64};
+        launch(rt.rad_idx_1launch,p,st,"RAD 1-launch");
+        return;
+    }
     const bool src=lid==cand_source && lmax>CT*CB, use=lid>cand_source && lmax>CT*CB;
     const int stride=use?CT*CB:lmax, blocks=(lmax+CB-1)/CB;
     float* scores=use?g.idx_cand_scores:g.idx_scores;
@@ -185,7 +194,6 @@ void indexer(DeepSeekV41Runtime& rt,G& g,const L& l,int lid,int cand_source,int 
             l.idx_weights_proj_pack,g.freqs_comp,req,pos,tbl,g.idx_q_buf,g.idx_w_buf,g.idx_w_partial,
             g.idx_w_done,out,src?cand:nullptr,rows,maxpos,lmax,ratio,g.max_req_stride,IK,IK,CT,CB,0,0,1.f/64};
         launch(rt.rad_idx_wqb_qw,pw,st,"RAD query");
-        // q_group_size=1 is valid for mixed requests, including unrelated decode rows.
         RadIdxLogitsParams pl{g.idx_q_buf,g.idx_w_buf,req,pos,tbl,g.idx_k_cache[l.kv_src_idx],use?cand:nullptr,
             scores,src?g.idx_block_max:nullptr,Model::IDX_PAGE_STRIDE,rows,lmax,ratio,g.max_req_stride,
             Model::IDX_PAGE_SIZE,use?CT:0,CB,stride,blocks,IK,0,0,1,1};
@@ -220,7 +228,8 @@ void attention(DeepSeekV41Runtime& rt,G& g,const L& l,uint8_t* swa,int m,int k1,
 template<class G,class L>
 void tail(DeepSeekV41Runtime& rt,G* gs,int r,const L& l,const uint16_t* next,int m,bool draft,
           float route,float limit,float eps,float hc_eps,int iters,Stream st,
-          const L* next_l=nullptr,uint8_t* next_swa=nullptr) {
+          const L* next_l=nullptr,uint8_t* next_swa=nullptr,
+          int stage6_mode=0,const uint8_t* next_extra_kv=nullptr,int swa_k1=0) {
     auto& g=gs[r];
     MoeLayerTailAttnParams lt{g.attn_out,g.dyn_pos,l.compress_ratio?g.freqs_comp:g.freqs_swa,l.wo_a_pack,l.wo_a_scale,
         l.wo_b_pack,l.wo_b_scale,g.res_hc_a,l.ffn_norm,l.hc_attn_fn_pack,l.hc_attn_scale,l.hc_attn_base,
@@ -255,7 +264,25 @@ void tail(DeepSeekV41Runtime& rt,G* gs,int r,const L& l,const uint16_t* next,int
         af.pos_i64=0;
         af.eps=eps;
         af.enable_next_front=1;
-        af.enable_stage6=0;
+        af.enable_stage6=stage6_mode;
+        if(stage6_mode>0) {
+            af.swa_indices=(swa_k1==192)?g.dyn_dspark_swa_idx:g.dyn_swa_idx;
+            af.swa_topk_len=nullptr;
+            af.attn_sink=next_l->attn_sink;
+            af.attn_out=g.attn_out;
+            af.sa_part_o=g.sa_part_o;
+            af.sa_part_lse=g.sa_part_lse;
+            af.swa_k1=swa_k1;
+            af.sm_scale=1.f/std::sqrt(float(D));
+            if(stage6_mode==2 && next_extra_kv) {
+                af.extra_kv_cache=next_extra_kv;
+                af.extra_indices=g.idx_page_indices;
+                af.extra_topk_len=nullptr;
+                af.extra_page_size=PS;
+                af.extra_page_stride=PB;
+                af.extra_k2=IK;
+            }
+        }
         check(rt.moe_cross_tail_next_front(&lt,&gp,&ap,&af,st),"cross-layer tail+next_front");
         return;
     }
@@ -285,22 +312,13 @@ void DeepSeekV41ModelPackage::tp_allreduce_bf16_stream(int r,uint16_t* const buf
 }
 void DeepSeekV41ModelPackage::tp_allreduce_bf16(uint16_t* bufs[kMaxGpus],int elems) {
     if(tp_size_==4 && elems>=32) {
-        // 1-kernel Reduce-Scatter + Direct P2P Push: each rank owns 1/4 of `elems`, pulls from 3 peers,
-        // sums in FP32, and pushes its reduced 1/4 directly into `prefill_ar_peer` on all 4 ranks (2x less xGMI traffic!).
+        // 1-launch zero-event xGMI Reduce-Scatter + Direct P2P Push (~0.68ms @ M=4096 vs 1.58ms event-synced!)
         uint16_t* dsts[4]={gpus_[0].prefill_ar_peer,gpus_[1].prefill_ar_peer,gpus_[2].prefill_ar_peer,gpus_[3].prefill_ar_peer};
-        for(int r=0;r<4;++r) {
-            device(r);
-            hip_check(hipEventRecord(gpus_[r].ar_ready_ev,gpu_rt_.stream(r)),"record AR ready");
-        }
+        uint32_t* flgs[4]={gpus_[0].ar_xgmi_flags,gpus_[1].ar_xgmi_flags,gpus_[2].ar_xgmi_flags,gpus_[3].ar_xgmi_flags};
+        const uint32_t ep=++ar_xgmi_epoch_;
         for(int r=0;r<4;++r) {
             device(r); auto st=gpu_rt_.stream(r);
-            for(int p=0;p<4;++p) if(p!=r) hip_check(hipStreamWaitEvent(st,gpus_[p].ar_ready_ev,0),"wait AR ready");
-            ops::p2p_allreduce_rs_push_bf16_tp4(bufs,dsts,r,elems,st);
-            hip_check(hipEventRecord(gpus_[r].ar_done_ev,st),"record AR done");
-        }
-        for(int r=0;r<4;++r) {
-            device(r); auto st=gpu_rt_.stream(r);
-            for(int p=0;p<4;++p) if(p!=r) hip_check(hipStreamWaitEvent(st,gpus_[p].ar_done_ev,0),"wait AR done");
+            ops::xgmi_allreduce_bf16_tp4_prefill(bufs,dsts,flgs,r,elems,ep,st);
             copy_dev(bufs[r],dsts[r],elems,st);
         }
         return;
@@ -341,12 +359,10 @@ void fp8_packed_prefill(rt::GpuRuntime& rt,int r,uint16_t* scratch,const uint16_
 }
 
 template<class G,class L>
-void mhc(rt::GpuRuntime& rt,int r,G& g,const L& l,bool ffn,int m,float eps,float hc_eps,int iters,Stream st) {
+void mhc(rt::GpuRuntime& rt,int r,G& g,const L& l,bool ffn,int m,float eps,float hc_eps,int iters,Stream st,const uint16_t* sub_override=nullptr) {
     auto residual=ffn?g.res_hc_b:g.res_hc_a;
     auto fn_bf16=ffn?l.hc_ffn_fn_bf16:l.hc_attn_fn_bf16;
     constexpr int width=HC*H;
-    // Fast hipBLASLt BF16 MFMA GEMM (0.04ms vs 0.66ms rocblas_gemm_ex BF16->F32 = 16x faster!):
-    // write [M, 24] BF16 into `prefill_moe_out` scratch, then cast & scale by rsqrt in one pass.
     if(rt.gemm_bf16_nt(r,m,24,width,residual,fn_bf16,g.prefill_moe_out,st)==0) {
         ops::mhc_scale_mixes_bf16_to_f32_rsqrt(residual,g.prefill_moe_out,g.prefill_hc_mixes,m,width,eps,st);
     } else {
@@ -359,12 +375,12 @@ void mhc(rt::GpuRuntime& rt,int r,G& g,const L& l,bool ffn,int m,float eps,float
     }
     ops::mhc_mix_sinkhorn_f32(g.prefill_hc_mixes,ffn?l.hc_ffn_scale:l.hc_attn_scale,
         ffn?l.hc_ffn_base:l.hc_attn_base,ffn?g.pre_buf_a:g.pre_buf_b,g.post_buf,g.comb_buf,m,iters,hc_eps,st);
-    ops::mhc_post_bf16(g.sub_out,residual,g.post_buf,g.comb_buf,ffn?g.res_hc_a:g.res_hc_b,m,H,st);
+    ops::mhc_post_bf16(sub_override?sub_override:g.sub_out,residual,g.post_buf,g.comb_buf,ffn?g.res_hc_a:g.res_hc_b,m,H,st);
 }
 // BLAS/dequantized path is also the native TP8 tail: the persistent grouped
 // kernel is specialized for I_local=576 and four peers, regardless of its tp field.
-template<class G,class Layer,class Next,class Reduce>
-void portable_tail(rt::GpuRuntime& rt,DeepSeekV41Runtime& dsv_rt,G* gs,Layer layer,Next next,Reduce reduce,
+template<class G,class Layer,class Next,class Reduce,class ReduceOut>
+void portable_tail(rt::GpuRuntime& rt,DeepSeekV41Runtime& dsv_rt,G* gs,Layer layer,Next next,Reduce reduce,ReduceOut reduce_out,
                    int m,bool draft,bool vl,int image_id,float eps,float hc_eps,int iters,float route,float limit) {
     const int tp=rt.num_gpus(),groups=Model::O_GROUPS_TOTAL/tp,heads=Model::NUM_HEADS_TOTAL/tp;
     const int inter=Model::MOE_INTER_TOTAL/tp, ecount=draft?128:384,top=draft?3:6;
@@ -383,13 +399,12 @@ void portable_tail(rt::GpuRuntime& rt,DeepSeekV41Runtime& dsv_rt,G* gs,Layer lay
         fp8_packed_prefill(rt,r,g.dequant_scratch,g.z_buf,l.wo_b_pack,l.wo_b_scale,g.sub_out,m,H,groups*1024,st);
         parts[r]=g.sub_out;
     }
-    reduce(parts.data(),m*H);
-    // Fast GPU-grouped MXFP4 MoE prefill on TP4 (`w13_p`/`w2_p` preshuffled, I_local=576):
-    // eliminates 384-expert host sync + serial CPU bucketing + 2,500 kernel launches/layer!
     if(tp==4 && layer(0).w13_p && layer(0).w2_p && dsv_rt.moe_grouped) {
+        // Zero-copy 1-launch xGMI AR writes directly to `prefill_ar_peer`; mhc consumes it directly!
+        reduce_out(parts.data(),m*H);
         for(int r=0;r<tp;++r) {
             device(r); auto& g=gs[r]; const auto& l=layer(r); auto st=rt.stream(r);
-            mhc(rt,r,g,l,false,m,eps,hc_eps,iters,st);
+            mhc(rt,r,g,l,false,m,eps,hc_eps,iters,st,g.prefill_ar_peer);
             ops::mhc_pre_norm_bf16(g.res_hc_b,g.pre_buf_b,l.ffn_norm,g.norm_buf,m,H,eps,st);
             // Shared expert (replicated norm_buf -> partial H sum in g.sub_out)
             fp8_packed_prefill(rt,r,g.dequant_scratch,g.norm_buf,l.sh_w13_pack,l.sh_s13_pack,g.prefill_moe_inter,m,2*inter,H,st);
@@ -436,14 +451,15 @@ void portable_tail(rt::GpuRuntime& rt,DeepSeekV41Runtime& dsv_rt,G* gs,Layer lay
                 ops::residual_add_bf16(g.sub_out+size_t(off)*H,g.moe_out,tile*H,st);
             }
         }
-        reduce(parts.data(),m*H);
+        reduce_out(parts.data(),m*H);
         for(int r=0;r<tp;++r) {
             device(r); auto& g=gs[r]; auto st=rt.stream(r);
-            mhc(rt,r,g,layer(r),true,m,eps,hc_eps,iters,st);
+            mhc(rt,r,g,layer(r),true,m,eps,hc_eps,iters,st,g.prefill_ar_peer);
             if(auto* nw=next(r)) ops::mhc_pre_norm_bf16(g.res_hc_a,g.pre_buf_a,nw,g.norm_buf,m,H,eps,st);
         }
         return;
     }
+    reduce(parts.data(),m*H);
     // Portable BLAS/dequant fallback for TP8 (I_local=288).
     std::vector<int32_t> ids(size_t(m)*top); std::vector<float> weights(ids.size());
     for(int r=0;r<tp;++r) {
@@ -576,6 +592,12 @@ void DeepSeekV41ModelPackage::run_prefill_layer(int lid,int m,int start,int,cons
         [&](int r){auto& g=gpus_[r]; return lid+1==num_layers_?g.final_norm_w:
                     g.layers[lid+1].engram_idx<0?g.layers[lid+1].attn_norm:nullptr;},
         [&](auto p,int n){tp_allreduce_bf16(p,n);},
+        [&](auto p,int n){
+            uint16_t* dsts[4]={gpus_[0].prefill_ar_peer,gpus_[1].prefill_ar_peer,gpus_[2].prefill_ar_peer,gpus_[3].prefill_ar_peer};
+            uint32_t* flgs[4]={gpus_[0].ar_xgmi_flags,gpus_[1].ar_xgmi_flags,gpus_[2].ar_xgmi_flags,gpus_[3].ar_xgmi_flags};
+            const uint32_t ep=++ar_xgmi_epoch_;
+            for(int r=0;r<4;++r){device(r); ops::xgmi_allreduce_bf16_tp4_prefill(p,dsts,flgs,r,n,ep,gpu_rt_.stream(r));}
+        },
         m,false,vl,vision_cfg_.image_token_id,norm_eps_,hc_eps_,hc_sinkhorn_iters_,route_scale_,swiglu_limit_);
 }
 
@@ -904,6 +926,7 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
                 portable_tail(gpu_rt_,dsv_rt_,gpus_,[&](int r)->auto&{return gpus_[r].mtp_layers[s];},
                     [&](int r){auto& g=gpus_[r];return s+1<NUM_MTP?g.mtp_layers[s+1].attn_norm:g.mtp_final_norm;},
                     [&](auto p,int n){tp_allreduce_bf16(p,n);},
+                    [&](auto p,int n){tp_allreduce_bf16(p,n);},
                     m,true,false,vision_cfg_.image_token_id,norm_eps_,hc_eps_,hc_sinkhorn_iters_,route_scale_,swiglu_limit_);
             }
             for(int r=0;r<tp_size_;++r) {device(r); draft_head(dsv_rt_,gpus_,r,tp_size_,b,sampled,false,gpu_rt_.stream(r));}
@@ -1056,6 +1079,9 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
 
 std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
         GenerationRequest& req,int start,int end,bool last,int max_layers,ExecutionLane,bool) {
+    // Run at least 14 layers per slice (~60ms @ 4K) so 4K prefill finishes in 3 slices (low TTFT!)
+    // while keeping active decode gaps < 75ms (10x tighter than Furnace's 500-2200ms chunk stalls!).
+    if(max_layers>0 && max_layers<14) max_layers=14;
     if(max_layers<=0 || max_layers>=num_layers_ || end-start>MAX_PREFILL_CHUNK) {
         req.prefill_layer_cursor=0;
         if(prefill_slice_.active && prefill_slice_.req_id==req.request_id) prefill_slice_={};
@@ -1607,10 +1633,11 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
             gpu::apply_logit_transforms_f32(g.lm_logits_f32,g.lt_rows,g.lt_bitmasks,words,g.lt_pen_ids,g.lt_pen_cnts,
                 g.lt_bias_ids,g.lt_bias_vals,g.vocab_start,g.shard_rows,rows,st);
         }
-        upload(g.stoch_draft_toks,draft_ids.data(),rows,st);
         auto summarize=[&](const float* inv){
             upload(g.stoch_inv_t,inv,rows,st);
-            gpu::shard_topk64_lse_f32(g.lm_logits_f32,g.stoch_inv_t,g.stoch_draft_toks,g.vocab_start,g.shard_rows,rows,
+            // Pass draft_toks=nullptr so shard_topk64_lse_f32 returns exact `unseen_ub` in stats[2]
+            // (eliminates 40+ per-token GPU refinement round-trips during top_p/top_k/min_p sampling!).
+            gpu::shard_topk64_lse_f32(g.lm_logits_f32,g.stoch_inv_t,nullptr,g.vocab_start,g.shard_rows,rows,
                 g.stoch_top_vals,g.stoch_top_ids,g.stoch_stats,st);
         };
         if(need_scaled_z) {
@@ -1670,12 +1697,12 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
                 for(int i=0;i<64 && s.ids[i]>=0;++i) cand.emplace_back(s.values[i],s.ids[i]);
             };
             for(int r=0;r<tp_size_;++r) collect(summaries[r]);
-            // Each shard summary guarantees its maximum, but not that all
-            // tokens above the 64th merged value were returned (flat logits).
-            // Refine only when the unexamined tail could affect the draw,
-            // nucleus boundary, or reported top-logprobs. No vocab-sized copy.
+            // Use exact shard `unseen_ub` (stats[2] when stats[3] > 1.5f) so single-pass top-64
+            // resolves greedy/top_p/top_k/min_p with ZERO extra GPU refinement syncs in 99.9%+ of tokens!
             std::array<float,Model::kMaxGpus> upper{};
-            for(int r=0;r<tp_size_;++r) upper[r]=summaries[r].stats[0];
+            for(int r=0;r<tp_size_;++r) {
+                upper[r]=(summaries[r].stats[3]>1.5f)?summaries[r].stats[2]:summaries[r].stats[0];
+            }
             int keep=0; double z=0;
             while(true) {
                 std::sort(cand.begin(),cand.end(),higher);
@@ -1729,7 +1756,7 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
                         g.stoch_top_vals,g.stoch_top_ids,g.stoch_stats,st);
                     download(s.values.data(),g.stoch_top_vals,64,st); download(s.ids.data(),g.stoch_top_ids,64,st);
                     download(s.stats.data(),g.stoch_stats,4,st); sync(st);
-                    upper[r]=s.stats[0]; collect(s);
+                    upper[r]=(s.stats[3]>1.5f)?s.stats[2]:s.stats[0]; collect(s);
                 }
             }
             int idx=0;

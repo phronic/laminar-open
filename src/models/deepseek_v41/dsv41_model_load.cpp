@@ -702,7 +702,8 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.moe_xq_eo,MT*H); a(g.moe_xs_eo,MT*(H/128)*sizeof(float));
         a(g.moe_inter_q,MT*TOP_K*std::max<size_t>(640,I*2)); a(g.moe_inter_s,MT*TOP_K*20*sizeof(float));
         a(g.moe_down,MT*TOP_K*H); a(g.moe_grp_exp,MAX_GRPS); a(g.moe_grp_cnt,MAX_GRPS);
-        a(g.moe_grp_slots,MAX_GRPS*16); a(g.moe_num_grps,4); a(g.sh_inter,M*640);
+        constexpr size_t MAX_GRP_SLOTS = std::max<size_t>(MAX_GRPS * 16, (NUM_EXPERTS + (MT * TOP_K) / 64 + 16) * 64);
+        a(g.moe_grp_slots,MAX_GRP_SLOTS); a(g.moe_num_grps,4); a(g.sh_inter,M*640);
         a(g.sh_down,M*H); a(g.sh_partial,8*M*1152);
         a(g.comp_scratch,8*M*1024); a(g.c2_sk_partial,4*M*1024);
         a(g.idx_q_buf,P*INDEX_HEADS*INDEX_DIM); a(g.idx_w_buf,P*INDEX_HEADS);
@@ -741,6 +742,7 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.slice_idx_k_slots, P);
         check(hipEventCreateWithFlags(&g.ar_ready_ev, hipEventDisableTiming), "create AR ready event");
         check(hipEventCreateWithFlags(&g.ar_done_ev, hipEventDisableTiming), "create AR done event");
+        z(g.ar_xgmi_flags, 256);
         a(g.dyn_ids,P); a(g.dyn_pos,P); a(g.dyn_loc,P); a(g.dyn_c1_loc,P); a(g.dyn_c2_loc,P);
         a(g.dyn_req,P); a(g.dyn_swa_idx,P*192); a(g.dyn_extra_len,P); a(g.dyn_swa_len,P);
         a(g.dyn_valid_mask,P); a(g.c2_latent_tmp,P*HEAD_DIM); a(g.prefill_idx_k,P*INDEX_DIM);

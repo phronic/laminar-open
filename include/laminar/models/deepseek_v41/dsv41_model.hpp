@@ -78,7 +78,7 @@ public:
     static constexpr int MAX_BATCH = 64;
     static constexpr int MAX_VERIFY_ROWS = 48;       // up to B=8 * 6 = 48 for fused megakernel verify
     static constexpr int MAX_PREFILL_CHUNK = 4096;
-    static constexpr int MAX_PREFILL_MOE_TILE = 1024; // matches dsv41_mxfp4_moe::MAX_ROWS
+    static constexpr int MAX_PREFILL_MOE_TILE = 4096; // matches dsv41_mxfp4_moe::MAX_ROWS (BM=64 single-sweep!)
     static constexpr int ENGRAM_HEAD_DIM = 256;
     static constexpr int ENGRAM_HASH_COLS = 24;
 
@@ -487,6 +487,7 @@ private:
         int32_t* slice_idx_k_slots = nullptr;    // [MAX_PREFILL_CHUNK]
         hipEvent_t ar_ready_ev = nullptr;        // GPU-side prefill AR input ready event
         hipEvent_t ar_done_ev = nullptr;         // GPU-side prefill AR reduce done event
+        uint32_t* ar_xgmi_flags = nullptr;       // [256] cross-GPU xGMI prefill AR epoch flags
 
         // Per-step dynamic metadata buffers
         int32_t* dyn_ids = nullptr;              // [MAX_PREFILL_CHUNK]
@@ -704,6 +705,7 @@ private:
     };
     PrefillSliceState prefill_slice_;
     int64_t sacc_philox_step_ = 0;
+    uint32_t ar_xgmi_epoch_ = 0;
 };
 
 void register_deepseek_v41_package(ModelRegistry& registry);

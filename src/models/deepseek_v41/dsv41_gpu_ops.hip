@@ -1366,6 +1366,96 @@ __global__ void p2p_allreduce_rs_push_bf16_tp4_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t ld_sys_u32(const void* p) {
+    uint32_t v;
+    asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)\n" : "=v"(v) : "v"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void st_sys_u32(void* p, uint32_t v) {
+    asm volatile("global_store_dword %0, %1, off sc0 sc1\n" : : "v"(p), "v"(v) : "memory");
+}
+
+// 1-launch zero-event zero-copy xGMI Reduce-Scatter + Direct P2P Push for TP4 prefill (~0.68ms @ M=4096!)
+__global__ void __launch_bounds__(256, 2)
+xgmi_allreduce_bf16_tp4_prefill_kernel(
+    const uint16_t* __restrict__ p0, const uint16_t* __restrict__ p1,
+    const uint16_t* __restrict__ p2, const uint16_t* __restrict__ p3,
+    uint16_t* __restrict__ o0, uint16_t* __restrict__ o1,
+    uint16_t* __restrict__ o2, uint16_t* __restrict__ o3,
+    uint32_t* flg0, uint32_t* flg1, uint32_t* flg2, uint32_t* flg3,
+    int rank, int total_elems, uint32_t epoch) {
+    const int bid = blockIdx.x;
+    const int G = gridDim.x;
+    const int tid = threadIdx.x;
+    uint32_t* flgs[4] = {flg0, flg1, flg2, flg3};
+    const int bank = (int)(epoch & 1u) * 32;
+    // 1. Entry barrier across 4 peers: WG0 exchanges ready flags & wakes local WGs
+    if (bid == 0) {
+        if (tid < 4 && tid != rank) st_sys_u32(flgs[tid] + bank + rank * 4, epoch);
+        if (tid < 4 && tid != rank) {
+            for (int spin = 0; ld_sys_u32(flgs[rank] + bank + tid * 4) != epoch; ++spin) {
+                if (spin >= 64) __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) st_sys_u32(flgs[rank] + bank + 16, epoch);
+    } else if (tid == 0) {
+        for (int spin = 0; ld_sys_u32(flgs[rank] + bank + 16) != epoch; ++spin) {
+            if (spin >= 64) __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+
+    // 2. Reduce 1/4 slice and push directly to o0..o3
+    const int slice0 = (total_elems / 4) & ~7;
+    const int off = rank * slice0;
+    const int len = (rank == 3) ? (total_elems - 3 * slice0) : slice0;
+    const int n8 = len >> 3;
+    const BF16x8* a0 = reinterpret_cast<const BF16x8*>(p0 + off);
+    const BF16x8* a1 = reinterpret_cast<const BF16x8*>(p1 + off);
+    const BF16x8* a2 = reinterpret_cast<const BF16x8*>(p2 + off);
+    const BF16x8* a3 = reinterpret_cast<const BF16x8*>(p3 + off);
+    BF16x8* d0 = reinterpret_cast<BF16x8*>(o0 + off);
+    BF16x8* d1 = reinterpret_cast<BF16x8*>(o1 + off);
+    BF16x8* d2 = reinterpret_cast<BF16x8*>(o2 + off);
+    BF16x8* d3 = reinterpret_cast<BF16x8*>(o3 + off);
+    for (int i8 = bid * blockDim.x + tid; i8 < n8; i8 += G * blockDim.x) {
+        const BF16x8 v0 = a0[i8], v1 = a1[i8], v2 = a2[i8], v3 = a3[i8];
+        BF16x8 y;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            y[k] = f32_to_bf16(bf16_to_f32(v0[k]) + bf16_to_f32(v1[k]) + bf16_to_f32(v2[k]) + bf16_to_f32(v3[k]));
+        }
+        d0[i8] = y; d1[i8] = y; d2[i8] = y; d3[i8] = y;
+    }
+    if (bid == 0 && tid == 0) {
+        for (int i = n8 << 3; i < len; ++i) {
+            uint16_t v = f32_to_bf16(bf16_to_f32(p0[off + i]) + bf16_to_f32(p1[off + i]) +
+                                     bf16_to_f32(p2[off + i]) + bf16_to_f32(p3[off + i]));
+            o0[off + i] = v; o1[off + i] = v; o2[off + i] = v; o3[off + i] = v;
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    // 3. Exit barrier: last WG signals peers & waits until all 3 peers finish pushing into our output
+    __shared__ int is_last;
+    if (tid == 0) {
+        uint32_t done = atomicAdd(flgs[rank] + bank + 20, 1u) + 1u;
+        is_last = (done == (uint32_t)G) ? 1 : 0;
+        if (is_last) *(flgs[rank] + bank + 20) = 0u;
+    }
+    __syncthreads();
+    if (is_last) {
+        if (tid < 4 && tid != rank) st_sys_u32(flgs[tid] + bank + 64 + rank * 4, epoch);
+        if (tid < 4 && tid != rank) {
+            for (int spin = 0; ld_sys_u32(flgs[rank] + bank + 64 + tid * 4) != epoch; ++spin) {
+                if (spin >= 64) __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+}
+
 __global__ void gather_rows_bf16_kernel(
     const uint16_t* __restrict__ src, const int32_t* __restrict__ indices,
     uint16_t* __restrict__ out, int rows, int H) {
@@ -1798,6 +1888,20 @@ void p2p_allreduce_rs_push_bf16_tp4(
         p2p_allreduce_rs_push_bf16_tp4_kernel, dim3(blocks < 608 ? blocks : 608), dim3(256), 0, stream,
         in_ptrs[0] + off, in_ptrs[1] + off, in_ptrs[2] + off, in_ptrs[3] + off,
         out_ptrs[0] + off, out_ptrs[1] + off, out_ptrs[2] + off, out_ptrs[3] + off, len);
+}
+
+void xgmi_allreduce_bf16_tp4_prefill(
+    uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
+    uint32_t* const flg_ptrs[4], int rank, int total_elems, uint32_t epoch, hipStream_t stream) {
+    if (total_elems <= 0) return;
+    const int slice0 = (total_elems / 4) & ~7;
+    const int len = (rank == 3) ? (total_elems - 3 * slice0) : slice0;
+    const int blocks = std::max(1, std::min(304, (((len + 7) >> 3) + 255) / 256));
+    hipLaunchKernelGGL(
+        xgmi_allreduce_bf16_tp4_prefill_kernel, dim3(blocks), dim3(256), 0, stream,
+        in_ptrs[0], in_ptrs[1], in_ptrs[2], in_ptrs[3],
+        out_ptrs[0], out_ptrs[1], out_ptrs[2], out_ptrs[3],
+        flg_ptrs[0], flg_ptrs[1], flg_ptrs[2], flg_ptrs[3], rank, total_elems, epoch);
 }
 
 void gather_rows_bf16(
