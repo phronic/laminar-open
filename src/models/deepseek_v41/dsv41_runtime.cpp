@@ -40,7 +40,9 @@ void check_abi(void* h, const char* size_sym, size_t expected, const char* name)
 }  // namespace
 
 DeepSeekV41Runtime::~DeepSeekV41Runtime() {
+    shutdown_aql();
     auto close = [](void*& h) { if (h) { dlclose(h); h = nullptr; } };
+    close(h_aql_);
     close(h_fp8_b32_);
     close(h_moe_);
     close(h_sparse_attn_);
@@ -188,6 +190,55 @@ void DeepSeekV41Runtime::set_guard_record(void* pinned_guard_u32_32) {
     for (int i = 0; i < num_guard_fns_; ++i) {
         if (guard_fns_[i]) (void)guard_fns_[i](pinned_guard_u32_32);
     }
+}
+
+bool DeepSeekV41Runtime::init_aql(const std::string& kernel_dir, void* pinned_guard_u32_32) {
+    if (aql_initialized_) return true;
+    if (tp_size_ != 4) return false;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(kernel_dir) / "deepseek_v41";
+    const std::string so_path = (dir / "libdsv41_aql_switch.so").string();
+    if (!fs::is_regular_file(so_path)) return false;
+    if (!h_aql_) {
+        h_aql_ = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h_aql_) return false;
+        must_dlsym(h_aql_, "dsv41_aql_init", aql_init_fn);
+        must_dlsym(h_aql_, "dsv41_aql_shutdown", aql_shutdown_fn);
+        must_dlsym(h_aql_, "dsv41_aql_prog_create", aql_prog_create);
+        must_dlsym(h_aql_, "dsv41_aql_prog_destroy", aql_prog_destroy);
+        must_dlsym(h_aql_, "dsv41_aql_prog_add_op", aql_prog_add_op);
+        must_dlsym(h_aql_, "dsv41_aql_prog_finalize", aql_prog_finalize);
+        must_dlsym(h_aql_, "dsv41_aql_prog_launch_async", aql_prog_launch_async);
+        must_dlsym(h_aql_, "dsv41_aql_wait", aql_wait);
+        must_dlsym(h_aql_, "dsv41_aql_prog_run", aql_prog_run);
+        must_dlsym(h_aql_, "dsv41_aql_is_done", aql_is_done);
+        must_dlsym(h_aql_, "dsv41_aql_prog_num_ops", aql_prog_num_ops);
+    }
+    auto elf = [&](const char* name) { return (dir / name).string(); };
+    const std::string p_aux  = elf("dsv41_aux_fused.elf");
+    const std::string p_cmp  = elf("dsv41_compress_index.elf");
+    const std::string p_fp8  = elf("dsv41_fp8_block32.elf");
+    const std::string p_moe  = elf("dsv41_mxfp4_moe.elf");
+    const std::string p_sa   = elf("dsv41_sparse_attn.elf");
+    const std::string p_tv   = elf("dsv41_tv_w8a16.elf");
+    const std::string p_mkv  = elf("dsv41_markov_draft.elf");
+    const std::string p_glue = elf("dsv41_aql_switch.elf");
+    for (const auto& p : {p_aux, p_cmp, p_fp8, p_moe, p_sa, p_tv, p_mkv, p_glue}) {
+        if (!fs::is_regular_file(p)) return false;
+    }
+    int rc = aql_init_fn(
+        p_aux.c_str(), p_cmp.c_str(), p_fp8.c_str(), p_moe.c_str(),
+        p_sa.c_str(), p_tv.c_str(), p_mkv.c_str(), p_glue.c_str(),
+        pinned_guard_u32_32);
+    aql_initialized_ = (rc == 0);
+    return aql_initialized_;
+}
+
+void DeepSeekV41Runtime::shutdown_aql() {
+    if (aql_initialized_ && aql_shutdown_fn) {
+        aql_shutdown_fn();
+    }
+    aql_initialized_ = false;
 }
 
 void DeepSeekV41Runtime::choose_sparse_attn_splits(

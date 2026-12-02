@@ -2,6 +2,7 @@
 #pragma once
 
 #include "laminar/runtime/gpu_runtime.hpp"
+#include "laminar/models/deepseek_v41/dsv41_aql_runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -614,6 +615,11 @@ public:
 
     /// Set the pinned host `uint32_t[32]` guard record on all guard-enabled libraries.
     void set_guard_record(void* pinned_guard_u32_32);
+    /// Initialize the zero-graph 4-GPU HSA/AQL packet engine (TP4 only).
+    /// Loads all 8 HSACO `.elf` code objects and binds `pinned_guard_u32_32` into each ELF.
+    bool init_aql(const std::string& kernel_dir, void* pinned_guard_u32_32);
+    void shutdown_aql();
+    bool aql_initialized() const { return aql_initialized_; }
 
     // IPC byte requirements (per GPU)
     size_t moe_ar_ipc_bytes() const { return moe_ar_ipc_bytes_; }
@@ -686,6 +692,31 @@ public:
 
     // 8. dsv41_markov_draft
     Launch1Fn markov_draft = nullptr;
+    // 9. Zero-Graph 4-GPU HSA/AQL packet engine (libdsv41_aql_switch.so)
+    using AqlInitFn = int (*)(const char*, const char*, const char*, const char*,
+                              const char*, const char*, const char*, const char*, void*);
+    using AqlShutdownFn = void (*)();
+    using AqlProgCreateFn = int (*)();
+    using AqlProgDestroyFn = void (*)(int);
+    using AqlProgAddOpFn = int (*)(int, int, int, const void*, int, uint32_t, uint32_t, uint32_t, uint16_t, int, int, int);
+    using AqlProgFinalizeFn = int (*)(int);
+    using AqlProgLaunchAsyncFn = int (*)(int, int);
+    using AqlWaitFn = int (*)();
+    using AqlProgRunFn = int (*)(int, int, double*);
+    using AqlIsDoneFn = int (*)();
+    using AqlProgNumOpsFn = int (*)(int);
+
+    AqlInitFn aql_init_fn = nullptr;
+    AqlShutdownFn aql_shutdown_fn = nullptr;
+    AqlProgCreateFn aql_prog_create = nullptr;
+    AqlProgDestroyFn aql_prog_destroy = nullptr;
+    AqlProgAddOpFn aql_prog_add_op = nullptr;
+    AqlProgFinalizeFn aql_prog_finalize = nullptr;
+    AqlProgLaunchAsyncFn aql_prog_launch_async = nullptr;
+    AqlWaitFn aql_wait = nullptr;
+    AqlProgRunFn aql_prog_run = nullptr;
+    AqlIsDoneFn aql_is_done = nullptr;
+    AqlProgNumOpsFn aql_prog_num_ops = nullptr;
 
     /// Helper: compute optimal Split-KV parameters matching Furnace `dsv41_sparse_attn._choose_splits`.
     static void choose_sparse_attn_splits(
@@ -703,6 +734,8 @@ private:
     void* h_tv_w8a16_ = nullptr;
     void* h_aux_ = nullptr;
     void* h_markov_ = nullptr;
+    void* h_aql_ = nullptr;
+    bool aql_initialized_ = false;
 
     using SetGuardFn = int (*)(void*);
     SetGuardFn guard_fns_[7] = {};

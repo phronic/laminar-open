@@ -98,7 +98,6 @@ DeepSeekV41ModelPackage::DeepSeekV41ModelPackage(const LaminarConfig& cfg, const
     : cfg_(cfg), hf_cfg_(hf) {
     tp_size_ = cfg.tp_size > 0 ? cfg.tp_size : 4;
     dspark_enabled_ = cfg.enable_speculative && cfg.spec_block_size != 1;
-    enable_hip_graphs_ = enabled_env("LAMINAR_DSV41_HIP_GRAPHS");
     parse_hf_config(hf);
     const auto path = fs::path(cfg.model_path) / "tokenizer.json";
     if (!cfg.model_path.empty() && fs::is_regular_file(path)) tokenizer_.load_from_file(path.string());
@@ -231,6 +230,12 @@ void DeepSeekV41ModelPackage::load() {
     load_weights_from_safetensors();
     precompute_rope_tables();
     init_gpu_workspaces_and_kv();
+    if (tp_size_ == 4 && enabled_env("LAMINAR_DSV41_AQL")) {
+        aql_enabled_ = dsv_rt_.init_aql(cfg_.kernel_dir, pinned_guard_);
+        if (!aql_enabled_) {
+            throw std::runtime_error("DeepSeek-V4.1: failed to initialize 4-GPU zero-graph HSA/AQL engine");
+        }
+    }
     loaded_ = true;
 }
 
@@ -750,6 +755,29 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.dyn_valid_mask,P); a(g.c2_latent_tmp,P*HEAD_DIM); a(g.prefill_idx_k,P*INDEX_DIM);
         a(g.prefill_pos_c2,P); a(g.dyn_tok_types,P); a(g.prefill_vis_emb,P*H);
         a(g.prefill_idx_k_slots,P); a(g.prefill_c1_pos,P);
+        // Disjoint GPU-resident DSpark draft input buffers & multi-step AQL burst state
+        a(g.aql_draft_ids, 16 * DSPARK_BLOCK);
+        a(g.aql_draft_pos, 16 * DSPARK_BLOCK);
+        a(g.aql_draft_loc, 16 * DSPARK_BLOCK);
+        z(g.aql_engram_hist, DSV41_AQL_MAX_BATCH * 4);
+        z(g.aql_burst_step_idx, 4);
+        z(g.aql_burst_acc_counts, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH);
+        z(g.aql_burst_acc_tokens, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W);
+        z(g.aql_burst_anchor_pos, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH);
+        if (engram_hasher_.enabled()) {
+            const auto& tm = engram_hasher_.token_map();
+            const auto& ml = engram_hasher_.multipliers_flat();
+            const auto& pr = engram_hasher_.primes_flat();
+            const auto& of = engram_hasher_.offsets_flat();
+            a(g.eng_token_map_dev, tm.size());
+            a(g.eng_mult_dev, ml.size());
+            a(g.eng_primes_dev, pr.size());
+            a(g.eng_offsets_dev, of.size());
+            check(hipMemcpyAsync(g.eng_token_map_dev, tm.data(), tm.size() * sizeof(int32_t), hipMemcpyHostToDevice, st), "upload engram token map");
+            check(hipMemcpyAsync(g.eng_mult_dev, ml.data(), ml.size() * sizeof(int64_t), hipMemcpyHostToDevice, st), "upload engram multipliers");
+            check(hipMemcpyAsync(g.eng_primes_dev, pr.data(), pr.size() * sizeof(int64_t), hipMemcpyHostToDevice, st), "upload engram primes");
+            check(hipMemcpyAsync(g.eng_offsets_dev, of.data(), of.size() * sizeof(int64_t), hipMemcpyHostToDevice, st), "upload engram offsets");
+        }
         a(g.lt_rows,M); a(g.lt_bitmasks,M*((vocab_size_+31)/32));
         a(g.lt_pen_ids,M*vocab_size_); a(g.lt_pen_cnts,M*vocab_size_);
         a(g.lt_bias_ids,M*vocab_size_); a(g.lt_bias_vals,M*vocab_size_);
@@ -937,9 +965,9 @@ Json DeepSeekV41ModelPackage::runtime_info() const {
     j["kv_page_stride"] = KV_PAGE_STRIDE;
     j["kv_dtype"] = "KVLayout.V4";
     j["dspark_enabled"] = dspark_enabled_;
-    j["hip_graphs_enabled"] = enable_hip_graphs_;
+    j["aql_enabled"] = aql_enabled_;
+    j["hip_graphs_enabled"] = false;
     j["vision_enabled"] = vision_gpu_.enabled();
-    j["engram_loaded"] = engram_loaded_;
     bool zero_copy = engram_loaded_;
     for (size_t i = 0; i < engram_cfg_.layer_ids.size() && i < std::size(engram_tables_); ++i)
         zero_copy = zero_copy && engram_tables_[i].use_gpu_zerocopy;
@@ -948,19 +976,20 @@ Json DeepSeekV41ModelPackage::runtime_info() const {
 }
 
 void DeepSeekV41ModelPackage::free_all_gpu_and_host() {
+    if (inflight_.active && aql_enabled_ && dsv_rt_.aql_wait) {
+        (void)dsv_rt_.aql_wait();
+        inflight_.active = false;
+    }
     if (gpu_rt_.devices_initialized()) {
         for (int r = 0; r < tp_size_; ++r) {
             (void)hipSetDevice(r);
             (void)hipDeviceSynchronize();
         }
+        destroy_all_aql_progs();
+        dsv_rt_.shutdown_aql();
+        aql_enabled_ = false;
         for (int r = 0; r < tp_size_; ++r) {
             (void)hipSetDevice(r);
-            for (auto* cache : {&target_graphs_, &draft_graphs_, &fused_spec_graphs_}) {
-                for (auto& [_, graph] : *cache) {
-                    if (graph.execs[r]) (void)hipGraphExecDestroy(graph.execs[r]);
-                    if (graph.graphs[r]) (void)hipGraphDestroy(graph.graphs[r]);
-                }
-            }
             if (dsv_rt_.initialized() && pinned_guard_) dsv_rt_.set_guard_record(nullptr);
             for (auto& table : engram_tables_) {
                 auto& sh = table.shards[r];
@@ -974,9 +1003,6 @@ void DeepSeekV41ModelPackage::free_all_gpu_and_host() {
             if (gpus_[r].ar_done_ev) { (void)hipEventDestroy(gpus_[r].ar_done_ev); gpus_[r].ar_done_ev = nullptr; }
         }
     }
-    target_graphs_.clear();
-    draft_graphs_.clear();
-    fused_spec_graphs_.clear();
     persistent_engram_sfs_.clear();
     if (pinned_guard_) (void)hipHostFree(pinned_guard_);
     pinned_guard_ = nullptr;

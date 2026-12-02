@@ -111,16 +111,16 @@ public:
         c.ep_size = 1;
         c.max_spec_block = dspark_enabled_ ? DSPARK_VERIFY_W : 1;
         c.max_batch_size = MAX_BATCH;
-        c.max_spec_burst_steps = 1;
+        c.max_spec_burst_steps = (dspark_enabled_ && tp_size_ == 4) ? DSV41_AQL_MAX_BURST_STEPS : 1;
         c.spec_width_buckets = dspark_enabled_ ? std::vector<int>{DSPARK_VERIFY_W} : std::vector<int>{};
         c.spatial_dual_queue = false;
         c.piggyback_mixed_batch = false;
         c.elastic_ragged_spec = false;
         c.expert_affinity_weaving = false;
-        c.gpu_resident_burst = false;
+        c.gpu_resident_burst = (dspark_enabled_ && tp_size_ == 4);
         c.dp_ep_gpu_resident = false;
         c.targeted_verify_head = true;
-        c.graph_enabled = enable_hip_graphs_;
+        c.graph_enabled = false;
         return c;
     }
 
@@ -173,9 +173,20 @@ public:
     std::unordered_map<std::string, StepOutput> spec_decode_batch(
         const std::vector<GenerationRequest*>& reqs) override;
 
+    std::unordered_map<std::string, StepOutput> spec_decode_batch_burst(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps) override;
+
+    bool supports_gpu_resident_batch(const std::vector<GenerationRequest*>& reqs) const override;
+    bool spec_decode_batch_launch_async(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps,
+        const ElasticSpecPlan* elastic_plan = nullptr,
+        ExecutionLane lane = ExecutionLane::FullChip) override;
+    bool spec_decode_batch_continue_async(int burst_steps) override;
+    std::unordered_map<std::string, StepOutput> spec_decode_batch_collect_async() override;
+    bool has_inflight_batch() const override { return inflight_.active; }
+
     StepOutput spec_decode_step(
         GenerationRequest& req, int burst_steps = 1, ExecutionLane lane = ExecutionLane::FullChip) override;
-
     void on_request_finished(GenerationRequest& req) override;
     Json runtime_info() const override;
 
@@ -529,6 +540,20 @@ private:
         uint16_t* prefill_vis_emb = nullptr;     // [4096, 5120] BF16 temporary aligned image buffer
         int32_t* prefill_idx_k_slots = nullptr;  // [MAX_PREFILL_CHUNK]
         int32_t* prefill_c1_pos = nullptr;       // [MAX_PREFILL_CHUNK]
+        // Disjoint GPU-resident DSpark draft input buffers (eliminates D2D copies in AQL path!)
+        int32_t* aql_draft_ids = nullptr;        // [16 * 5]
+        int32_t* aql_draft_pos = nullptr;        // [16 * 5]
+        int32_t* aql_draft_loc = nullptr;        // [16 * 5]
+        // GPU-resident Engram hash tables & multi-step AQL burst state
+        int32_t* eng_token_map_dev = nullptr;    // [vocab_size]
+        int64_t* eng_mult_dev = nullptr;         // [2 * 4]
+        int64_t* eng_primes_dev = nullptr;       // [2 * 24]
+        int64_t* eng_offsets_dev = nullptr;      // [2 * 24]
+        int32_t* aql_engram_hist = nullptr;      // [DSV41_AQL_MAX_BATCH * 4]
+        int32_t* aql_burst_step_idx = nullptr;   // [1]
+        int32_t* aql_burst_acc_counts = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH]
+        int32_t* aql_burst_acc_tokens = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W]
+        int32_t* aql_burst_anchor_pos = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH]
     };
 
     // Host zero-copy Engram table (2 layers: L1 & L14, pinned host memory with HIP device pointer!)
@@ -555,18 +580,14 @@ private:
     std::vector<std::unique_ptr<SafetensorsFile>> persistent_engram_sfs_;
     void host_engram_gather_upload(int eng_idx, int M, const int64_t* h_hashes, hipStream_t streams[kMaxGpus]);
 
-    // 4-GPU HIP Graphs for decode, target verify (M=B*6), and 3-stage DSpark draft (M=B*5)!
-    struct MultiGpuGraph {
-        bool captured = false;
-        hipGraph_t graphs[kMaxGpus]{};
-        hipGraphExec_t execs[kMaxGpus]{};
-    };
-    std::unordered_map<int64_t, MultiGpuGraph> target_graphs_;
-    std::unordered_map<int64_t, MultiGpuGraph> draft_graphs_;
-    std::unordered_map<int64_t, MultiGpuGraph> fused_spec_graphs_;
-    bool enable_hip_graphs_ = true;
+    // Zero-Graph 4-GPU HSA/AQL Compiled Program Caches (zero hipGraphCreate / hipGraphLaunch!)
+    // Programs are compiled directly to HBM3e kernarg slabs + AqlOpDesc arrays in <0.2 ms.
+    std::unordered_map<int64_t, int> aql_target_progs_;
+    std::unordered_map<int64_t, int> aql_draft_progs_;
+    std::unordered_map<int64_t, int> aql_fused_spec_progs_;  // single-step & multi-step burst!
+    bool aql_enabled_ = false;
 
-    // Pinned host staging buffer for zero-overhead H2D/D2H on verify/draft steps
+    // Pinned host staging buffer for zero-overhead H2D/D2H on verify/draft/burst steps
     struct PinnedStepStaging {
         int32_t ids[MAX_VERIFY_ROWS];
         int32_t pos[MAX_VERIFY_ROWS];
@@ -574,19 +595,44 @@ private:
         int32_t req[MAX_VERIFY_ROWS];
         int32_t c2_loc[MAX_VERIFY_ROWS];
         int64_t tv_cand[MAX_VERIFY_ROWS];
-        int64_t eng_h0[MAX_VERIFY_ROWS * ENGRAM_HASH_COLS];
-        int64_t eng_h1[MAX_VERIFY_ROWS * ENGRAM_HASH_COLS];
+        int32_t engram_hist[DSV41_AQL_MAX_BATCH * 4];
+        int32_t burst_step_zero;
+        int32_t burst_acc_counts[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH];
+        int32_t burst_acc_tokens[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W];
+        int32_t burst_anchor_pos[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH];
         int64_t argmax_out[MAX_VERIFY_ROWS];
         int64_t draft_out[16 * 8];
     };
     PinnedStepStaging* pinned_step_ = nullptr;
 
-    void emit_decode_verify_graph_body(
-        int r, int M, int W, int lmax_c2, int lmax_c1, bool has_extra,
+    // In-flight state for 1-step-ahead async AQL shadow streaming (CPU SSE overlaps GPU execution!)
+    struct InflightAqlBatch {
+        bool active = false;
+        int prog_id = -1;
+        int B = 0;
+        int burst_steps = 0;
+        int c1_bucket = 0;
+        int c2_bucket = 0;
+        std::vector<GenerationRequest*> reqs;
+        std::vector<int> start_pos;
+        std::chrono::steady_clock::time_point t0{};
+    };
+    InflightAqlBatch inflight_;
+
+    // Zero-graph HSA/AQL program builders (compile once per bucket into HBM3e, 0 HIP graphs)
+    int get_or_build_aql_target_prog(
+        int M, int W, int lmax_c2, int lmax_c1, bool has_extra,
         bool capture_dspark_feat, bool run_greedy_tv_head, bool run_sharded_accept,
-        bool use_targeted_cand = false);
-    void emit_dspark_draft_graph_body(int r, int B, bool has_sampled, bool store_logits);
-    void emit_fused_greedy_spec_graph_body(int r, int B, int W, int lmax_c2, int lmax_c1);
+        bool use_targeted_cand, bool gpu_engram_hash);
+    int get_or_build_aql_draft_prog(int B, bool has_sampled, bool store_logits, bool use_disjoint_draft_bufs);
+    int get_or_build_aql_fused_spec_prog(int B, int W, int lmax_c2, int lmax_c1, bool with_burst_advance);
+    bool can_run_aql_greedy_burst(const std::vector<GenerationRequest*>& reqs) const;
+    int clamp_aql_burst_steps(
+        const std::vector<GenerationRequest*>& reqs, int requested_steps, int& out_c1, int& out_c2) const;
+    bool launch_aql_greedy_burst_async(
+        const std::vector<GenerationRequest*>& reqs, int burst_steps, bool is_shadow_continue);
+    std::unordered_map<std::string, StepOutput> collect_aql_greedy_burst();
+    void destroy_all_aql_progs();
     struct ReqRuntimeState {
         int slot_id = -1;                        // row in req_to_token & c2_state_pool [0..MAX_BATCH-1]
         int32_t engram_hist[3] = {2, 2, 2};      // oldest-first 3 predecessor tokens

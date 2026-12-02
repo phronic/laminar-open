@@ -30,10 +30,14 @@ DSV41_HIPFLAGS := -O3 -shared -fPIC -std=c++17 --offload-arch=$(ARCH) \
 DSV41_ATTN_KERNELS := aux_fused compress_index markov_draft sparse_attn tv_w8a16 xgpu_o_mhc
 DSV41_MOE_KERNELS  := fp8_block32 mxfp4_moe
 DSV41_TP8_KERNELS  := aux_fused markov_draft tv_w8a16 fp8_block32
+DSV41_AQL_ELFS     := aux_fused compress_index fp8_block32 mxfp4_moe sparse_attn tv_w8a16 markov_draft aql_switch
 
 DSV41_KERNEL_SOS := \
     $(patsubst %,$(DSV41_KOUT)/libdsv41_%.so,$(DSV41_ATTN_KERNELS) $(DSV41_MOE_KERNELS)) \
-    $(patsubst %,$(DSV41_KOUT)/libdsv41_%_tp8.so,$(DSV41_TP8_KERNELS))
+    $(patsubst %,$(DSV41_KOUT)/libdsv41_%_tp8.so,$(DSV41_TP8_KERNELS)) \
+    $(DSV41_KOUT)/libdsv41_aql_switch.so
+DSV41_KERNEL_ELFS := \
+    $(patsubst %,$(DSV41_KOUT)/dsv41_%.elf,$(DSV41_AQL_ELFS))
 
 DSV41_HDR_DEPS := \
     $(DSV41_KSRC)/attention/megakernel_model_spec.cuh \
@@ -43,13 +47,12 @@ DSV41_HDR_DEPS := \
     $(DSV41_KSRC)/attention/megakernel_tile_guard.cuh
 
 MODEL_PLUGINS        += $(DSV41_PLUGIN) $(DSV41_MANIFEST)
-MODEL_KERNEL_TARGETS += $(DSV41_KERNEL_SOS)
+MODEL_KERNEL_TARGETS += $(DSV41_KERNEL_SOS) $(DSV41_KERNEL_ELFS)
 MODEL_DEPS           += $(DSV41_CPP_OBJS:.o=.d)
 
 .PHONY: model-deepseek_v41 model-deepseek_v41-kernels
-model-deepseek_v41-kernels: $(DSV41_KERNEL_SOS)
-model-deepseek_v41: $(DSV41_PLUGIN) $(DSV41_MANIFEST) $(DSV41_KERNEL_SOS)
-
+model-deepseek_v41-kernels: $(DSV41_KERNEL_SOS) $(DSV41_KERNEL_ELFS)
+model-deepseek_v41: $(DSV41_PLUGIN) $(DSV41_MANIFEST) $(DSV41_KERNEL_SOS) $(DSV41_KERNEL_ELFS)
 $(DSV41_KOUT):
 	mkdir -p $@
 
@@ -102,3 +105,13 @@ $(DSV41_KOUT)/libdsv41_tv_w8a16_tp8.so: $(DSV41_KSRC)/attention/dsv41_tv_w8a16.h
 
 $(DSV41_KOUT)/libdsv41_fp8_block32_tp8.so: $(DSV41_KSRC)/moe/dsv41_fp8_block32.hip $(DSV41_HDR_DEPS) | $(DSV41_KOUT)
 	$(HIPCC) $(DSV41_HIPFLAGS) -DFURNACE_TILE_TP=8 -I$(DSV41_KSRC)/attention $< -o $@
+
+# Zero-Graph 4-GPU HSA/AQL packet engine & GPU-resident glue kernels
+$(DSV41_KOUT)/libdsv41_aql_switch.so: $(DSV41_KSRC)/aql_dsv41_4gpu.hip include/laminar/models/deepseek_v41/dsv41_aql_runtime.hpp | $(DSV41_KOUT)
+	$(HIPCC) $(DSV41_HIPFLAGS) -Iinclude -I/opt/rocm/include $< -o $@ -lhsa-runtime64
+
+# Extract raw AMDGPU HSACO .elf code objects for direct HSA AQL loading
+$(DSV41_KOUT)/dsv41_%.elf: $(DSV41_KOUT)/libdsv41_%.so
+	$(OBJCOPY) --dump-section=.hip_fatbin=$@.fb $<
+	$(BUNDLER) --type=o --targets=hipv4-amdgcn-amd-amdhsa--$(ARCH) --input=$@.fb --output=$@ --unbundle
+	rm -f $@.fb

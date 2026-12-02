@@ -4967,12 +4967,94 @@ void test_deepseek_v41_components() {
     // Only construct the registered package. Neither model weights nor device allocations are needed.
     const auto pkg = arch.registration->create(LaminarConfig{}, hf);
     assert(dynamic_cast<DeepSeekV41ModelPackage*>(pkg.get()) != nullptr);
+    const auto caps = pkg->capabilities();
+    assert(!caps.graph_enabled);
+    assert(caps.gpu_resident_burst && caps.max_spec_burst_steps == DSV41_AQL_MAX_BURST_STEPS);
     validate_model_package_contract(*pkg, 4);
     validate_model_package_contract(*pkg, 8);
     DeepSeekV41Runtime rt;
     rt.init("build/kernels", 4);
     assert(rt.initialized() && rt.tp_size() == 4);
-    std::printf("  [PASS] test_deepseek_v41_components (frontend, DSML, grammar, Engram, TP4/TP8, HIP kernel ABI)\n");
+    // Verify zero-graph 4-GPU HSA/AQL ELF loading & GPU-resident Engram hash parity against CPU reference!
+    int ngpu = 0;
+    if (hipGetDeviceCount(&ngpu) == hipSuccess && ngpu >= 4) {
+        assert(rt.init_aql("build/kernels", nullptr));
+        assert(rt.aql_initialized());
+        const fs::path tok_path = fs::path(dsv41_checkpoint) / "tokenizer.json";
+        if (fs::is_regular_file(tok_path)) {
+            BpeTokenizer tok;
+            tok.load_from_file(tok_path.string());
+            Dsv41EngramConfig ecfg;
+            Dsv41EngramHasher hasher;
+            hasher.init(tok, ecfg);
+            const int B = 2, W = 6, M = B * W;
+            std::vector<int32_t> h_ids = {100, 200, 300, 400, 500, 600,  700, 800, 900, 1000, 1100, 1200};
+            std::vector<int32_t> h_pos = {0,   1,   2,   3,   4,   5,    10,  11,  12,  13,   14,   15};
+            std::vector<int32_t> h_hist = {2, 2, 2, 0,  42, 43, 44, 0};
+            std::vector<int64_t> ref_h0(M * 24), ref_h1(M * 24);
+            for (int b = 0; b < B; ++b) {
+                int32_t hist[3] = {h_hist[b * 4 + 0], h_hist[b * 4 + 1], h_hist[b * 4 + 2]};
+                for (int j = 0; j < W; ++j) {
+                    int row = b * W + j;
+                    int64_t tmp[48];
+                    hasher.hash_single(h_ids[row], h_pos[row], hist, tmp);
+                    std::copy_n(tmp, 24, ref_h0.data() + row * 24);
+                    std::copy_n(tmp + 24, 24, ref_h1.data() + row * 24);
+                    hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = h_ids[row];
+                }
+            }
+            const auto& tm = hasher.token_map();
+            const auto& ml = hasher.multipliers_flat();
+            const auto& pr = hasher.primes_flat();
+            const auto& of = hasher.offsets_flat();
+            int pid = rt.aql_prog_create();
+            assert(pid > 0);
+            int32_t *d_ids[4]{}, *d_pos[4]{}, *d_hist[4]{}, *d_tm[4]{};
+            int64_t *d_ml[4]{}, *d_pr[4]{}, *d_of[4]{}, *d_h0[4]{}, *d_h1[4]{};
+            for (int r = 0; r < 4; ++r) {
+                assert(hipSetDevice(r) == hipSuccess);
+                assert(hipMalloc(&d_ids[r], M * sizeof(int32_t)) == hipSuccess);
+                assert(hipMalloc(&d_pos[r], M * sizeof(int32_t)) == hipSuccess);
+                assert(hipMalloc(&d_hist[r], B * 4 * sizeof(int32_t)) == hipSuccess);
+                assert(hipMalloc(&d_tm[r], tm.size() * sizeof(int32_t)) == hipSuccess);
+                assert(hipMalloc(&d_ml[r], ml.size() * sizeof(int64_t)) == hipSuccess);
+                assert(hipMalloc(&d_pr[r], pr.size() * sizeof(int64_t)) == hipSuccess);
+                assert(hipMalloc(&d_of[r], of.size() * sizeof(int64_t)) == hipSuccess);
+                assert(hipMalloc(&d_h0[r], M * 24 * sizeof(int64_t)) == hipSuccess);
+                assert(hipMalloc(&d_h1[r], M * 24 * sizeof(int64_t)) == hipSuccess);
+                assert(hipMemcpy(d_ids[r], h_ids.data(), M * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess);
+                assert(hipMemcpy(d_pos[r], h_pos.data(), M * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess);
+                assert(hipMemcpy(d_hist[r], h_hist.data(), B * 4 * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess);
+                assert(hipMemcpy(d_tm[r], tm.data(), tm.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess);
+                assert(hipMemcpy(d_ml[r], ml.data(), ml.size() * sizeof(int64_t), hipMemcpyHostToDevice) == hipSuccess);
+                assert(hipMemcpy(d_pr[r], pr.data(), pr.size() * sizeof(int64_t), hipMemcpyHostToDevice) == hipSuccess);
+                assert(hipMemcpy(d_of[r], of.data(), of.size() * sizeof(int64_t), hipMemcpyHostToDevice) == hipSuccess);
+                Dsv41GlueComputeEngramHashesArgs eh{
+                    d_ids[r], d_pos[r], d_hist[r], d_tm[r], d_ml[r], d_pr[r], d_of[r],
+                    d_h0[r], d_h1[r], B, W, static_cast<int>(tm.size()),
+                    ecfg.pad_token_id, hasher.compressed_pad_id(), ecfg.image_token_id};
+                assert(rt.aql_prog_add_op(pid, r, DK_GLUE_COMPUTE_ENGRAM_HASHES, &eh, sizeof(eh),
+                                          1, 1, 1, 64, 1, DSV41_FENCE_SYSTEM, DSV41_FENCE_SYSTEM) == 0);
+            }
+            assert(rt.aql_prog_finalize(pid) == 0);
+            assert(rt.aql_prog_run(pid, 1, nullptr) == 0);
+            std::vector<int64_t> got_h0(M * 24), got_h1(M * 24);
+            assert(hipSetDevice(0) == hipSuccess);
+            assert(hipMemcpy(got_h0.data(), d_h0[0], M * 24 * sizeof(int64_t), hipMemcpyDeviceToHost) == hipSuccess);
+            assert(hipMemcpy(got_h1.data(), d_h1[0], M * 24 * sizeof(int64_t), hipMemcpyDeviceToHost) == hipSuccess);
+            assert(got_h0 == ref_h0 && got_h1 == ref_h1);
+            rt.aql_prog_destroy(pid);
+            for (int r = 0; r < 4; ++r) {
+                (void)hipSetDevice(r);
+                (void)hipFree(d_ids[r]); (void)hipFree(d_pos[r]); (void)hipFree(d_hist[r]);
+                (void)hipFree(d_tm[r]); (void)hipFree(d_ml[r]); (void)hipFree(d_pr[r]);
+                (void)hipFree(d_of[r]); (void)hipFree(d_h0[r]); (void)hipFree(d_h1[r]);
+            }
+            (void)hipSetDevice(0);
+        }
+        rt.shutdown_aql();
+    }
+    std::printf("  [PASS] test_deepseek_v41_components (frontend, DSML, grammar, Engram GPU-AQL parity, TP4/TP8, zero-graph HSA/AQL)\n");
 }
 
 }  // namespace

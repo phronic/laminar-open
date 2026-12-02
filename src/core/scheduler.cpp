@@ -382,8 +382,8 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
         kv_.wait_allocation_ready(st.cache_alloc);
         st.cache_restore_pending = false;
     }
+    model_.on_request_finished(req);
     if (reason != FinishReason::Aborted && req.multimodal.empty() && !req.disable_prefix_cache) {
-        model_.on_request_finished(req);
         std::vector<int32_t> committed = req.prompt_token_ids;
         committed.insert(committed.end(), req.output_token_ids.begin(), req.output_token_ids.end());
         kv_.release_request(rid, &committed, true, req.cache_salt);
