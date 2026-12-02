@@ -1,0 +1,205 @@
+# Laminar
+
+**Bare-metal, zero-Python, GPU-resident LLM inference for AMD Instinct.**
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](https://isocpp.org/)
+[![ROCm / HIP](https://img.shields.io/badge/ROCm-HIP_%2F_HSA_AQL-ED1C24.svg)](https://rocm.docs.amd.com/)
+[![Models](https://img.shields.io/badge/Models-MiMo--V2.6_%7C_DeepSeek--V4.1-6B4FBB.svg)](#supported-models)
+
+> **Stop burning half your step time in Python, PyTorch, ZMQ, and RCCL.**  
+> Laminar is a single-process C++20/HIP/HSA inference engine that drives AMD MI300/MI325X hardware directly — hardware AQL packet queues, CU-masked spatial dual-queue concurrency, live TP ↔ DP+EP topology hot-switching, zero-D2H GPU sampling, and direct xGMI peer-to-peer megakernels — exposed through a drop-in OpenAI-compatible HTTP/SSE server.
+
+---
+
+## Headline Performance (Measured on 4x AMD Instinct MI325X)
+
+### MiMo-V2.6-Flash (FP8 / MXFP4 MoE + 5-Layer DFlash Speculative Decoding)
+
+| Workload | Execution Mode | Step Latency | Aggregate Throughput |
+| :--- | :--- | ---: | ---: |
+| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16–3.92 ms/step** | **1,575–1,910 tok/s** |
+| Low-batch `B=4` | TP4 Persistent Megakernel (`W=4` Pareto) | **5.61 ms/step** | **1,995 tok/s** |
+| Mid-batch `B=8` | TP4 Persistent Megakernel | **8.91 ms/step** | **2,696 tok/s** |
+| Mid-batch `B=16` | TP4 Persistent Megakernel | **11.22 ms/step** | **4,220 tok/s** |
+| Mixed Fast + Penalty `B=96` | Anti-Poisoning Partitioning + DP4+EP4 | — | **4,558 tok/s** (96/96, 0 stalls) |
+| High-batch `B=256` | Live Hot-Switched DP4+EP4 Mega-Graph | **28.37 ms/step** | **22,532 tok/s** |
+
+*Auto-sized KV pool: ~2.13M tokens on 4x MI325X / ~2.54M tokens on 8x MI325X (up to 512 concurrent sequences on TP8/DP8+EP8).*
+
+### DeepSeek-V4.1-Flash (40L Sparse Attn + MXFP4 MoE + Engram + 3-Stage DSpark)
+
+| Workload | Execution Mode | Step Latency | Effective TPOT | Throughput |
+| :--- | :--- | ---: | ---: | ---: |
+| Solo `B=1` (1K code/long) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.97–5.00 ms/step** | **1.36–1.49 ms/tok** | **672–738 tok/s** |
+| Solo `B=1` (`<=512` ctx) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.78–4.89 ms/step** | **1.88 ms/tok** | **531 tok/s** |
+| Batched `B=4` | Unified 1-Graph 4-GPU HIP Graph | **4.92 ms/step** | **2.75 ms/tok** | **1,330 tok/s** agg |
+| Batched `B=8` | Unified 1-Graph 4-GPU HIP Graph | **4.82 ms/step** | **3.98 ms/tok** | **1,803 tok/s** agg |
+| Cold Prefill (`3.5K–7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | — | — | **14.8K tok/s** (~66K tok/s MoE) |
+
+---
+
+## Why "Laminar"? Smoothness Under Load
+
+Most LLM servers look fast in an empty benchmark and turn turbulent the moment real production traffic arrives: one 64K prompt freezes every streaming user for 20 seconds; one user with `json_schema` or `frequency_penalty` tanks batch throughput by 5x; crossing from 16 to 128 users hits a wall because your parallelism topology was hardcoded at launch.
+
+Laminar is engineered from the metal up for **flat, predictable, laminar token flow under chaotic mixed load**:
+
+- **Hardware CU-Mask Spatial Dual-Queue + Phase Gating**: At startup, Laminar auto-profiles your XCC/AID topology (`laminar_hw_autoprofile`) and carves each GPU with native AMD HSA CU masks (`SpatialExpress` for decode, `SpatialBulk` for chunked prefill) plus GPU-side phase gates (`decode_gate_set`). Long prefills and interactive decodes execute **physically concurrently on disjoint CUs of the same GPUs**, cutting worst-case mixed-context decode freezes from **18–28 s down to 0.3–0.4 s** (0 freezes under 128K shock and prefill storms).
+- **Zero-CPU Multi-Step GPU Execution**: On MiMo-V2, Laminar emits raw HSA AQL packets directly into hardware queues (2 packets/SWA layer, 3/Full layer) and runs multi-step speculative verify → accept → KV update → draft bursts completely on-GPU with zero host loop. On DeepSeek-V4.1, Target Verify + GPU greedy accept bridge + Commit-KV + 3-stage DSpark Draft + Markov Head run in **one single 4-GPU HIP graph** with one host sync.
+- **Live Dual-Topology TP ↔ DP+EP Hot-Switch**: Never choose between solo latency and batch throughput at deployment time. One live Laminar server runs TP4/TP8 at low concurrency for sub-5 ms steps and seamlessly hot-switches per-batch to DP4+EP4 / DP8+EP8 at high concurrency (`--dp-ep-min-bs`, default `65`) using P2P KV watermarks and online **MoE Expert-Affinity Weaving**.
+- **Anti-Poisoning Decode Partitioning**: One request with XGrammar structured outputs, penalties, `logit_bias`, `min_tokens`, or `logprobs` is automatically isolated from fast GPU-resident batches and interleaved fairly without starving — sustaining **96/96 mixed fast + penalty concurrency at 4,558 tok/s**.
+- **Zero-D2H Sharded GPU Logit Transforms**: Applies penalties, `logit_bias`, `min_tokens` suppression, XGrammar bitmasks, and exact full-vocab LSE directly on sharded logits in VRAM — eliminating 300 MB FP32 PCIe downloads (**5.3x faster `logprobs`**, **7.1x faster penalties**, **1.55x faster unique JSON schemas**).
+- **100 Hz Coalesced SSE Streaming**: Adaptive delta coalescing delivers crisp, jitter-free token streams (`<=100 events/s` ceiling, `0 events/s` idle, immediate first token and immediate flush on finish) with proper multi-token stop-string holdback so partial stop prefixes never leak.
+
+---
+
+## Laminar vs. vLLM vs. SGLang
+
+| Dimension | **Laminar** | **SGLang** | **vLLM** |
+| :--- | :--- | :--- | :--- |
+| **Runtime Stack** | Single-process **C++20 + HIP + HSA** (zero Python, zero PyTorch, zero GIL, zero ZMQ IPC) | Multi-process Python + PyTorch + ZMQ + RCCL/NCCL | Multi-process Python + PyTorch + Ray/MP + RCCL/NCCL |
+| **Host Dispatch Tax** | **Near-zero**: GPU-resident HSA AQL packet bursts & unified single-graph speculative steps | Per-step Python scheduler + PyTorch/graph dispatch loop | Per-step Python scheduler + PyTorch/graph dispatch loop |
+| **Prefill / Decode Isolation on Same GPUs** | **Hardware CU-mask Spatial Dual-Queue** + GPU phase gating + layer-sliced prefill + piggyback | Time-sliced chunked prefill (or separate-GPU P/D disaggregation) | Time-sliced chunked prefill (or separate-GPU P/D disaggregation) |
+| **TP ↔ DP+EP Parallelism** | **Live per-batch hot-switch** in one server + online Expert-Affinity Weaving | Static at server launch | Static at server launch |
+| **Collectives** | Raw xGMI P2P push/reduce-scatter/all-gather kernels (1-launch, 0 RCCL launch overhead) | RCCL + custom all-reduce | RCCL + custom all-reduce |
+| **Logit Transforms & Sampling** | **Zero-D2H sharded GPU** penalties/bias/XGrammar/exact-LSE + anti-poisoning batch isolation | Full-vocab gather / Python-side processors | Full-vocab gather / Python-side processors |
+| **Weight Startup** | Pre-packed 4 KiB-aligned `.lam` O_DIRECT arenas + zero-copy pinned Engram tables | Safetensors load + Python online repacking | Safetensors load + Python online repacking |
+| **Monitoring Drop-In** | Native `/metrics` exposing **48+ SGLang-compatible `sglang:*`** + `laminar_*` Prometheus metrics | Native `sglang:*` Prometheus metrics | Native `vllm:*` Prometheus metrics |
+| **Best Fit** | **Maximum speed & tail-latency smoothness** for flagship MoE/multimodal models on AMD Instinct | Broad PyTorch model support + structured workflows | Broadest HF model zoo, LoRA, multi-node clusters |
+
+*Honest tradeoff:* vLLM and SGLang win on model-zoo breadth (hundreds of HuggingFace architectures out of the box, LoRA hot-swapping, multi-node clusters). Laminar is built for operators running flagship models on AMD Instinct who want every last drop of HBM3e bandwidth, xGMI throughput, and silky-smooth P99 latency under real concurrent load.
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Linux x86_64 with **4x or 8x AMD Instinct MI300X / MI325X** (`gfx942`) and **ROCm 6.x / 7.x** (`/opt/rocm`)
+- `g++` with C++20 support, `hipcc`, `rocblas`, `hipblaslt`, `hsa-runtime64`
+- System libraries: `libpng`, `libjpeg`, `zlib`, `ffmpeg` (`libavformat`, `libavcodec`, `libavutil`, `libswresample`, `libswscale`), `libicu`, `curl`
+- Optional (recommended for structured outputs): **XGrammar** C++ shared library (auto-detected by `Makefile` or passed via `XGRAMMAR_DIR=... TVM_FFI_DIR=...`)
+
+### Build & Test
+
+```bash
+git clone https://github.com/phronic/laminar-open.git
+cd laminar-open
+
+# Build core engine + all model plugins & HIP kernels
+make -j$(nproc)
+
+# Run the full 25-suite C++20 + GPU test harness
+ROCR_VISIBLE_DEVICES=0,1,2,3 make test
+
+# Inspect discovered model plugins and built-in parsers
+./build/laminar models
+./build/laminar parsers
+```
+
+### Serve a Model
+
+Laminar accepts **local directories** or **HuggingFace Hub repo IDs** directly (`org/repo[@rev]`, `hf://org/repo`) with native zero-Python parallel downloading compatible with `$HF_HUB_CACHE`:
+
+```bash
+# DeepSeek-V4.1-Flash on 4x MI325X (TP4, unified 3-stage DSpark + Vision + Engram)
+ROCR_VISIBLE_DEVICES=0,1,2,3 ./build/laminar serve \
+  --model-path /path/to/DeepSeek-V4.1-Flash \
+  --tp-size 4 --host 0.0.0.0 --port 8080 \
+  --max-seq-len 65536 --kv-pool-tokens 0
+
+# MiMo-V2.6-Flash on 4x or 8x MI325X (TP4/TP8 + live DP+EP hot-switch + HSA/AQL + Spatial Dual-Queue)
+ROCR_VISIBLE_DEVICES=0,1,2,3 ./build/laminar serve \
+  --model-path /path/to/MiMo-V2.6-Flash \
+  --draft-model-path /path/to/MiMo-V2.6-DFlash \
+  --tp-size 4 --host 0.0.0.0 --port 8080 \
+  --kv-cache-dtype fp8 --kv-pool-tokens 0 --max-num-seqs 256
+```
+
+### Optional: Pre-Pack Direct-DMA `.lam` Weight Cache (Instant Restarts)
+
+```bash
+./build/laminar pack \
+  --model-path /path/to/MiMo-V2.6-Flash \
+  --draft-model-path /path/to/MiMo-V2.6-DFlash \
+  --tp-size 4 --lam-cache-dir /fast-nvme/lam-cache
+
+# Subsequent launches stream pre-repacked arenas straight into VRAM via O_DIRECT
+./build/laminar serve ... --lam-cache-dir /fast-nvme/lam-cache
+```
+
+### Query via OpenAI SDK or `curl`
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "DeepSeek-V4.1-Flash",
+    "messages": [{"role": "user", "content": "Return JSON with key status=ok."}],
+    "temperature": 0.6,
+    "top_p": 0.9,
+    "seed": 42,
+    "logprobs": true,
+    "top_logprobs": 3,
+    "response_format": {"type": "json_object"},
+    "stream": true
+  }'
+```
+
+Works out-of-the-box with the official Python/TS `openai` SDKs by pointing `base_url="http://<host>:8080/v1"`.
+
+---
+
+## What's Supported
+
+### Supported Models
+
+| Model Package Plugin | HF Architectures | Parallelism | Highlights |
+| :--- | :--- | :--- | :--- |
+| `mimo_v2` (`liblaminar_model_mimo_v2.so`) | `MiMoV2ForCausalLM` | TP4, TP8, live DP4+EP4 & DP8+EP8 | Zero-CPU HSA/AQL packet switch, 5-layer DFlash (adaptive `K(B)`, Elastic-W), SWA-128 ring pool, FP8/BF16 KV, Spatial Dual-Queue, Vision + Video + Audio encoders, `.lam` cache |
+| `deepseek_v41` (`liblaminar_model_deepseek_v41.so`) | `DeepseekV41ForCausalLM`, `DeepSeekV41ForCausalLM`, `DeepseekV4ForCausalLM`, `DeepseekV4ForCausalLMDSpark` | TP4, TP8 | Unified 1-graph 3-stage DSpark + Markov rank-256 draft, MXFP4 MoE, dual-cache KVLayout.V4 sparse attention + RAD FP4 indexer, zero-copy pinned Engram tables, 32-layer ViT vision tower, DSML tool calling |
+
+### HTTP / OpenAI-Compatible API Endpoints
+
+- **Inference**: `POST /v1/chat/completions` (streaming & non-streaming, multimodal image/video/audio), `POST /v1/completions` (single & multi-prompt string or token-ID arrays, `echo`), `POST /v1/audio/transcriptions` (multipart Whisper-compatible)
+- **Tokenization**: `POST /tokenize`, `POST /v1/tokenize`, `POST /detokenize`, `POST /v1/detokenize`
+- **Operations & Control**: `GET /health`, `GET|POST /health_generate`, `GET /v1/models`, `GET /v1/models/{id}`, `GET /server_info`, `GET /v1/loads`, `POST /flush_cache`, `POST /abort_request`
+- **Observability**: `GET /metrics` (Prometheus exposition with `laminar_*` + 48+ SGLang-compatible `sglang:*` gauges/counters/histograms), `GET /v1/metrics.json`, live ANSI terminal flow telemetry (`--log-stats-interval`)
+- **Production Controls**: Bearer `--api-key`, `X-Request-Id`, HTTP 503 `--max-waiting-requests` backpressure with `Retry-After`, per-request `priority`, `timeout_ms` / `X-Request-Timeout-Ms`, `cache_salt` tenant KV isolation, `disable_prefix_cache`
+
+### Samplers, Structured Outputs & Parsers
+
+- **Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty` (prompt + output), `presence_penalty` & `frequency_penalty` (output-only, OpenAI/vLLM/SGLang semantics), `logit_bias`, `min_tokens` (masks both EOS and `stop_token_ids`), `max_tokens` / `max_completion_tokens` (defaults to remaining context), `n` (up to 64), deterministic `seed`, multi-token `stop` strings with zero-leak holdback, `include_stop_str_in_output`, `stop_token_ids`, `ignore_eos`, `skip_special_tokens`, exact `logprobs` & `top_logprobs` (`0..20`), `echo`, `continue_final_message`, `add_generation_prompt`, `enable_thinking`, `reasoning_effort`
+- **Structured Outputs (Native C++ XGrammar)**: `response_format` (`text`, `json_object`, `json_schema` with `$defs`/recursion/strict validation, `structural_tag`), `guided_json`, `guided_regex` / `regex`, `guided_choice`, `guided_grammar` / `ebnf`, `tool_choice` (`none`, `auto`, `required`, named function) with optional `<think>` prefix wrapping
+- **Built-in Streaming Parsers**:
+  - Reasoning: `think_tag`, `deepseek_r1`, `deepseek_v41`, `qwen3`, `none`
+  - Tool Calls: `mimo_xml`, `hermes`, `deepseek_v41_dsml`, `none`
+- **KV & State Caching**: GPU paged radix prefix tree + overlapped async Host L2 HiCache (`write_through`, `write_through_selective`, `write_back`) + decoupled SWA circular ring pools + recurrent/SWA state checkpointing
+
+---
+
+## Architecture
+
+Laminar strictly decouples the model-agnostic engine core from architecture-specific megakernels via a versioned C++ plugin ABI (`MODEL_PACKAGE_ABI_VERSION = 1`):
+
+```text
+build/
+├── laminar                              # Thin CLI binary (zero model deps)
+├── liblaminar_core.so                   # Scheduler, radix/HiCache KV, GPU sampler, XGrammar, BPE, media, HTTP/SSE, GpuRuntime
+├── kernels/                             # Shared xGMI / hardware autoprofiler kernels (.so + .elf)
+│   ├── mimo_v2/                         # Standalone MiMo-V2 HIP kernels + AQL switch + ASM FMHA .co
+│   └── deepseek_v41/                    # Standalone DeepSeek-V4.1 HIP megakernels (TP4 + TP8)
+└── models/                              # Lazy-loaded model package plugins (indexed via *.manifest.json)
+    ├── mimo_v2.manifest.json
+    ├── liblaminar_model_mimo_v2.so
+    ├── deepseek_v41.manifest.json
+    └── liblaminar_model_deepseek_v41.so
+```
+
+Adding a new architecture requires implementing `laminar::ModelPackage` (documented in `include/laminar/models/model_package.hpp`), exporting `LAMINAR_EXPORT_MODEL_PLUGIN(...)`, adding a `manifest.json` + `package.mk`, and passing the built-in `run_model_package_conformance_tests()` suite — with zero changes to core.
+
+---
+
+## License
+
+Laminar is open-source software licensed under the **[Apache License 2.0](LICENSE)**.
