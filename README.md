@@ -43,24 +43,46 @@
 | Batched `B=8` (prose / code) | Zero-Graph 4-GPU HSA/AQL + Shadow Streaming | **10.46–10.50 ms/step** | **1.92–3.65 ms/tok** | **2,189–4,172 tok/s** |
 | Cold Prefill (`3.5K–7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | **244–502 ms/req** | — | **14.8K tok/s** (~66K tok/s MoE) |
 
-### Mixed-Batch Sequence-Length Smoothness & Stuttering Under Load (4x MI325X)
+### Long-Context Scaling, NIAH Recall & Smoothness (8K → 126K on 4x MI325X)
 
-Real production batches almost never share identical context lengths, and long prompts arrive mid-stream while users are decoding. Below are live cold-cache measurements on **DeepSeek-V4.1 zero-graph AQL** using distinct multi-file C++20 prompts (`128` to `8,212` tokens, `512` output tokens, `--spec-burst-steps 4`, `--prefill-chunk-size 4096`) alongside **MiMo-V2.6** mixed-load bounds:
+Measured end-to-end on realistic multi-file C++20/HIP codebase archives (`--max-seq-len 131072 --kv-pool-tokens 0`, cold cache via `POST /flush_cache` before every prefill). Auto-sized KV pools hold **262,016 tokens** on DeepSeek-V4.1 (`KVLayout.V4`) and **2,306,048 tokens** on MiMo-V2.6 (`FP8` + decoupled SWA ring).
 
-| Scenario (Cold Cache, Realistic Multi-File Code Prompts) | Step Latency | Effective TPOT | Steady Agg. Throughput | SSE Gap `p50` | SSE Gap `p95` | SSE Gap `p99` | SSE Gap `max` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **DeepSeek-V4.1** Homogeneous `B=4` (`~532` tok each) | 8.63 ms | 2.40 ms | **1,666 tok/s** | 16.92 ms | 33.13 ms | 33.77 ms | **33.88 ms** |
-| **DeepSeek-V4.1** Mixed-Length `B=4` (`147 / 1K / 4K / 8K`, 56x skew) | 8.53 ms | 2.66 ms | **1,505 tok/s** (90.3%) | 17.26 ms | 26.54 ms | 34.83 ms | **35.31 ms** |
-| **DeepSeek-V4.1** Homogeneous `B=8` (`~532` tok each) | 12.16 ms | 3.75 ms | **2,131 tok/s** | 24.51 ms | 25.38 ms | 49.23 ms | **49.48 ms** |
-| **DeepSeek-V4.1** Mixed-Length `B=8` (`147..8,212` tok, 8 distinct lengths) | 12.62 ms | 3.96 ms | **2,020 tok/s** (94.8%) | 25.23 ms | 50.49 ms | 51.01 ms | **52.28 ms** |
-| **DeepSeek-V4.1** `B=4` Active Decoders Hit by Cold `4K` + `8K` Prefill Shocks | 14L slice | — | 4K TTFT `364 ms` / 8K `715 ms` | 16.72 ms | 107.08 ms | 116.56 ms | **147.24 ms** (`0` >150 ms) |
-| **DeepSeek-V4.1** Anti-Poisoning: Fast `B=4` During Penalty+Logprobs+XGrammar | partitioned | 2.96 ms | **1,255 tok/s** (fast lane) | 16.79 ms | 45.79 ms | 61.52 ms | **134.70 ms** |
-| **MiMo-V2.6** Mode 2 `B=1` Decode + Concurrent `18K` Cold Prefill | 4L slice | — | 4.1x lower ITL vs baseline | — | — | — | **15.2 ms** max ITL |
-| **MiMo-V2.6** High-Batch Mixed Arrivals + Backlog Prefill Storm | Piggyback + slice | — | 0 starvation | — | — | — | **0.3–0.4 s** (vs 18–28 s) |
+| Context Length | **DeepSeek-V4.1** NIAH | **DeepSeek-V4.1** Cold Prefill | **DeepSeek-V4.1** Decode (256t) / Max SSE Gap | **MiMo-V2.6** NIAH | **MiMo-V2.6** Cold Prefill | **MiMo-V2.6** Decode (256t) / Max SSE Gap |
+| :--- | :---: | ---: | ---: | :---: | ---: | ---: |
+| `8K` (`50%` depth) | **PASS** | `610 ms` (**13.5K** tok/s) | **631 tok/s** / `19.98 ms` | **PASS** | `159 ms` (**52.0K** tok/s) | **830 tok/s** / `14.73 ms` |
+| `16K` (`25%` depth) | **PASS** | `1,235 ms` (**13.3K** tok/s) | **627 tok/s** / `20.27 ms` | **PASS** | `305 ms` (**54.1K** tok/s) | **1,019 tok/s** / `15.44 ms` |
+| `32K` (`70%` depth) | **PASS** | `2,600 ms` (**12.6K** tok/s) | **652 tok/s** / `20.23 ms` | **PASS** | `634 ms` (**51.8K** tok/s) | **956 tok/s** / `16.03 ms` |
+| `64K` (`40%` depth) | **PASS** | `5,519 ms` (**11.9K** tok/s) | **654 tok/s** / `20.62 ms` | **PASS** | `1,425 ms` (**46.1K** tok/s) | **818 tok/s** / `16.82 ms` |
+| `96K` (`80%` depth) | **PASS** | `8,710 ms` (**11.3K** tok/s) | **645 tok/s** / `20.81 ms` | **PASS** | `2,364 ms` (**41.6K** tok/s) | **846 tok/s** / `16.94 ms` |
+| `126K` (`5–15%` depth) | **PASS** | `11,482 ms` (**11.0K** tok/s) | **602 tok/s** / `21.02 ms` | **PASS** | `3,230 ms` (**39.0K** tok/s) | **1,067 tok/s** / `16.99 ms` |
 
-*Reading the SSE gaps honestly:*
-- **Mixed-length decode has near-zero stutter**: mixing `147`-token and `8,212`-token sequences in the same batch adds only `+0.46 ms/step` at `B=8` and retains **90–95%** of homogeneous throughput with steady-state `max` SSE gaps locked at `35 ms` (`B=4`) and `52 ms` (`B=8`). Because Laminar's 100 Hz adaptive SSE coalescer flushes multi-token speculative bursts every `10–25 ms` (3–7 tokens/event), steady delivery stays completely smooth.
-- **Prefill-shock stuttering is strictly bounded**: when cold `4K` and `8K` prompts arrive mid-stream on DeepSeek-V4.1, layer-sliced prefill interleaves 14-layer prefill slices (~92–117 ms each) between decode bursts, capping worst-case decoder pause at **147 ms** (`0` pauses `>150 ms`) instead of blocking all active streams for the full 715–1,168 ms prefill. On MiMo-V2.6, 4-layer cooperative slicing + 1,024-token fused piggybacking tightens that bound to **15.2 ms** even under an `18K` cold prompt.
+*Additional long-context correctness verified live on DeepSeek-V4.1 zero-graph AQL:* **64K 3-needle (`10%/50%/90%`) + XGrammar `json_schema`** (`PASS`), **32K stochastic (`temp=0.7`) + `logprobs`** (`PASS`), **18K odd & even radix branch divergence** validating C2 odd-token pair keying (`PASS`, cached TTFT drops `1,351 ms → 40 ms`), and **16,362 → 16,762 token live decode crossing the RAD candidate threshold** (`PASS`, `677 tok/s`, max SSE gap `20.14 ms`).
+
+### Mixed-Batch Sequence-Length Smoothness & Prefill-Shock Stuttering (4x MI325X)
+
+Real production batches mix short and long contexts simultaneously while massive cold prompts arrive mid-stream. Below are live measurements across both engines on distinct multi-file C++20/HIP prompts (`512` to `126K` tokens):
+
+| Scenario (Realistic Multi-File Code Prompts) | Active KV | Steady Agg. / E2E Throughput | SSE Gap `p50` | SSE Gap `p95` | SSE Gap `p99` | SSE Gap `max` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **DeepSeek-V4.1** Homogeneous `B=4` (`~532` tok each) | 2K | **1,666 tok/s** | 16.92 ms | 33.13 ms | 33.77 ms | **33.88 ms** |
+| **DeepSeek-V4.1** Mixed-Length `B=4` (`147 / 1K / 4K / 8K`, 56x skew) | 13K | **1,505 tok/s** (90.3%) | 17.26 ms | 26.54 ms | 34.83 ms | **35.31 ms** |
+| **DeepSeek-V4.1** Mixed-Length `B=4` (`628 / 8K / 32K / 64K`, 104x skew) | 107K | **1,249 tok/s** e2e | 17.83 ms | 36.28 ms | 37.34 ms | **37.39 ms** |
+| **DeepSeek-V4.1** Homogeneous Long `B=4` (`60K` tok each) | **240K** | **1,182 tok/s** e2e | 18.38 ms | 37.69 ms | 38.04 ms | **38.09 ms** |
+| **DeepSeek-V4.1** Mixed-Length `B=8` (`147..8,212` tok, 8 lengths) | 23K | **2,020 tok/s** (94.8%) | 25.23 ms | 50.49 ms | 51.01 ms | **52.28 ms** |
+| **DeepSeek-V4.1** Homogeneous Long `B=8` (`16K` tok each) | **128K** | **1,801 tok/s** e2e | 25.88 ms | 51.95 ms | 53.24 ms | **53.52 ms** |
+| **DeepSeek-V4.1** `B=4` Decoders Hit by Cold `4K` + `8K` Prefill Shocks | — | 4K `364 ms` / 8K `715 ms` TTFT | 16.72 ms | 107.08 ms | 116.56 ms | **147.24 ms** (`0` >150 ms) |
+| **DeepSeek-V4.1** `B=4` Decoders Hit by Cold `32K` / `64K` Prefill Shock | — | 32K `2.9 s` / 64K `6.1 s` TTFT | 117.0 ms | 155.0 ms | 159.7 ms | **217.6–220.5 ms** (`0` >250 ms) |
+| **DeepSeek-V4.1** Anti-Poisoning: Fast `B=4` During Penalty+Logprobs+XGrammar | — | **1,255 tok/s** (fast lane) | 16.79 ms | 45.79 ms | 61.52 ms | **134.70 ms** |
+| **MiMo-V2.6** Mixed-Length `B=4` (`562 / 8K / 32K / 64K`, 117x skew) | 107K | **1,674 tok/s** e2e | 11.68 ms | 12.21 ms | 23.77 ms | **24.12 ms** |
+| **MiMo-V2.6** Homogeneous Long `B=4` (`64K` tok each) | **256K** | **1,611 tok/s** e2e | 12.17 ms | 12.54 ms | 24.27 ms | **24.82 ms** |
+| **MiMo-V2.6** Homogeneous Long `B=8` (`32K` tok each) | **256K** | **2,009 tok/s** e2e | 18.63 ms | 19.30 ms | 38.03 ms | **38.21 ms** |
+| **MiMo-V2.6** `B=4` Decoders Hit by Cold `64K` Prefill Shock | — | 64K `2.70 s` TTFT (24.3K t/s) | 12.81 ms | 20.79 ms | 21.98 ms | **46.99 ms** (`0` >50 ms) |
+| **MiMo-V2.6** `B=4` Decoders Hit by Cold `126K` Prefill Shock | — | 126K `6.14 s` TTFT (20.5K t/s) | 12.63 ms | 28.06 ms | 45.05 ms | **67.97 ms** (`0` >100 ms) |
+
+*Reading the long-context & smoothness numbers honestly:*
+- **Near-flat decode speed from `8K` to `126K`**: DeepSeek-V4.1's dual-cache sparse attention + RAD FP4 indexer keeps solo decode at **602–654 tok/s** all the way from `8K` to `126K` (`max` SSE gap `20.0–21.0 ms`), and MiMo-V2.6's FP8 KV + decoupled SWA-128 ring sustains **818–1,067 tok/s** through `126K` (`max` SSE gap `14.7–17.0 ms`).
+- **100x+ mixed-length batches do not stutter**: mixing `~560`-token and `65.6K`-token requests in the same `B=4` batch holds `max` steady SSE gaps at **37.4 ms** on DeepSeek-V4.1 and **24.1 ms** on MiMo-V2.6; full `240K–256K` active KV batches stay locked at **38.1 ms** (`B=4x60K`, DeepSeek-V4.1) and **24.8–38.2 ms** (`B=4x64K` / `B=8x32K`, MiMo-V2.6).
+- **64K–126K prefill shocks stay strictly bounded**: when a cold `64K` or `126K` prompt slams into 4 active streaming users, cooperative layer-slicing interleaves decode bursts continuously—capping worst-case decoder pause at **47 ms** (`64K`) and **68 ms** (`126K`, `0` pauses `>100 ms`) on MiMo-V2.6, and **218–220 ms** (`32K`/`64K`, `0` pauses `>250 ms`) on DeepSeek-V4.1 instead of freezing streams for 3–6 seconds.
 
 ---
 
