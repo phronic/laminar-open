@@ -79,7 +79,14 @@ Laminar is engineered from the metal up for **flat, predictable, laminar token f
 
 Most inference optimization companies are organized around one claim: a faster kernel. The claim can be true and still be a point solution. It leaves the expensive parts untouched. A runtime you cannot inspect. Deployments nobody can roll back. A fleet nobody can explain at 3am. A benchmark that does not survive real traffic.
 
-We started from the other end. Laminar is not a faster layer on the Python stack. It removes the stack. AIO is not a tuning wizard bolted onto someone else's server. It operates the fleet that produces the number. Engine, router, fleet control, releases, verification, tuning and repair are built here, first party, versioned together. That is what full pipeline means: no layer we cannot open, test, reproduce or roll back.
+| The pattern | What we build instead |
+| :--- | :--- |
+| A faster layer on the Python stack | Remove the stack |
+| A tuning wizard bolted onto someone else's server | Operate the fleet that produces the number |
+| A benchmark that does not survive real traffic | Goodput at SLO, with the scorecard attached |
+| A demo with a support contract | A pipeline that re-derives the numbers |
+
+Engine, router, fleet control, releases, verification, tuning and repair are built here, first party, versioned together. That is what full pipeline means: no layer we cannot open, test, reproduce or roll back.
 
 ### The philosophy
 
@@ -143,12 +150,52 @@ That is how a small team builds a full pipeline without lowering the bar: the ag
 
 Human approved is not a rubber stamp at the end. The parts that define correctness are written and owned by people, and they cover the stack from the HTTP surface to the kernel boundary.
 
-- **Top to bottom.** The request and OpenAI surface, scheduling with priorities and preemption, the execution contract, KV layout and slot invariants, the model package ABI and topology policy, kernel selection, release gates, and the rules the agents themselves run under. There is no layer where the contract is implied.
-- **Literal files, not policy prose.** `execution_contract.hpp`, `model_package.hpp`, `kv_cache.hpp`, `scheduler.hpp`, `config.hpp`, `parsers.hpp`. A package declares its architectures and supported topologies, must support 8 GPUs, must support 4 when it fits on 4, reserves KV slot 0 as padding, and indexes real tokens by logical position. `validate_model_package_contract()` enforces the topology policy before a package can load.
-- **Agents are fenced.** Each agent gets an isolated workspace, an egress allowlist, CPU, memory, disk and GPU caps, credentials in tmpfs that expire with the sandbox, and token, GPU hour and wall time budgets. An agent may read the contract and the checker. It may not edit either. Its output is a branch and a candidate version.
-- **Rigorous by construction.** Conformance tests are generated around each interface method. Every component declares its tests in `.aio-verify`, and promotion requires build, correctness, numerical and golden output, interface conformance, performance, stability and canary gates. A/B comparisons report significance against the noise floor. Verification is pinned to the exact commit.
+**Top to bottom.** There is no layer where the contract is implied. Every one of these is a human-owned file or gate, and they cover the path from the request to the kernel:
+
+| Layer | What the contract pins down |
+| :--- | :--- |
+| **API surface** | Request validation, OpenAI envelope, streaming and error semantics |
+| **Scheduling** | Admission, priorities, preemption, deadlines, queue policy |
+| **Execution** | `execution_contract.hpp`: what every step guarantees |
+| **KV state** | `kv_cache.hpp`: paged layout, reserved slot 0, prefix reuse |
+| **Model ABI** | `model_package.hpp`: manifest, topology policy, conformance |
+| **Configuration** | `config.hpp`, `parsers.hpp`: defaults, reasoning and tool-call grammars |
+| **Agent rules** | Workspace, egress, caps, budgets, approval gates |
+| **Release gates** | `.aio-verify`: what must pass before promotion |
+
+- **Literal files, not policy prose.** A package declares its architectures and supported topologies, must support 8 GPUs, must support 4 when it fits on 4, reserves KV slot 0 as padding, and indexes real tokens by logical position. `validate_model_package_contract()` enforces the topology policy before a package can load.
+- **Agents are fenced.** An agent may read the contract and the checker. It may not edit either. Its output is a branch and a candidate version.
+- **Rigorous by construction.** Conformance tests are generated around each interface method. Promotion requires build, correctness, numerical and golden output, interface conformance, performance, stability and canary gates. A/B comparisons report significance against the noise floor. Verification is pinned to the exact commit.
+
+<details>
+<summary><b>What a fenced agent actually gets</b></summary>
+
+- An isolated workspace per candidate, with the reference implementation and checker mounted read-only.
+- An egress allowlist, and CPU, memory, disk and GPU caps.
+- Credentials in tmpfs that expire with the sandbox.
+- Token, GPU hour and wall time budgets, spent against real hardware.
+- A branch and a candidate version as its only output.
+
+</details>
+
 
 An agent may choose how to implement a kernel. It may not choose what correct means.
+
+### Five limits, not one
+
+Most agent stories measure output: lines written, pull requests opened. That is the easy axis. We push on five at once, because a system that is only fast at writing code is a liability.
+
+| Axis | How we push it | What it finds |
+| :--- | :--- | :--- |
+| **Depth** | HIP kernels, megakernels, ABI packages and scheduler policy | Whether generation survives numerical truth |
+| **Breadth** | Many components and fleets in parallel, isolated sandboxes, shared mirrors | Whether coordination survives contention |
+| **Time** | Standing owner agents that run for days, with state in the repository instead of a context window | Whether judgment survives context loss |
+| **Adversity** | Independent checkers, injected failures, gates the agent cannot edit | Whether confidence survives disagreement |
+| **Supervision** | Progressive autonomy per component, earned from gate history | Whether trust survives scale |
+
+Budgets make this honest. An agent with unbounded GPU hours will eventually find a number. One that cannot has to decide what is worth measuring.
+
+The scarce resource is not agent output. It is human approval. Every choice above exists so that one approval covers more verified work.
 
 > If you only need a faster kernel, there are good ones. If you need the whole stack to be cheap, inspectable and operable, it has to be built as one system.
 
