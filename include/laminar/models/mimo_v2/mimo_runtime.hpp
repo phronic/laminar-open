@@ -101,6 +101,18 @@ enum KernelId : int {
     K_DRAFT_HEAD_I8_1K_V2 = 79,
     K_TV_I8_VERIFY_NORES = 80,
     K_GLUE_DECODE_GATE_WRITE = 81,
+    // Interactive batched AQL (B=2..4, M<=16) kernels
+    K_VERIFY_ATTN_FULL_B4_1L = 82,
+    K_VERIFY_ATTN_FULL_B4_1L_FP8 = 83,
+    K_VERIFY_ATTN_DFLASH_B4_1L = 84,
+    K_DRAFT_HEAD_I8_1K_V2_M16 = 85,
+    K_GLUE_BATCH_BUILD_VERIFY_META = 86,
+    K_GLUE_BATCH_COPY_VERIFY_KV = 87,
+    K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE = 88,
+    K_GLUE_BATCH_BUILD_DRAFT_META = 89,
+    K_GLUE_BATCH_COPY_DRAFT_KV = 90,
+    K_GLUE_BATCH_DRAFT_POST_ADVANCE = 91,
+    K_GLUE_BATCH_ACCUM_AFFINITY = 92,
 };
 
 // ---------------------------------------------------------------------------
@@ -552,7 +564,6 @@ using Ep8Params8 = EpParamsT<8>;
 using Ep4Params = EpParamsT<8>;
 static_assert(sizeof(Ep4Params4) == 464 && sizeof(Ep8Params8) == 816);
 constexpr int EP4_MAX_LOCAL_M = 512;
-inline constexpr int ep_cov5_off(int tp) { return (tp == 8) ? static_cast<int>(sizeof(Ep8Params8)) : static_cast<int>(sizeof(Ep4Params4)); }
 
 template <int EP>
 struct EpFusedParamsT {
@@ -669,6 +680,121 @@ struct StepAdvanceArgs {
     int max_seq;
 };
 
+// Interactive batched AQL glue kernel arg structs (exact match with aql_full_mimo_4gpu.hip)
+struct BatchBuildVerifyMetaArgs {
+    const int32_t* req_to_token;
+    const int32_t* prefix_lens;
+    const int32_t* cand_tokens;
+    const void* sp;
+    const int32_t* active_b_ptr;
+    const int32_t* swa_ring_bases;
+    int64_t* dyn_tok_ids;
+    int64_t* dyn_pos;
+    int64_t* dyn_loc;
+    int32_t* dyn_loc_i32;
+    int64_t* dyn_swa_loc;
+    int32_t* dyn_swa_loc_i32;
+    int32_t* dyn_kv_offsets;
+    int32_t* dyn_swa_offsets;
+    int32_t* dyn_q_offsets;
+    int32_t* out_valid_rows;
+    int64_t pad_token_id;
+    int max_pos_stride;
+    int B_pad;
+    int W;
+    int sliding_window;
+    int swa_ring_stride;
+};
+static_assert(sizeof(BatchBuildVerifyMetaArgs) == 160);
+
+struct BatchCopyVerifyKvArgs {
+    const int32_t* req_to_token;
+    const int32_t* prefix_lens;
+    const int32_t* active_b_ptr;
+    const int32_t* dyn_q_offsets;
+    const int32_t* swa_ring_bases;
+    const int32_t* dyn_kv_offsets;
+    const int32_t* dyn_swa_offsets;
+    int32_t* dyn_kv_slots;
+    int32_t* dyn_swa_slots;
+    int max_pos_stride;
+    int sliding_window;
+    int swa_ring_stride;
+};
+static_assert(sizeof(BatchCopyVerifyKvArgs) == 88);
+
+struct BatchGreedyVerifyAdvanceArgs {
+    const int32_t* active_b_ptr;
+    const int64_t* pred_ids_i64;
+    const int32_t* req_to_token;
+    const int32_t* dyn_q_offsets;
+    const int32_t* step_idx_ptr;
+    int32_t* prefix_lens;
+    int32_t* cand_tokens;
+    void* sp_arr;
+    int64_t* out_ctx_pos;
+    int64_t* out_ctx_loc;
+    int64_t* out_df_pos;
+    int64_t* out_df_loc;
+    int32_t* out_df_loc_i32;
+    int32_t* out_df_sel_idx;
+    int32_t* out_ring_acc_lens;
+    int32_t* out_ring_tokens;
+    int max_pos_stride;
+    int B_pad;
+    int W;
+};
+static_assert(sizeof(BatchGreedyVerifyAdvanceArgs) == 144);
+
+struct BatchBuildDraftMetaArgs {
+    const int32_t* prefix_lens;
+    const int32_t* cand_tokens;
+    const int32_t* active_b_ptr;
+    int64_t* dyn_tok_ids;
+    int32_t* dyn_kv_offsets;
+    int32_t* dyn_q_offsets;
+    int64_t mask_token_id;
+    int B_pad;
+    int W;
+    int draft_sliding_window;
+};
+static_assert(sizeof(BatchBuildDraftMetaArgs) == 72);
+
+struct BatchCopyDraftKvArgs {
+    const int32_t* req_to_token;
+    const int32_t* prefix_lens;
+    const int32_t* active_b_ptr;
+    const int32_t* dyn_kv_offsets;
+    int32_t* dyn_kv_slots;
+    int max_pos_stride;
+};
+static_assert(sizeof(BatchCopyDraftKvArgs) == 48);
+
+struct BatchDraftPostAdvanceArgs {
+    const int32_t* active_b_ptr;
+    const int64_t* draft_next_i64;
+    int32_t* cand_tokens;
+    void* sp_arr;
+    int32_t* step_idx_ptr;
+    int32_t* out_final_drafts;
+    int B_pad;
+    int W;
+};
+static_assert(sizeof(BatchDraftPostAdvanceArgs) == 56);
+
+struct BatchAccumAffinityArgs {
+    const int32_t* moe_ids;
+    const int32_t* q_offsets;
+    float* out_ep_hist;
+    uint64_t* out_hot_mask;
+    int B;
+    int default_w;
+    int topk;
+    int num_experts;
+    int ep_size;
+};
+static_assert(sizeof(BatchAccumAffinityArgs) == 56);
+
 /// MiMo-V2 model-specific kernel & multi-GPU (TP4 / TP8) HSA/AQL packet-switch runtime built on top of `GpuRuntime`.
 class MiMoRuntime final : public rt::GpuRuntime {
 public:
@@ -705,17 +831,23 @@ public:
     void add_op_tp(int gpu, int kid, const Ep4Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int prog_sel = 0, int cov5_off = -1, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
     void finalize_programs();
     double run_express_burst(int n_steps = 1, ExecutionLane lane = ExecutionLane::FullChip);
-    void update_op_karg(
-        int gpu, int op_idx, const void* arg_ptr, int arg_bytes,
-        bool is_bulk = false, int cov5_off = 0);
-    void submit_bulk_async();
-    bool bulk_done() const;
-    void wait_bulk();
-
-    int launch_tp4_ar_bf16(
-        int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs,
-        hipStream_t const* streams = nullptr) const;
-    int run_tp4_ar_bf16(int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs) const;
+    // Multi-program zero-graph HSA/AQL API (for interactive batched B=2..4, M<=16!)
+    int prog_create();
+    void prog_destroy(int prog_id);
+    void prog_add_op(
+        int prog_id, int gpu, int kid, const void* arg_ptr, int arg_bytes,
+        uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256,
+        int cov5_off = 0, bool barrier = true,
+        int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_add_op_tp(int prog_id, int gpu, int kid, const MoearQkvParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_add_op_tp(int prog_id, int gpu, int kid, const XgpuOParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_add_op_tp(int prog_id, int gpu, int kid, const PersistentLayerArgs& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_add_op_tp(int prog_id, int gpu, int kid, const DraftMlpFp8Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_add_op_tp(int prog_id, int gpu, int kid, const DraftHeadParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_add_op_tp(int prog_id, int gpu, int kid, const Ep4Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = -1, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
+    void prog_finalize(int prog_id);
+    void prog_launch_async(int prog_id, int n_steps, ExecutionLane lane = ExecutionLane::FullChip);
+    void prog_wait();
     size_t moear_ipc_bytes() const;
     size_t xgpu_o_ipc_bytes() const;
     size_t draft_head_ipc_bytes() const;
@@ -794,13 +926,13 @@ private:
     void (*fn_full4g_reset_)() = nullptr;
     int (*fn_full4g_add_op_)(int, int, int, const void*, int, int, uint32_t, uint32_t, uint32_t, uint16_t, int, int, int) = nullptr;
     int (*fn_full4g_finalize_)() = nullptr;
-    int (*fn_full4g_run_express_burst_)(int, double*) = nullptr;
     int (*fn_full4g_run_express_burst_ex_)(int, int, double*) = nullptr;
-    int (*fn_full4g_update_op_karg_)(int, int, int, const void*, int, int) = nullptr;
-    int (*fn_full4g_submit_bulk_async_)() = nullptr;
-    int (*fn_full4g_bulk_done_)() = nullptr;
-    int (*fn_full4g_wait_bulk_)() = nullptr;
-    int (*fn_full4g_run_tp4_ar_bf16_)(int, const uint64_t*, const uint64_t*) = nullptr;
+    int (*fn_full4g_prog_create_)() = nullptr;
+    void (*fn_full4g_prog_destroy_)(int) = nullptr;
+    int (*fn_full4g_prog_add_op_)(int, int, int, const void*, int, int, uint32_t, uint32_t, uint32_t, uint16_t, int, int, int) = nullptr;
+    int (*fn_full4g_prog_finalize_)(int) = nullptr;
+    int (*fn_full4g_prog_launch_async_)(int, int, int) = nullptr;
+    int (*fn_full4g_prog_wait_)() = nullptr;
     size_t (*fn_mq_ipc_)() = nullptr;
     int (*fn_mq_launch_)(const void*, void*) = nullptr;
     int (*fn_va_launch_)(const void*, void*) = nullptr;

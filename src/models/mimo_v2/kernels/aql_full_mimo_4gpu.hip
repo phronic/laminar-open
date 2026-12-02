@@ -54,6 +54,8 @@
 #include <hip/hip_runtime.h>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
+#include <memory>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -992,18 +994,395 @@ fluid_decode_gate_write_kernel(DecodeGateArgs a) {
 }
 
 // ======================================================================================
+// GPU-Resident Batched Speculative Glue Kernels (B=1..8, M<=16 interactive AQL tier)
+// Exact parity with gpu_ops.hip batch_build_verify/draft + greedy verify/draft advance +
+// expert-affinity telemetry — compiled directly into laminar_aql_switch[_tp8].elf!
+// ======================================================================================
+struct alignas(16) AqlBatchSamplingParam {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    int32_t top_k;
+    uint32_t rng_key0;
+    uint32_t rng_key1;
+    uint32_t rng_ctr;
+    uint32_t flags;
+};
+static_assert(sizeof(AqlBatchSamplingParam) == 32, "AqlBatchSamplingParam must match GpuSamplingParam (32B)");
+
+__device__ __forceinline__ int aql_bv_req_w(const AqlBatchSamplingParam& sp, int W_max) {
+    int rw = static_cast<int>((sp.flags >> 8) & 0xFFu);
+    if (rw < 2 || rw > W_max) rw = W_max;
+    return rw;
+}
+__device__ __forceinline__ uint32_t aql_bv_adapt_req_w_flags(uint32_t flags, int al, int cur_w, int W_max) {
+    if ((flags & 8u) == 0u) return flags;
+    int next_w = cur_w;
+    if (al >= cur_w && cur_w < W_max) next_w = min(W_max, cur_w + 1);
+    else if (al <= 1 && cur_w > 2) next_w = max(2, cur_w - 1);
+    return (flags & ~0xFF00u) | (static_cast<uint32_t>(next_w & 0xFF) << 8);
+}
+
+struct BatchBuildVerifyMetaArgs {
+    const int32_t* req_to_token;
+    const int32_t* prefix_lens;
+    const int32_t* cand_tokens;
+    const AqlBatchSamplingParam* sp;
+    const int32_t* active_b_ptr;
+    const int32_t* swa_ring_bases;
+    int64_t* dyn_tok_ids;
+    int64_t* dyn_pos;
+    int64_t* dyn_loc;
+    int32_t* dyn_loc_i32;
+    int64_t* dyn_swa_loc;
+    int32_t* dyn_swa_loc_i32;
+    int32_t* dyn_kv_offsets;
+    int32_t* dyn_swa_offsets;
+    int32_t* dyn_q_offsets;
+    int32_t* out_valid_rows;
+    int64_t pad_token_id;
+    int max_pos_stride;
+    int B_pad;
+    int W;
+    int sliding_window;
+    int swa_ring_stride;
+};
+extern "C" __global__ void __launch_bounds__(256, 1)
+fluid_batch_build_verify_meta_kernel(BatchBuildVerifyMetaArgs a) {
+    const int tid = threadIdx.x;
+    const int active_b = *a.active_b_ptr;
+    const int M_pad = a.B_pad * a.W;
+    __shared__ int32_t sm_qo[65];
+    if (tid == 0) {
+        int32_t kv_acc = 0, swa_acc = 0, q_acc = 0;
+        a.dyn_kv_offsets[0] = 0;
+        a.dyn_swa_offsets[0] = 0;
+        a.dyn_q_offsets[0] = 0;
+        sm_qo[0] = 0;
+        for (int b = 0; b < a.B_pad; ++b) {
+            if (b < active_b) {
+                const int wb = aql_bv_req_w(a.sp[b], a.W);
+                const int pref = a.prefix_lens[b];
+                const int total_kv = pref + wb;
+                const int swa_start = (pref > a.sliding_window) ? (pref - a.sliding_window) : 0;
+                kv_acc += total_kv;
+                swa_acc += (total_kv - swa_start);
+                q_acc += wb;
+            } else {
+                const int wp = (q_acc < M_pad) ? 1 : 0;
+                kv_acc += wp;
+                swa_acc += wp;
+                q_acc += wp;
+            }
+            a.dyn_kv_offsets[b + 1] = kv_acc;
+            a.dyn_swa_offsets[b + 1] = swa_acc;
+            a.dyn_q_offsets[b + 1] = q_acc;
+            sm_qo[b + 1] = q_acc;
+        }
+        if (a.out_valid_rows) {
+            const int act_rows = (active_b > 0 && active_b <= a.B_pad) ? sm_qo[active_b] : 0;
+            a.out_valid_rows[0] = max(1, act_rows);
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < M_pad; idx += 256) {
+        a.dyn_tok_ids[idx] = a.pad_token_id;
+        a.dyn_pos[idx] = 0ll;
+        a.dyn_loc[idx] = 0ll;
+        a.dyn_loc_i32[idx] = 0;
+        if (a.dyn_swa_loc && a.dyn_swa_loc_i32) {
+            a.dyn_swa_loc[idx] = 0ll;
+            a.dyn_swa_loc_i32[idx] = 0;
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < active_b * a.W; idx += 256) {
+        const int b = idx / a.W;
+        const int j = idx - b * a.W;
+        const int qo = sm_qo[b];
+        const int wb = sm_qo[b + 1] - qo;
+        if (j < wb) {
+            const int dst = qo + j;
+            const int pref = a.prefix_lens[b];
+            const int pos = pref + j;
+            const int32_t tok = a.cand_tokens[b * 8 + j];
+            const int32_t slot = a.req_to_token[static_cast<size_t>(b) * a.max_pos_stride + pos];
+            a.dyn_tok_ids[dst] = static_cast<int64_t>(tok);
+            a.dyn_pos[dst] = static_cast<int64_t>(pos);
+            a.dyn_loc[dst] = static_cast<int64_t>(slot);
+            a.dyn_loc_i32[dst] = slot;
+            if (a.dyn_swa_loc && a.dyn_swa_loc_i32) {
+                const int32_t rb = (a.swa_ring_bases && a.swa_ring_stride > 0) ? a.swa_ring_bases[b] : -1;
+                const int32_t sl = (rb >= 0) ? (rb + (pos % a.swa_ring_stride)) : slot;
+                a.dyn_swa_loc[dst] = static_cast<int64_t>(sl);
+                a.dyn_swa_loc_i32[dst] = sl;
+            }
+        }
+    }
+}
+
+struct BatchCopyVerifyKvArgs {
+    const int32_t* req_to_token;
+    const int32_t* prefix_lens;
+    const int32_t* active_b_ptr;
+    const int32_t* dyn_q_offsets;
+    const int32_t* swa_ring_bases;
+    const int32_t* dyn_kv_offsets;
+    const int32_t* dyn_swa_offsets;
+    int32_t* dyn_kv_slots;
+    int32_t* dyn_swa_slots;
+    int max_pos_stride;
+    int sliding_window;
+    int swa_ring_stride;
+};
+extern "C" __global__ void __launch_bounds__(256, 2)
+fluid_batch_copy_verify_kv_kernel(BatchCopyVerifyKvArgs a) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int active_b = *a.active_b_ptr;
+    const int kv_off = a.dyn_kv_offsets[b];
+    const int swa_off = a.dyn_swa_offsets[b];
+    const int wb = a.dyn_q_offsets[b + 1] - a.dyn_q_offsets[b];
+    if (b < active_b) {
+        const int pref = a.prefix_lens[b];
+        const int total_kv = pref + wb;
+        const int32_t* src = a.req_to_token + static_cast<size_t>(b) * a.max_pos_stride;
+        for (int i = tid; i < total_kv; i += 256) a.dyn_kv_slots[kv_off + i] = src[i];
+        const int swa_start = (pref > a.sliding_window) ? (pref - a.sliding_window) : 0;
+        const int swa_len = total_kv - swa_start;
+        const int32_t rb = (a.swa_ring_bases && a.swa_ring_stride > 0) ? a.swa_ring_bases[b] : -1;
+        if (rb >= 0) {
+            for (int i = tid; i < swa_len; i += 256) a.dyn_swa_slots[swa_off + i] = rb + ((swa_start + i) % a.swa_ring_stride);
+        } else {
+            for (int i = tid; i < swa_len; i += 256) a.dyn_swa_slots[swa_off + i] = src[swa_start + i];
+        }
+    } else if (tid < wb) {
+        a.dyn_kv_slots[kv_off + tid] = 0;
+        a.dyn_swa_slots[swa_off + tid] = 0;
+    }
+}
+
+struct BatchGreedyVerifyAdvanceArgs {
+    const int32_t* active_b_ptr;
+    const int64_t* pred_ids_i64;
+    const int32_t* req_to_token;
+    const int32_t* dyn_q_offsets;
+    const int32_t* step_idx_ptr;
+    int32_t* prefix_lens;
+    int32_t* cand_tokens;
+    AqlBatchSamplingParam* sp_arr;
+    int64_t* out_ctx_pos;
+    int64_t* out_ctx_loc;
+    int64_t* out_df_pos;
+    int64_t* out_df_loc;
+    int32_t* out_df_loc_i32;
+    int32_t* out_df_sel_idx;
+    int32_t* out_ring_acc_lens;
+    int32_t* out_ring_tokens;
+    int max_pos_stride;
+    int B_pad;
+    int W;
+};
+extern "C" __global__ void __launch_bounds__(256, 2)
+fluid_batch_greedy_verify_advance_kernel(BatchGreedyVerifyAdvanceArgs a) {
+    const int b = blockIdx.x;
+    if (b >= a.B_pad) return;
+    const int tid = threadIdx.x;
+    const int active_b = *a.active_b_ptr;
+    const int qo_b = a.dyn_q_offsets ? a.dyn_q_offsets[b] : (b * a.W);
+    const int wb = a.dyn_q_offsets ? (a.dyn_q_offsets[b + 1] - qo_b) : a.W;
+    const int Kb = max(0, wb - 1);
+    const int K = a.W - 1;
+    if (b == 0 && a.dyn_q_offsets != nullptr) {
+        const int tail_beg = a.dyn_q_offsets[a.B_pad];
+        const int M_pad = a.B_pad * a.W;
+        for (int idx = tail_beg + tid; idx < M_pad; idx += 256) {
+            a.out_ctx_pos[idx] = 0ll;
+            a.out_ctx_loc[idx] = -1ll;
+        }
+    }
+    if (b >= active_b) {
+        if (tid < wb) { a.out_ctx_pos[qo_b + tid] = 0ll; a.out_ctx_loc[qo_b + tid] = -1ll; }
+        if (tid < a.W) { a.out_df_pos[b * a.W + tid] = 0ll; a.out_df_loc[b * a.W + tid] = 0ll; a.out_df_loc_i32[b * a.W + tid] = 0; }
+        if (tid < K) a.out_df_sel_idx[b * K + tid] = b * a.W + tid + 1;
+        return;
+    }
+    if (tid == 0) {
+        int32_t preds[8];
+        for (int j = 0; j < wb; ++j) preds[j] = static_cast<int32_t>(a.pred_ids_i64[qo_b + j]);
+        const AqlBatchSamplingParam sp = a.sp_arr[b];
+        const bool has_draft = ((sp.flags & 2u) != 0u);
+        int32_t acc[8];
+        int al = 0;
+        for (int j = 0; j < Kb; ++j) {
+            acc[al++] = preds[j];
+            if (!has_draft || preds[j] != a.cand_tokens[b * 8 + 1 + j]) break;
+            if (j == Kb - 1) acc[al++] = preds[Kb];
+        }
+        if (al < 1) al = 1;
+        if (al > wb) al = wb;
+        const int32_t old_pref = a.prefix_lens[b];
+        const int32_t new_pref = old_pref + al;
+        a.prefix_lens[b] = new_pref;
+        a.cand_tokens[b * 8 + 0] = acc[al - 1];
+        a.sp_arr[b].flags = aql_bv_adapt_req_w_flags(sp.flags, al, wb, a.W);
+        const int32_t* slots = a.req_to_token + static_cast<size_t>(b) * a.max_pos_stride;
+        for (int j = 0; j < wb; ++j) {
+            if (j < al) {
+                a.out_ctx_pos[qo_b + j] = static_cast<int64_t>(old_pref + j);
+                a.out_ctx_loc[qo_b + j] = static_cast<int64_t>(slots[old_pref + j]);
+            } else {
+                a.out_ctx_pos[qo_b + j] = 0ll;
+                a.out_ctx_loc[qo_b + j] = -1ll;
+            }
+        }
+        for (int j = 0; j < a.W; ++j) {
+            const int32_t df_s = slots[new_pref + j];
+            a.out_df_pos[b * a.W + j] = static_cast<int64_t>(new_pref + j);
+            a.out_df_loc[b * a.W + j] = static_cast<int64_t>(df_s);
+            a.out_df_loc_i32[b * a.W + j] = df_s;
+        }
+        for (int j = 0; j < K; ++j) a.out_df_sel_idx[b * K + j] = b * a.W + j + 1;
+        if (a.out_ring_acc_lens && a.out_ring_tokens) {
+            const int s = a.step_idx_ptr ? ((*a.step_idx_ptr) & 7) : 0;
+            a.out_ring_acc_lens[s * 64 + b] = al;
+            for (int j = 0; j < 8; ++j) a.out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? acc[j] : 0;
+        }
+    }
+}
+
+struct BatchBuildDraftMetaArgs {
+    const int32_t* prefix_lens;
+    const int32_t* cand_tokens;
+    const int32_t* active_b_ptr;
+    int64_t* dyn_tok_ids;
+    int32_t* dyn_kv_offsets;
+    int32_t* dyn_q_offsets;
+    int64_t mask_token_id;
+    int B_pad;
+    int W;
+    int draft_sliding_window;
+};
+extern "C" __global__ void __launch_bounds__(256, 1)
+fluid_batch_build_draft_meta_kernel(BatchBuildDraftMetaArgs a) {
+    const int tid = threadIdx.x;
+    const int active_b = *a.active_b_ptr;
+    if (tid == 0) {
+        int32_t kv_acc = 0;
+        a.dyn_kv_offsets[0] = 0;
+        a.dyn_q_offsets[0] = 0;
+        for (int b = 0; b < a.B_pad; ++b) {
+            if (b < active_b) {
+                const int pref = a.prefix_lens[b];
+                kv_acc += (a.draft_sliding_window > 0) ? min(pref, a.draft_sliding_window) : pref;
+            }
+            a.dyn_kv_offsets[b + 1] = kv_acc;
+            a.dyn_q_offsets[b + 1] = (b + 1) * a.W;
+        }
+    }
+    const int M_pad = a.B_pad * a.W;
+    for (int idx = tid; idx < M_pad; idx += 256) {
+        const int b = idx / a.W;
+        const int j = idx - b * a.W;
+        a.dyn_tok_ids[idx] = (b < active_b && j == 0) ? static_cast<int64_t>(a.cand_tokens[b * 8 + 0]) : a.mask_token_id;
+    }
+}
+
+struct BatchCopyDraftKvArgs {
+    const int32_t* req_to_token;
+    const int32_t* prefix_lens;
+    const int32_t* active_b_ptr;
+    const int32_t* dyn_kv_offsets;
+    int32_t* dyn_kv_slots;
+    int max_pos_stride;
+};
+extern "C" __global__ void __launch_bounds__(256, 2)
+fluid_batch_copy_draft_kv_kernel(BatchCopyDraftKvArgs a) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int active_b = *a.active_b_ptr;
+    if (b >= active_b) return;
+    const int pref = a.prefix_lens[b];
+    const int kv_off = a.dyn_kv_offsets[b];
+    const int len = a.dyn_kv_offsets[b + 1] - kv_off;
+    const int32_t* src = a.req_to_token + static_cast<size_t>(b) * a.max_pos_stride + (pref - len);
+    for (int i = tid; i < len; i += 256) a.dyn_kv_slots[kv_off + i] = src[i];
+}
+
+struct BatchDraftPostAdvanceArgs {
+    const int32_t* active_b_ptr;
+    const int64_t* draft_next_i64;
+    int32_t* cand_tokens;
+    AqlBatchSamplingParam* sp_arr;
+    int32_t* step_idx_ptr;
+    int32_t* out_final_drafts;
+    int B_pad;
+    int W;
+};
+extern "C" __global__ void __launch_bounds__(64, 1)
+fluid_batch_draft_post_advance_kernel(BatchDraftPostAdvanceArgs a) {
+    const int b = blockIdx.x;
+    if (b >= a.B_pad) return;
+    const int tid = threadIdx.x;
+    const int active_b = *a.active_b_ptr;
+    const int K = a.W - 1;
+    if (b < active_b && tid < K) {
+        const int32_t dt = static_cast<int32_t>(a.draft_next_i64[b * K + tid]);
+        a.cand_tokens[b * 8 + 1 + tid] = dt;
+        if (a.out_final_drafts) a.out_final_drafts[b * 7 + tid] = dt;
+        if (tid == 0) a.sp_arr[b].flags |= 2u;
+    }
+    if (b == 0 && tid == 0 && a.step_idx_ptr) *a.step_idx_ptr = ((*a.step_idx_ptr) + 1) & 7;
+}
+
+struct BatchAccumAffinityArgs {
+    const int32_t* moe_ids;
+    const int32_t* q_offsets;
+    float* out_ep_hist;
+    uint64_t* out_hot_mask;
+    int B;
+    int default_w;
+    int topk;
+    int num_experts;
+    int ep_size;
+};
+extern "C" __global__ void __launch_bounds__(64, 1)
+fluid_batch_accum_affinity_kernel(BatchAccumAffinityArgs a) {
+    if (!a.out_ep_hist || !a.out_hot_mask) return;
+    const int b = blockIdx.x;
+    if (b >= a.B) return;
+    const int tid = threadIdx.x;
+    const int r_beg = a.q_offsets ? a.q_offsets[b] : (b * a.default_w);
+    const int r_end = a.q_offsets ? a.q_offsets[b + 1] : ((b + 1) * a.default_w);
+    const int n_slots = max(0, r_end - r_beg) * a.topk;
+    const int exp_per_rank = max(1, a.num_experts / max(1, a.ep_size));
+    __shared__ uint32_t sm_rcnt[8];
+    __shared__ unsigned long long sm_mask[4];
+    if (tid < 8) sm_rcnt[tid] = 0u;
+    if (tid < 4) sm_mask[tid] = 0ull;
+    __syncthreads();
+    for (int i = tid; i < n_slots; i += 64) {
+        const int row = r_beg + (i / a.topk);
+        const int k = i % a.topk;
+        const int32_t eid = a.moe_ids[row * a.topk + k];
+        if (eid >= 0 && eid < a.num_experts) {
+            const int ep_r = min(a.ep_size - 1, eid / exp_per_rank);
+            if (ep_r >= 0 && ep_r < 8) atomicAdd(&sm_rcnt[ep_r], 1u);
+            const uint32_t e256 = static_cast<uint32_t>(eid) & 255u;
+            atomicOr(&sm_mask[e256 >> 6], 1ull << (e256 & 63u));
+        }
+    }
+    __syncthreads();
+    const int ep_n = min(8, max(1, a.ep_size));
+    if (tid < ep_n) a.out_ep_hist[b * ep_n + tid] = static_cast<float>(sm_rcnt[tid]);
+    if (tid < 4) a.out_hot_mask[b * 4 + tid] = static_cast<uint64_t>(sm_mask[tid]);
+}
+
+// ======================================================================================
 // Low-level HSA AQL Queue & Wave64-Parallel Packet Emission Infrastructure
 // ======================================================================================
 struct KernelDesc { uint64_t obj; uint32_t grp; uint32_t prv; uint32_t arg_sz; };
 
-struct AqlQueueDev {
-    hsa_kernel_dispatch_packet_t* pkts;
-    uint32_t q_mask;
-    uint64_t* write_disp_id;
-    uint64_t* doorbell_mmio;
-    int64_t*  comp_sig_val;
-    uint64_t  comp_sig_handle;
-};
 
 struct alignas(64) KernArgSlot { uint8_t bytes[1024]; };
 
@@ -1097,6 +1476,18 @@ struct FullMimoKernelTable {
     KernelDesc glue_chain16_stage2_pre;
     KernelDesc glue_chain16_combine;
     KernelDesc glue_decode_gate_write;
+    // Interactive batched AQL (B=2..4, M<=16) kernels:
+    KernelDesc verify_attn_full_b4_1l;      // B=2..4 1-launch fused 32x32x8 Full Attn BF16 KV
+    KernelDesc verify_attn_full_b4_1l_fp8;  // B=2..4 1-launch fused 32x32x8 Full Attn FP8 KV
+    KernelDesc verify_attn_dflash_b4_1l;    // B=2..4 1-launch 4w tpar64 2buf DFlash Attn
+    KernelDesc draft_head_i8_1k_v2_m16;     // bs=9..16 INT8 draft head (v2 MT=1)
+    KernelDesc glue_batch_build_verify_meta;
+    KernelDesc glue_batch_copy_verify_kv;
+    KernelDesc glue_batch_greedy_verify_advance;
+    KernelDesc glue_batch_build_draft_meta;
+    KernelDesc glue_batch_copy_draft_kv;
+    KernelDesc glue_batch_draft_post_advance;
+    KernelDesc glue_batch_accum_affinity;
 };
 
 // Static Packet Descriptor (compiled once at init into HBM3e — GPU controller blasts the ENTIRE
@@ -1113,240 +1504,6 @@ struct alignas(16) AqlOpDesc {
     uint16_t flags;         // bit0 = wait-signal boundary (for preemption check!)
 };
 
-// Coherent memory & AQL helpers (zero buffer_wbl2!)
-__device__ __forceinline__ void st_aql32(void* p, uint32_t v) {
-    asm volatile("global_store_dword %0, %1, off sc0 sc1\n" : : "v"(p), "v"(v) : "memory");
-}
-__device__ __forceinline__ void st_aql64(void* p, uint64_t v) {
-    asm volatile("global_store_dwordx2 %0, %1, off sc0 sc1\n" : : "v"(p), "v"(v) : "memory");
-}
-__device__ __forceinline__ uint32_t ld_sys32(const void* p) {
-    uint32_t v;
-    asm volatile("global_load_dword %0, %1, off sc0 sc1\ns_waitcnt vmcnt(0)\n" : "=v"(v) : "v"(p) : "memory");
-    return v;
-}
-__device__ __forceinline__ bool aql_done(const AqlQueueDev& q) {
-    return __hip_atomic_load(q.comp_sig_val, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <= 0;
-}
-__device__ __forceinline__ void aql_wait(const AqlQueueDev& q) {
-    while (!aql_done(q)) __builtin_amdgcn_s_sleep(16);
-}
-
-// Zero-host-sync controller barrier (uses 1-hop xGMI flags on every peer).
-struct CtrlBarPtrs { uint32_t* p[NGPU]; };
-
-__device__ __forceinline__ void gpu_ctrl_barrier(int rank, uint32_t ep, CtrlBarPtrs bars) {
-    int slot = ep & 1u;
-    for (int d = 1; d < NGPU; ++d) {
-        int peer = (rank + d) & (NGPU - 1);
-        st_aql32(bars.p[peer] + (slot * NGPU + rank) * 8, ep);
-    }
-    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    for (int d = 1; d < NGPU; ++d) {
-        int peer = (rank + d) & (NGPU - 1);
-        while (ld_sys32(bars.p[rank] + (slot * NGPU + peer) * 8) < ep) __builtin_amdgcn_s_sleep(1);
-    }
-}
-
-// WAVE64-PARALLEL AQL PROGRAM BLASTER:
-// Emits ANY compiled sequence of `n_ops` AQL packets (e.g. ALL 135 packets of 48L + DFlash!)
-// in 2 parallel passes across all 64 threads -> ~4-6 us total emission + 1 hardware doorbell!
-__device__ __forceinline__ void emit_program_wave64(
-    AqlQueueDev& q, uint64_t& cur_idx,
-    const AqlOpDesc* ops, int n_ops,
-    bool attach_sig, bool ring_db, uint32_t* disp_cnt) {
-
-    const int lane = threadIdx.x;
-    if (attach_sig && lane == 0) st_aql64((void*)q.comp_sig_val, 1ULL);
-    if (attach_sig) asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    __syncthreads();
-
-    const uint64_t base = cur_idx;
-    // Pass 1: all 64 lanes write bytes 4..63 of all n_ops packets in parallel
-    for (int i = lane; i < n_ops; i += 64) {
-        const AqlOpDesc op = ops[i];
-        bool is_last = (i == n_ops - 1);
-        hsa_kernel_dispatch_packet_t* pkt = &q.pkts[(base + uint64_t(i)) & q.q_mask];
-        uint32_t* p32 = reinterpret_cast<uint32_t*>(pkt);
-        uint64_t* p64 = reinterpret_cast<uint64_t*>(pkt);
-        st_aql32(p32 + 1, uint32_t(op.wg_x) | (1u << 16));
-        st_aql32(p32 + 2, 1u);
-        st_aql32(p32 + 3, op.gx * uint32_t(op.wg_x));
-        st_aql64(p64 + 2, uint64_t(op.gy) | (uint64_t(op.gz) << 32));
-        st_aql64(p64 + 3, uint64_t(op.prv) | (uint64_t(op.grp) << 32));
-        st_aql64(p64 + 4, op.kobj);
-        st_aql64(p64 + 5, op.karg);
-        st_aql64(p64 + 6, 0ULL);
-        st_aql64(p64 + 7, (attach_sig && is_last) ? q.comp_sig_handle : 0ULL);
-    }
-    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-
-    // Pass 2: all 64 lanes publish packet headers atomically
-    for (int i = lane; i < n_ops; i += 64) {
-        const AqlOpDesc op = ops[i];
-        bool is_last = (i == n_ops - 1);
-        uint16_t rel = (attach_sig && is_last) ? uint16_t(HSA_FENCE_SCOPE_SYSTEM) : op.rel_scope;
-        uint16_t hdr = (HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE)
-                     | ((op.barrier ? 1u : 0u) << HSA_PACKET_HEADER_BARRIER)
-                     | (op.acq_scope << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE)
-                     | (rel << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
-        uint32_t* p32 = reinterpret_cast<uint32_t*>(&q.pkts[(base + uint64_t(i)) & q.q_mask]);
-        st_aql32(p32 + 0, uint32_t(hdr) | (uint32_t(op.dims) << 16));
-    }
-    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    __syncthreads();
-
-    cur_idx = base + uint64_t(n_ops);
-    if (lane == 0) {
-        if (ring_db) {
-            st_aql64(q.write_disp_id, cur_idx);
-            asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-            st_aql64(q.doorbell_mmio, cur_idx - 1ULL);
-        }
-        if (disp_cnt) *disp_cnt += uint32_t(n_ops);
-    }
-    __syncthreads();
-}
-
-// ======================================================================================
-// Telemetry & 1-Launch Resident AQL Switch Controller
-// ======================================================================================
-struct TelemetryFull {
-    uint64_t step_cycles[128];
-    uint64_t bulk_total_cycles;
-    uint32_t steps_done;
-    uint32_t bulk_chunks_done;
-    uint32_t preemptions;
-    uint32_t dispatches;
-};
-
-// Mode:
-//   0 = Run express program `n_steps` times back-to-back (e.g. 48L Target + 5L DFlash!)
-//   1 = Lock-Step Continuous Batching: express program + 16K prefill bulk program on SAME queue
-//   2 = NON-BATCHING GPU AQL PACKET SWITCH: HIGH-prio express program preempts LOW-prio 16K prefill!
-__global__ void __launch_bounds__(64, 1)
-gpu4_full_mimo_controller(
-    int rank,
-    AqlQueueDev q_exp, AqlQueueDev q_blk,
-    const AqlOpDesc* exp_ops, int n_exp_ops,
-    const AqlOpDesc* blk_ops, int n_blk_ops, int blk_burst_ops,
-    CtrlBarPtrs bars,
-    int mode, int n_steps, int prefill_inject_step, int prefill_chunks,
-    TelemetryFull* tel) {
-
-    const int lane = threadIdx.x;
-    uint64_t cur_exp = __hip_atomic_load(q_exp.write_disp_id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-    uint64_t cur_blk = __hip_atomic_load(q_blk.write_disp_id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-    uint32_t disps = 0, preempts = 0, ep = 0;
-
-    if (mode == 0) {
-        // Pure Express Program with resident 1-CU controller
-        for (int s = 0; s < n_steps; ++s) {
-            if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
-            __syncthreads();
-            uint64_t t0 = hw_clock();
-            emit_program_wave64(q_exp, cur_exp, exp_ops, n_exp_ops, true, true, &disps);
-            if (lane == 0) aql_wait(q_exp);
-            __syncthreads();
-            if (lane == 0 && s < 128) {
-                tel->step_cycles[s] = hw_clock() - t0;
-                tel->steps_done = uint32_t(s + 1);
-            }
-        }
-    } else if (mode == 3) {
-        // ZERO-CU FIRE-AND-EXIT MULTI-STEP AQL BURST (0% CU overhead -> ALL 304 CUs / 608 WGs free!):
-        // Emits `n_steps` full back-to-back steps into the 4096-slot HW AQL ring,
-        // rings the HW doorbell ONCE, and exits immediately so persistent_layer_m8 owns 100% of all 304 CUs!
-        if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
-        __syncthreads();
-        for (int s = 0; s < n_steps; ++s) {
-            bool is_last_step = (s == n_steps - 1);
-            emit_program_wave64(q_exp, cur_exp, exp_ops, n_exp_ops, is_last_step, is_last_step, &disps);
-        }
-        if (lane == 0) tel->steps_done = uint32_t(n_steps);
-    } else if (mode == 1) {
-        // Lock-Step Continuous Batching: every 2048-tok prefill chunk stalls all ranks' express steps!
-        uint64_t t_pre_start = 0;
-        int chunks_left = 0;
-        for (int s = 0; s < n_steps; ++s) {
-            if (s == prefill_inject_step) { chunks_left = prefill_chunks; t_pre_start = hw_clock(); }
-            if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
-            __syncthreads();
-            uint64_t t0 = hw_clock();
-            if (chunks_left > 0) {
-                emit_program_wave64(q_exp, cur_exp, blk_ops, n_blk_ops, true, true, &disps);
-                if (lane == 0) aql_wait(q_exp);
-                __syncthreads();
-                chunks_left--;
-                if (chunks_left == 0 && lane == 0) tel->bulk_total_cycles = hw_clock() - t_pre_start;
-            }
-            emit_program_wave64(q_exp, cur_exp, exp_ops, n_exp_ops, true, true, &disps);
-            if (lane == 0) aql_wait(q_exp);
-            __syncthreads();
-            if (lane == 0 && s < 128) {
-                tel->step_cycles[s] = hw_clock() - t0;
-                tel->steps_done = uint32_t(s + 1);
-            }
-        }
-    } else if (mode == 2) {
-        // NON-BATCHING AQL PACKET SWITCH:
-        // LOW-prio queue streams 16K prefill chunks in fine bursts (`blk_burst_ops` ops at a time)
-        // while HIGH-prio queue preempts immediately for full 48L+DFlash Express steps!
-        int chunks_left = 0, blk_pos = 0;
-        bool blk_inflight = false;
-        uint64_t t_pre_start = 0;
-        for (int s = 0; s < n_steps; ++s) {
-            if (s == prefill_inject_step) { chunks_left = prefill_chunks; blk_pos = 0; t_pre_start = hw_clock(); }
-            if (chunks_left > 0 && !blk_inflight) {
-                int take = (n_blk_ops - blk_pos < blk_burst_ops) ? (n_blk_ops - blk_pos) : blk_burst_ops;
-                emit_program_wave64(q_blk, cur_blk, blk_ops + blk_pos, take, true, true, &disps);
-                blk_pos += take;
-                blk_inflight = true;
-            }
-            if (lane == 0) gpu_ctrl_barrier(rank, ++ep, bars);
-            __syncthreads();
-            uint64_t t0 = hw_clock();
-            if (blk_inflight) preempts++;
-            emit_program_wave64(q_exp, cur_exp, exp_ops, n_exp_ops, true, true, &disps);
-            if (lane == 0) aql_wait(q_exp);
-            __syncthreads();
-            if (lane == 0 && s < 128) {
-                tel->step_cycles[s] = hw_clock() - t0;
-                tel->steps_done = uint32_t(s + 1);
-            }
-            if (blk_inflight && aql_done(q_blk)) {
-                blk_inflight = false;
-                if (blk_pos >= n_blk_ops) {
-                    blk_pos = 0; chunks_left--;
-                    if (chunks_left == 0 && lane == 0) tel->bulk_total_cycles = hw_clock() - t_pre_start;
-                }
-            }
-        }
-        // Drain remaining 16K prefill at full 1,216-CU speed
-        while (chunks_left > 0 || blk_inflight) {
-            if (blk_inflight) {
-                if (lane == 0) aql_wait(q_blk);
-                __syncthreads();
-                blk_inflight = false;
-                if (blk_pos >= n_blk_ops) {
-                    blk_pos = 0; chunks_left--;
-                    if (chunks_left == 0 && lane == 0) tel->bulk_total_cycles = hw_clock() - t_pre_start;
-                }
-            }
-            if (chunks_left > 0) {
-                int take = n_blk_ops - blk_pos;
-                emit_program_wave64(q_blk, cur_blk, blk_ops + blk_pos, take, true, true, &disps);
-                blk_pos += take;
-                blk_inflight = true;
-            }
-        }
-    }
-
-    if (lane == 0) {
-        tel->preemptions = preempts;
-        tel->dispatches = disps;
-    }
-}
 
 // ======================================================================================
 // HSA ELF Loader & C ABI Runtime (Supports Arbitrary Multi-Kernel 48L+KV+DFlash Programs!)
@@ -1393,34 +1550,29 @@ static KernelDesc load_kd(hsa_executable_t exe, hsa_agent_t gpu, const char* sym
 struct FullMimoSwitchCtx {
     RuntimeHwPlan plan;
     hsa_agent_t gpu[NGPU];
-    hsa_queue_t *q_exp[NGPU], *q_exp_spatial[NGPU], *q_exp_spatial_wide[NGPU], *q_blk[NGPU];
-    hsa_signal_t sig_exp[NGPU], sig_exp_spatial[NGPU], sig_exp_spatial_wide[NGPU], sig_blk[NGPU];
-    AqlQueueDev dq_exp[NGPU], dq_exp_spatial[NGPU], dq_exp_spatial_wide[NGPU], dq_blk[NGPU];
+    hsa_queue_t *q_exp[NGPU], *q_exp_spatial[NGPU], *q_exp_spatial_wide[NGPU];
+    hsa_signal_t sig_exp[NGPU], sig_exp_spatial[NGPU], sig_exp_spatial_wide[NGPU];
     bool spatial_q_valid = false;
     bool spatial_wide_q_valid = false;
     uint32_t* d_decode_active[NGPU]{};  // Per-GPU [1] uint32 system-coherent decode-active flag
     uint64_t* d_gate_stats[NGPU]{};     // Per-GPU [4] uint64: [0]=waits, [1]=wait_cyc, [2]=timeouts, [3]=passes
     FullMimoKernelTable kt[NGPU];
-    hipStream_t streams[NGPU];
-    CtrlBarPtrs ctrl_bar;
-    TelemetryFull* d_tel[NGPU];
-    // Per-GPU device program buffers (exp_ops + blk_ops + HBM3e kernarg pool!)
-    AqlOpDesc* d_exp_ops[NGPU];
-    AqlOpDesc* d_blk_ops[NGPU];
-    KernArgSlot* d_ka_pool[NGPU]; // 4096 slots per GPU
-    int n_exp_ops[NGPU];
-    int n_blk_ops[NGPU];
+    KernArgSlot* d_ka_pool[NGPU];       // 4096 slots per GPU for solo Express AQL
     int ka_used[NGPU];
     std::vector<AqlOpDesc> h_exp_ops[NGPU];
-    std::vector<AqlOpDesc> h_blk_ops[NGPU];
     std::vector<AqlOpDesc> h_sp_exp_ops[NGPU];
     std::vector<AqlOpDesc> h_sp_exp_wide_ops[NGPU];
     Ep4IpcBuf ep4_ipc[NGPU];
-    // Dedicated 1-op kernarg slot + scratch op per GPU for standalone full4g_run_tp4_ar_bf16()
-    // (never collides with d_ka_pool[g] / h_exp_ops[g] / h_blk_ops[g]!).
-    KernArgSlot* d_ar_ka[NGPU];
-    // Per-GPU flag: the eight XCCs are evenly assigned to the local and peer buckets.
-    bool aid_routing_valid[NGPU];
+    // Multi-program AQL registry (zero-graph interactive batched decode programs, each with own HBM3e kernarg slab!)
+    struct CompiledProg {
+        std::vector<AqlOpDesc> h_ops[NGPU];
+        std::vector<KernArgSlot> h_ka[NGPU];
+        KernArgSlot* d_ka[NGPU]{};
+        bool finalized = false;
+    };
+    int next_prog_id = 1;
+    std::unordered_map<int, std::unique_ptr<CompiledProg>> progs;
+    int active_async_lane = 0;  // 0=FullChip, 1=SpatialExpress, 2=SpatialExpressWide
 };
 
 static FullMimoSwitchCtx* gf = nullptr;
@@ -1509,6 +1661,17 @@ enum FluidKernelId : int {
     K_DRAFT_HEAD_I8_1K_V2 = 79,
     K_TV_I8_VERIFY_NORES = 80,
     K_GLUE_DECODE_GATE_WRITE = 81,
+    K_VERIFY_ATTN_FULL_B4_1L = 82,
+    K_VERIFY_ATTN_FULL_B4_1L_FP8 = 83,
+    K_VERIFY_ATTN_DFLASH_B4_1L = 84,
+    K_DRAFT_HEAD_I8_1K_V2_M16 = 85,
+    K_GLUE_BATCH_BUILD_VERIFY_META = 86,
+    K_GLUE_BATCH_COPY_VERIFY_KV = 87,
+    K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE = 88,
+    K_GLUE_BATCH_BUILD_DRAFT_META = 89,
+    K_GLUE_BATCH_COPY_DRAFT_KV = 90,
+    K_GLUE_BATCH_DRAFT_POST_ADVANCE = 91,
+    K_GLUE_BATCH_ACCUM_AFFINITY = 92,
 };
 static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
     switch (kid) {
@@ -1594,6 +1757,17 @@ static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
         case K_DRAFT_HEAD_I8_1K_V2:           return kt.draft_head_i8_1k_v2;
         case K_TV_I8_VERIFY_NORES:            return kt.tv_i8_verify_nores;
         case K_GLUE_DECODE_GATE_WRITE:        return kt.glue_decode_gate_write;
+        case K_VERIFY_ATTN_FULL_B4_1L:          return kt.verify_attn_full_b4_1l;
+        case K_VERIFY_ATTN_FULL_B4_1L_FP8:      return kt.verify_attn_full_b4_1l_fp8;
+        case K_VERIFY_ATTN_DFLASH_B4_1L:        return kt.verify_attn_dflash_b4_1l;
+        case K_DRAFT_HEAD_I8_1K_V2_M16:         return kt.draft_head_i8_1k_v2_m16;
+        case K_GLUE_BATCH_BUILD_VERIFY_META:    return kt.glue_batch_build_verify_meta;
+        case K_GLUE_BATCH_COPY_VERIFY_KV:       return kt.glue_batch_copy_verify_kv;
+        case K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE:return kt.glue_batch_greedy_verify_advance;
+        case K_GLUE_BATCH_BUILD_DRAFT_META:     return kt.glue_batch_build_draft_meta;
+        case K_GLUE_BATCH_COPY_DRAFT_KV:        return kt.glue_batch_copy_draft_kv;
+        case K_GLUE_BATCH_DRAFT_POST_ADVANCE:   return kt.glue_batch_draft_post_advance;
+        case K_GLUE_BATCH_ACCUM_AFFINITY:       return kt.glue_batch_accum_affinity;
         default: return {};
     }
 }
@@ -1623,29 +1797,18 @@ extern "C" int full4g_init(
         return -1;
     }
 
-    auto make_q = [](hsa_agent_t dev, hsa_queue_t** qout, hsa_signal_t* sigout, AqlQueueDev* dq, hsa_amd_queue_priority_t prio) {
+    auto make_q = [](hsa_agent_t dev, hsa_queue_t** qout, hsa_signal_t* sigout, hsa_amd_queue_priority_t prio) {
         hsa_queue_create(dev, 8192, HSA_QUEUE_TYPE_MULTI, nullptr, nullptr, UINT32_MAX, UINT32_MAX, qout);
         hsa_amd_queue_set_priority(*qout, prio);
         hsa_signal_create(0, 0, nullptr, sigout);
-        amd_queue_t* aq = reinterpret_cast<amd_queue_t*>(*qout);
-        amd_signal_t* db = reinterpret_cast<amd_signal_t*>((*qout)->doorbell_signal.handle);
-        amd_signal_t* cs = reinterpret_cast<amd_signal_t*>(sigout->handle);
-        dq->pkts = (hsa_kernel_dispatch_packet_t*)(*qout)->base_address;
-        dq->q_mask = (*qout)->size - 1u;
-        dq->write_disp_id = (uint64_t*)&aq->write_dispatch_id;
-        dq->doorbell_mmio = (uint64_t*)db->hardware_doorbell_ptr;
-        dq->comp_sig_val = (int64_t*)&cs->value;
-        dq->comp_sig_handle = sigout->handle;
     };
 
     for (int g = 0; g < NGPU; ++g) {
         (void)hipSetDevice(g);
-        (void)hipStreamCreate(&gf->streams[g]);
         gf->gpu[g] = gpus.devs[g];
-        make_q(gf->gpu[g], &gf->q_exp[g], &gf->sig_exp[g], &gf->dq_exp[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
-        make_q(gf->gpu[g], &gf->q_exp_spatial[g], &gf->sig_exp_spatial[g], &gf->dq_exp_spatial[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
-        make_q(gf->gpu[g], &gf->q_exp_spatial_wide[g], &gf->sig_exp_spatial_wide[g], &gf->dq_exp_spatial_wide[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
-        make_q(gf->gpu[g], &gf->q_blk[g], &gf->sig_blk[g], &gf->dq_blk[g], HSA_AMD_QUEUE_PRIORITY_LOW);
+        make_q(gf->gpu[g], &gf->q_exp[g], &gf->sig_exp[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
+        make_q(gf->gpu[g], &gf->q_exp_spatial[g], &gf->sig_exp_spatial[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
+        make_q(gf->gpu[g], &gf->q_exp_spatial_wide[g], &gf->sig_exp_spatial_wide[g], HSA_AMD_QUEUE_PRIORITY_HIGH);
         (void)hipMalloc(&gf->d_decode_active[g], 64);
         (void)hipMemset(gf->d_decode_active[g], 0, 64);
         (void)hipMalloc(&gf->d_gate_stats[g], 64);
@@ -1656,12 +1819,8 @@ extern "C" int full4g_init(
                 gf->q_exp_spatial[g],
                 static_cast<uint32_t>(gf->plan.spatial_cu_mask_words * 32),
                 gf->plan.spatial_decode_mask_per_gpu[g]);
-            hsa_status_t st_b = hsa_amd_queue_cu_set_mask(
-                gf->q_blk[g],
-                static_cast<uint32_t>(gf->plan.spatial_cu_mask_words * 32),
-                gf->plan.spatial_bulk_mask_per_gpu[g]);
-            if (g == 0) gf->spatial_q_valid = (st_e == HSA_STATUS_SUCCESS && st_b == HSA_STATUS_SUCCESS);
-            else gf->spatial_q_valid = gf->spatial_q_valid && (st_e == HSA_STATUS_SUCCESS && st_b == HSA_STATUS_SUCCESS);
+            if (g == 0) gf->spatial_q_valid = (st_e == HSA_STATUS_SUCCESS);
+            else gf->spatial_q_valid = gf->spatial_q_valid && (st_e == HSA_STATUS_SUCCESS);
         }
         if (gf->plan.spatial_wide_valid && gf->plan.spatial_cu_mask_words > 0) {
             hsa_status_t st_w = hsa_amd_queue_cu_set_mask(
@@ -1786,33 +1945,22 @@ extern "C" int full4g_init(
         kt.glue_chain16_stage2_pre      = lk(e_glue, "fluid_chain16_stage2_pre_kernel.kd");
         kt.glue_chain16_combine         = lk(e_glue, "fluid_chain16_combine_kernel.kd");
         kt.glue_decode_gate_write       = lk(e_glue, "fluid_decode_gate_write_kernel.kd");
+        // Interactive batched AQL (B=2..4, M<=16) kernels
+        kt.verify_attn_full_b4_1l     = lk(e_va, "_ZN16mimo_verify_attn36mimo_verify_attn_gqa_q8_32x32_stage1ILi192ELi4ELi8ELb1ELb1ELi0ELb1EEEvNS_6ParamsE.kd");
+        kt.verify_attn_full_b4_1l_fp8 = lk(e_va, "_ZN16mimo_verify_attn36mimo_verify_attn_gqa_q8_32x32_stage1ILi192ELi4ELi8ELb1ELb1ELi1ELb1EEEvNS_6ParamsE.kd");
+        kt.verify_attn_dflash_b4_1l   = lk(e_va, "_ZN16mimo_verify_attn45mimo_verify_attn_dflash_4w_tpar64_2buf_stage1ILb1ELb1EEEvNS_6ParamsE.kd");
+        kt.draft_head_i8_1k_v2_m16    = lk(e_dh, "_ZN15mimo_draft_head31mimo_draft_head_i8_1k_v2_kernelILi1ELb0EEEvNS_6ParamsE.kd");
+        kt.glue_batch_build_verify_meta     = lk(e_glue, "fluid_batch_build_verify_meta_kernel.kd");
+        kt.glue_batch_copy_verify_kv        = lk(e_glue, "fluid_batch_copy_verify_kv_kernel.kd");
+        kt.glue_batch_greedy_verify_advance = lk(e_glue, "fluid_batch_greedy_verify_advance_kernel.kd");
+        kt.glue_batch_build_draft_meta      = lk(e_glue, "fluid_batch_build_draft_meta_kernel.kd");
+        kt.glue_batch_copy_draft_kv         = lk(e_glue, "fluid_batch_copy_draft_kv_kernel.kd");
+        kt.glue_batch_draft_post_advance    = lk(e_glue, "fluid_batch_draft_post_advance_kernel.kd");
+        kt.glue_batch_accum_affinity        = lk(e_glue, "fluid_batch_accum_affinity_kernel.kd");
 
-        // Allocate HBM3e kernarg pool and program op tables.
-        (void)hipMalloc(&gf->d_exp_ops[g], 4096 * sizeof(AqlOpDesc));
-        (void)hipMalloc(&gf->d_blk_ops[g], 1024 * sizeof(AqlOpDesc));
+        // Allocate HBM3e kernarg pool for solo Express AQL.
         (void)hipMalloc(&gf->d_ka_pool[g], 4096 * sizeof(KernArgSlot));
         (void)hipMemset(gf->d_ka_pool[g], 0, 4096 * sizeof(KernArgSlot));
-        (void)hipMalloc(&gf->d_ar_ka[g],   sizeof(KernArgSlot));
-        (void)hipMemset(gf->d_ar_ka[g], 0, sizeof(KernArgSlot));
-        // Exactly one bucket per rank, including the local (-1) bucket.
-        {
-            int cnt[NGPU]{};
-            bool ok = gf->plan.num_xccs == 8 && (NGPU == 8 || gf->plan.num_aids == 4);
-            for (int x = 0; x < 8 && ok; ++x) {
-                int p = gf->plan.xcc_peer_map[g][x];
-                int b = (p >= 0 && p < NGPU) ? p : g;
-                if (p < -1 || p >= NGPU || p == g) { ok = false; break; }
-                cnt[b]++;
-            }
-            for (int b = 0; b < NGPU && ok; ++b) {
-                if (cnt[b] != 8 / NGPU) ok = false;
-            }
-            gf->aid_routing_valid[g] = ok;
-        }
-        (void)hipMalloc(&gf->ctrl_bar.p[g], 256 * sizeof(uint32_t));
-        (void)hipMemset(gf->ctrl_bar.p[g], 0, 256 * sizeof(uint32_t));
-        (void)hipMalloc(&gf->d_tel[g],     sizeof(TelemetryFull));
-
         // Allocate two IPC ring slots per rank for expert dispatch and combine.
         auto& b = gf->ep4_ipc[g];
         (void)hipMalloc(&b.disp_fp8,   2ULL * NGPU * MAX_LOCAL_M * H_DIM);
@@ -1830,8 +1978,6 @@ extern "C" int full4g_init(
         (void)hipMemset(b.local_bar,  0, 256 * sizeof(uint32_t));
 
         gf->ka_used[g] = 0;
-        gf->n_exp_ops[g] = 0;
-        gf->n_blk_ops[g] = 0;
         (void)hipStreamSynchronize(nullptr);
     }
     return 0;
@@ -1926,12 +2072,9 @@ extern "C" void full4g_reset_programs() {
     if (!gf) return;
     for (int g = 0; g < NGPU; ++g) {
         gf->h_exp_ops[g].clear();
-        gf->h_blk_ops[g].clear();
         gf->h_sp_exp_ops[g].clear();
         gf->h_sp_exp_wide_ops[g].clear();
         gf->ka_used[g] = 0;
-        gf->n_exp_ops[g] = 0;
-        gf->n_blk_ops[g] = 0;
     }
 }
 
@@ -1972,118 +2115,14 @@ extern "C" int full4g_add_op(
     op.barrier = uint16_t(barrier ? 1 : 0);
     op.acq_scope = uint16_t(acq_scope);
     op.rel_scope = uint16_t(rel_scope);
-    if (is_blk == 1) gf->h_blk_ops[g].push_back(op);
-    else if (is_blk == 2) gf->h_sp_exp_ops[g].push_back(op);
+    if (is_blk == 2) gf->h_sp_exp_ops[g].push_back(op);
     else if (is_blk == 3) gf->h_sp_exp_wide_ops[g].push_back(op);
     else gf->h_exp_ops[g].push_back(op);
     return 0;
 }
 
 extern "C" int full4g_finalize_programs() {
-    if (!gf) return -1;
-    for (int g = 0; g < NGPU; ++g) {
-        (void)hipSetDevice(g);
-        gf->n_exp_ops[g] = (int)gf->h_exp_ops[g].size();
-        gf->n_blk_ops[g] = (int)gf->h_blk_ops[g].size();
-        if (gf->n_exp_ops[g] > 0) {
-            (void)hipMemcpy(gf->d_exp_ops[g], gf->h_exp_ops[g].data(),
-                            gf->n_exp_ops[g] * sizeof(AqlOpDesc), hipMemcpyHostToDevice);
-        }
-        if (gf->n_blk_ops[g] > 0) {
-            (void)hipMemcpy(gf->d_blk_ops[g], gf->h_blk_ops[g].data(),
-                            gf->n_blk_ops[g] * sizeof(AqlOpDesc), hipMemcpyHostToDevice);
-        }
-    }
-    return 0;
-}
-
-extern "C" int full4g_run(
-    int mode, int n_steps, int prefill_inject_step, int prefill_chunks, int blk_burst_ops,
-    double* out_p50_ms, double* out_p95_ms, double* out_max_ms, double* out_bulk_ms,
-    uint32_t* out_preempts, uint32_t* out_disps) {
-
-    if (!gf) return -1;
-    for (int g = 0; g < NGPU; ++g) {
-        (void)hipSetDevice(g);
-        (void)hipMemset(gf->ctrl_bar.p[g], 0, 256 * sizeof(uint32_t));
-        (void)hipMemset(gf->d_tel[g], 0, sizeof(TelemetryFull));
-    }
-    auto t_wall0 = std::chrono::steady_clock::now();
-    for (int g = 0; g < NGPU; ++g) {
-        (void)hipSetDevice(g);
-        hipLaunchKernelGGL(
-            gpu4_full_mimo_controller, dim3(1), dim3(64), 0, gf->streams[g],
-            g, gf->dq_exp[g], gf->dq_blk[g],
-            gf->d_exp_ops[g], gf->n_exp_ops[g],
-            gf->d_blk_ops[g], gf->n_blk_ops[g], blk_burst_ops,
-            gf->ctrl_bar,
-            mode, n_steps, prefill_inject_step, prefill_chunks, gf->d_tel[g]);
-    }
-    for (int g = 0; g < NGPU; ++g) {
-        (void)hipSetDevice(g);
-        hipError_t e = hipStreamSynchronize(gf->streams[g]);
-        if (e != hipSuccess) { fprintf(stderr, "GPU %d sync err: %s\n", g, hipGetErrorString(e)); return -1; }
-    }
-    if (mode == 3) {
-        // Wait on HSA completion signals for all ranks (the controller already exited).
-        for (int g = 0; g < NGPU; ++g) {
-            hsa_signal_wait_scacquire(gf->sig_exp[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
-        }
-        auto t_wall1 = std::chrono::steady_clock::now();
-        double avg_ms = std::chrono::duration<double, std::milli>(t_wall1 - t_wall0).count() / std::max(1, n_steps);
-        *out_p50_ms = avg_ms;
-        *out_p95_ms = avg_ms;
-        *out_max_ms = avg_ms;
-        *out_bulk_ms = 0.0;
-        *out_preempts = 0;
-        *out_disps = uint32_t(gf->n_exp_ops[0] * n_steps);
-        return 0;
-    }
-
-    TelemetryFull ht{};
-    (void)hipSetDevice(0);
-    (void)hipMemcpy(&ht, gf->d_tel[0], sizeof(TelemetryFull), hipMemcpyDeviceToHost);
-    std::vector<double> ms;
-    for (uint32_t i = 0; i < ht.steps_done; ++i) ms.push_back(ht.step_cycles[i] * 1e-5);
-    std::sort(ms.begin(), ms.end());
-    *out_p50_ms = ms.empty() ? 0.0 : ms[ms.size() / 2];
-    *out_p95_ms = ms.empty() ? 0.0 : ms[(size_t)(ms.size() * 0.95)];
-    *out_max_ms = ms.empty() ? 0.0 : ms.back();
-    *out_bulk_ms = ht.bulk_total_cycles * 1e-5;
-    *out_preempts = ht.preemptions;
-    *out_disps = ht.dispatches;
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-// Production Laminar serving entrypoints:
-//   - full4g_run_express_burst(n_steps): zero-CU fire-and-exit burst on the
-//     high-priority AQL ring (returns elapsed ms + dispatched ops).
-//   - full4g_submit_bulk_async(): enqueues the prepared low-priority bulk
-//     program on all ranks without blocking the host, so the scheduler can
-//     interleave high-priority express decode bursts while prefill runs!
-//   - full4g_bulk_done() / full4g_wait_bulk(): non-blocking poll & wait.
-//   - full4g_update_op_karg(g, op_idx, is_blk, data, bytes, cov5_off):
-//     in-place kernarg slot update for zero-rebuild dynamic step dispatch.
-// ---------------------------------------------------------------------------
-extern "C" int full4g_update_op_karg(
-    int g, int is_blk, int op_idx, const void* karg_data, int karg_bytes, int cov5_off) {
-    if (!gf || g < 0 || g >= NGPU || karg_bytes > 960) return -1;
-    auto& vec = is_blk ? gf->h_blk_ops[g] : gf->h_exp_ops[g];
-    if (op_idx < 0 || op_idx >= (int)vec.size()) return -2;
-    const AqlOpDesc& op = vec[op_idx];
-    KernArgSlot host_slot{};
-    if (karg_data && karg_bytes > 0) memcpy(host_slot.bytes, karg_data, karg_bytes);
-    if (cov5_off > 0 && static_cast<size_t>(cov5_off) + sizeof(Cov5HiddenArgs) <= sizeof(KernArgSlot)) {
-        Cov5HiddenArgs h{};
-        h.block_count_x = op.gx; h.block_count_y = op.gy; h.block_count_z = op.gz;
-        h.group_size_x = op.wg_x; h.group_size_y = 1u; h.group_size_z = 1u;
-        h.grid_dims = op.dims;
-        memcpy(host_slot.bytes + cov5_off, &h, sizeof(Cov5HiddenArgs));
-    }
-    (void)hipSetDevice(g);
-    (void)hipMemcpy(reinterpret_cast<void*>(op.karg), &host_slot, sizeof(KernArgSlot), hipMemcpyHostToDevice);
-    return 0;
+    return gf ? 0 : -1;
 }
 
 static void host_emit_aql_program(
@@ -2196,130 +2235,151 @@ extern "C" int full4g_run_express_burst_ex(int n_steps, int use_spatial, double*
     return 0;
 }
 
-extern "C" int full4g_run_express_burst(int n_steps, double* out_elapsed_ms) {
-    return full4g_run_express_burst_ex(n_steps, 0, out_elapsed_ms);
-}
-
-extern "C" int full4g_submit_bulk_async() {
-    if (!gf) return -1;
-    for (int g = 0; g < NGPU; ++g) {
-        host_emit_aql_program(gf->q_blk[g], gf->sig_blk[g], gf->h_blk_ops[g], 1);
-    }
-    return 0;
-}
-
-extern "C" int full4g_bulk_done() {
-    if (!gf) return 1;
-    for (int g = 0; g < NGPU; ++g) {
-        if (hsa_signal_load_scacquire(gf->sig_blk[g]) != 0) return 0;
-    }
-    return 1;
-}
-
-extern "C" int full4g_wait_bulk() {
-    if (!gf) return -1;
-    for (int g = 0; g < NGPU; ++g) {
-        hsa_signal_wait_scacquire(gf->sig_blk[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
-    }
-    return 0;
-}
 
 // ---------------------------------------------------------------------------
-// Standalone 1-hop xGMI BF16 All-Reduce over the already-initialized
-// HSA/AQL Express queues and per-rank EP IPC buffers (no extra startup profiling).
-//
-// - p.epoch = 0 uses the kernel's shared monotonic auto-epoch counter across both
-//   standalone prefill/decode calls AND K_XGMI_TP4_AR_BF16 ops inside
-//   Express AQL bursts — zero epoch or ring-slot collisions!
-// - Automatically chunks M > MAX_LOCAL_M (512) into <= 512-row slices.
-// - Supports in-place (in_ptrs[g] == out_ptrs[g]) and out-of-place buffers.
-// - Writes AMDGPU cov5 hidden kernargs immediately after Ep4Params.
-// - Caller must ensure prior HIP stream work producing `in_ptrs` has completed
-//   (or pass non-null `hipStream_t*` via AqlRuntime::launch_tp4_ar_bf16).
+// Multi-Program Zero-Graph HSA/AQL API (for interactive batched B=2..4, M<=16)
+// Each compiled program owns its own HBM3e kernarg slab (zero collision with
+// solo Express AQL pool), supports async launch + wait for 1-step-ahead shadow
+// streaming, and runs on FullChip / SpatialExpress / SpatialExpressWide queues!
 // ---------------------------------------------------------------------------
-extern "C" int full4g_run_tp4_ar_bf16(
-    int M, const uint64_t* in_ptrs, const uint64_t* out_ptrs) {
-    if (!gf || !in_ptrs || !out_ptrs || M < 0) return -1;
-    if (M == 0) return 0;
+extern "C" int full4g_prog_create() {
+    if (!gf) return -1;
+    int id = gf->next_prog_id++;
+    gf->progs.emplace(id, std::make_unique<FullMimoSwitchCtx::CompiledProg>());
+    return id;
+}
 
-    bool all_aid_ok = true;
+extern "C" void full4g_prog_destroy(int prog_id) {
+    if (!gf) return;
+    auto it = gf->progs.find(prog_id);
+    if (it == gf->progs.end()) return;
     for (int g = 0; g < NGPU; ++g) {
-        if (gf->kt[g].xgmi_tp4_ar_bf16.obj == 0) return -2;
-        if (!gf->aid_routing_valid[g]) all_aid_ok = false;
-    }
-
-    constexpr int kCov5Off = static_cast<int>(sizeof(Ep4Params));
-    static_assert(kCov5Off == (NGPU == 4 ? 464 : 816), "Ep4Params cov5 hidden args offset mismatch");
-    static_assert(kCov5Off + static_cast<int>(sizeof(Cov5HiddenArgs)) <= static_cast<int>(sizeof(KernArgSlot)),
-                  "Ep4Params + Cov5HiddenArgs exceeds KernArgSlot");
-
-    for (int row_off = 0; row_off < M; row_off += MAX_LOCAL_M) {
-        const int chunk_m = std::min(MAX_LOCAL_M, M - row_off);
-        const uint32_t gx = (chunk_m <= 32) ? 64u : 256u;
-        const uint16_t wg_x = 256u;
-        // Both grid sizes are divisible by NGPU; routing also needs M > 16 and balanced buckets.
-        const int rmode = (all_aid_ok && chunk_m > 16) ? 1 : 0;
-        const size_t byte_off = static_cast<size_t>(row_off) * static_cast<size_t>(H_DIM) * sizeof(uint16_t);
-
-        AqlOpDesc ops[NGPU];
-        for (int g = 0; g < NGPU; ++g) {
-            Ep4Params p{};
-            p.rank = g;
-            p.M_local = chunk_m;
-            p.epoch = 0u;  // Use the kernel's monotonic auto-epoch.
-            for (int q = 0; q < NGPU; ++q) {
-                p.fast_bw_xcc[q] = gf->plan.fast_bw_xcc[g][q];
-                p.fast_lat_xcc[q] = gf->plan.fast_lat_xcc[g][q];
-                p.ipc[q] = gf->ep4_ipc[q];
-            }
-            for (int x = 0; x < 8; ++x) {
-                p.xcc_peer_map[x] = gf->plan.xcc_peer_map[g][x];
-            }
-            p.routing_mode = rmode;
-            p.ep_y_in = reinterpret_cast<const uint16_t*>(in_ptrs[g] + byte_off);
-            p.y_local_out = reinterpret_cast<uint16_t*>(out_ptrs[g] + byte_off);
-
-            KernArgSlot host_slot{};
-            std::memcpy(host_slot.bytes, &p, sizeof(Ep4Params));
-            Cov5HiddenArgs h{};
-            h.block_count_x = gx;
-            h.block_count_y = 1u;
-            h.block_count_z = 1u;
-            h.group_size_x = wg_x;
-            h.group_size_y = 1u;
-            h.group_size_z = 1u;
-            h.grid_dims = 1u;
-            std::memcpy(host_slot.bytes + kCov5Off, &h, sizeof(Cov5HiddenArgs));
-
+        if (it->second->d_ka[g]) {
             (void)hipSetDevice(g);
-            hipError_t cerr = hipMemcpy(gf->d_ar_ka[g], &host_slot, sizeof(KernArgSlot), hipMemcpyHostToDevice);
-            if (cerr != hipSuccess) return -3;
-
-            const KernelDesc& kd = gf->kt[g].xgmi_tp4_ar_bf16;
-            AqlOpDesc op{};
-            op.kobj = kd.obj;
-            op.karg = reinterpret_cast<uint64_t>(gf->d_ar_ka[g]);
-            op.gx = gx;
-            op.gy = 1u;
-            op.gz = 1u;
-            op.wg_x = wg_x;
-            op.dims = 1u;
-            op.prv = kd.prv;
-            op.grp = kd.grp;
-            op.barrier = 1u;
-            op.acq_scope = uint16_t(HSA_FENCE_SCOPE_SYSTEM);
-            op.rel_scope = uint16_t(HSA_FENCE_SCOPE_SYSTEM);
-            ops[g] = op;
-        }
-
-        // Emit 1 AQL packet per GPU back-to-back so all ranks enter xGMI AR simultaneously.
-        for (int g = 0; g < NGPU; ++g) {
-            host_emit_aql_program(gf->q_exp[g], gf->sig_exp[g], &ops[g], 1, 1);
-        }
-        for (int g = 0; g < NGPU; ++g) {
-            hsa_signal_wait_scacquire(gf->sig_exp[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
+            (void)hipFree(it->second->d_ka[g]);
+            it->second->d_ka[g] = nullptr;
         }
     }
-    (void)hipSetDevice(0);
+    gf->progs.erase(it);
+}
+
+extern "C" int full4g_prog_add_op(
+    int prog_id, int g, int kid,
+    const void* karg_data, int karg_bytes, int cov5_off,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg_x,
+    int barrier, int acq_scope, int rel_scope) {
+    if (!gf || g < 0 || g >= NGPU || karg_bytes > 960) return -1;
+    auto it = gf->progs.find(prog_id);
+    if (it == gf->progs.end() || it->second->finalized) return -2;
+    KernelDesc kd = get_kd_by_id(gf->kt[g], kid);
+    if (kd.obj == 0) {
+        fprintf(stderr, "FATAL: full4g_prog_add_op kernel id %d not loaded on GPU %d\n", kid, g);
+        return -3;
+    }
+    auto& prog = *it->second;
+    KernArgSlot host_slot{};
+    if (karg_data && karg_bytes > 0) memcpy(host_slot.bytes, karg_data, karg_bytes);
+    uint16_t dims = (gz > 1) ? 3u : ((gy > 1) ? 2u : 1u);
+    if (cov5_off > 0 && static_cast<size_t>(cov5_off) + sizeof(Cov5HiddenArgs) <= sizeof(KernArgSlot)) {
+        Cov5HiddenArgs h{};
+        h.block_count_x = gx; h.block_count_y = gy; h.block_count_z = gz;
+        h.group_size_x = wg_x; h.group_size_y = 1u; h.group_size_z = 1u;
+        h.grid_dims = dims;
+        memcpy(host_slot.bytes + cov5_off, &h, sizeof(Cov5HiddenArgs));
+    }
+    const size_t slot_idx = prog.h_ka[g].size();
+    prog.h_ka[g].push_back(host_slot);
+
+    AqlOpDesc op{};
+    op.kobj = kd.obj;
+    op.karg = slot_idx;  // patched to device address in full4g_prog_finalize()
+    op.gx = gx; op.gy = gy; op.gz = gz;
+    op.wg_x = wg_x; op.dims = dims;
+    op.prv = kd.prv; op.grp = kd.grp;
+    op.barrier = uint16_t(barrier ? 1 : 0);
+    op.acq_scope = uint16_t(acq_scope);
+    op.rel_scope = uint16_t(rel_scope);
+    prog.h_ops[g].push_back(op);
+    return 0;
+}
+
+extern "C" int full4g_prog_finalize(int prog_id) {
+    if (!gf) return -1;
+    auto it = gf->progs.find(prog_id);
+    if (it == gf->progs.end()) return -2;
+    auto& prog = *it->second;
+    if (prog.finalized) return 0;
+    for (int g = 0; g < NGPU; ++g) {
+        const size_t n = prog.h_ka[g].size();
+        if (n == 0) continue;
+        (void)hipSetDevice(g);
+        if (hipMalloc(&prog.d_ka[g], n * sizeof(KernArgSlot)) != hipSuccess) return -3;
+        if (hipMemcpy(prog.d_ka[g], prog.h_ka[g].data(), n * sizeof(KernArgSlot), hipMemcpyHostToDevice) != hipSuccess) return -4;
+        for (auto& op : prog.h_ops[g]) {
+            op.karg = reinterpret_cast<uint64_t>(prog.d_ka[g] + op.karg);
+        }
+        prog.h_ka[g].clear();
+        prog.h_ka[g].shrink_to_fit();
+    }
+    prog.finalized = true;
+    return 0;
+}
+
+extern "C" int full4g_prog_launch_async(int prog_id, int n_steps, int use_spatial) {
+    if (!gf || n_steps <= 0) return -1;
+    auto it = gf->progs.find(prog_id);
+    if (it == gf->progs.end() || !it->second->finalized) return -2;
+    const bool sp_wide = (use_spatial == 2 && gf->spatial_wide_q_valid);
+    const bool sp_pri  = ((use_spatial == 1 || (use_spatial == 2 && !sp_wide)) && gf->spatial_q_valid);
+    hsa_queue_t** qs = sp_wide ? gf->q_exp_spatial_wide : (sp_pri ? gf->q_exp_spatial : gf->q_exp);
+    hsa_signal_t* sigs = sp_wide ? gf->sig_exp_spatial_wide : (sp_pri ? gf->sig_exp_spatial : gf->sig_exp);
+    gf->active_async_lane = sp_wide ? 2 : (sp_pri ? 1 : 0);
+    const auto& prog = *it->second;
+    static const bool prof = (std::getenv("LAMINAR_PROFILE_BATCH_AQL") != nullptr);
+    static int prof_done = 0;
+    if (__builtin_expect(prof && prof_done < 2, 0)) {
+        ++prof_done;
+        const size_t n_ops = prog.h_ops[0].size();
+        std::vector<std::pair<double, int>> times;
+        times.reserve(n_ops);
+        for (int s = 0; s < n_steps; ++s) {
+            for (size_t i = 0; i < n_ops; ++i) {
+                auto ts0 = std::chrono::steady_clock::now();
+                for (int g = 0; g < NGPU; ++g) {
+                    host_emit_aql_program(qs[g], sigs[g], &prog.h_ops[g][i], 1, 1);
+                }
+                for (int g = 0; g < NGPU; ++g) {
+                    hsa_signal_wait_scacquire(sigs[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
+                }
+                if (s == 0) {
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                    times.push_back({ms, static_cast<int>(i)});
+                }
+            }
+        }
+        double sum = 0.0;
+        for (const auto& [m, _] : times) sum += m;
+        std::sort(times.begin(), times.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::fprintf(stderr, "[BATCH AQL PROF] prog=%d n_ops=%zu sum=%.2fms top-12:", prog_id, n_ops, sum);
+        for (int k = 0; k < 12 && k < static_cast<int>(times.size()); ++k) {
+            int oi = times[k].second;
+            std::fprintf(stderr, " op[%d]=%.3fms(gx=%u)", oi, times[k].first, prog.h_ops[0][oi].gx);
+        }
+        std::fprintf(stderr, "\n");
+        return 0;
+    }
+    for (int g = 0; g < NGPU; ++g) {
+        host_emit_aql_program(qs[g], sigs[g], prog.h_ops[g], n_steps);
+    }
+    return 0;
+}
+
+extern "C" int full4g_prog_wait() {
+    if (!gf) return -1;
+    const int lane = gf->active_async_lane;
+    hsa_signal_t* sigs = (lane == 2) ? gf->sig_exp_spatial_wide : ((lane == 1) ? gf->sig_exp_spatial : gf->sig_exp);
+    for (int g = 0; g < NGPU; ++g) {
+        hsa_signal_wait_scacquire(sigs[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
+    }
     return 0;
 }

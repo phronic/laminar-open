@@ -24,9 +24,10 @@
 
 | Workload | Execution Mode | Step Latency | Effective TPOT | Aggregate Throughput |
 | :--- | :--- | ---: | ---: | ---: |
-| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16–3.92 ms/step** | **0.52–0.63 ms/tok** | **1,575–1,910 tok/s** |
-| Batched `B=4` | TP4 Persistent Megakernel (`W=4` Pareto) | **5.61 ms/step** | **2.01 ms/tok** | **1,995 tok/s** |
-| Batched `B=8` | TP4 Persistent Megakernel | **8.91 ms/step** | **2.97 ms/tok** | **2,696 tok/s** |
+| Solo `B=1` | Zero-Graph 4-GPU HSA/AQL Packet Switch (`M=8`) | **3.16–3.92 ms/step** | **0.52–0.63 ms/tok** | **1,575–1,910 tok/s** |
+| Batched `B=2` | Zero-Graph 4-GPU HSA/AQL Multi-Program (`W=8, M=16`) | **5.19 ms/step** | **1.51 ms/tok** | **1,281–1,403 tok/s** |
+| Batched `B=4` | Zero-Graph 4-GPU HSA/AQL Multi-Program (`W=4, M=16`) | **5.13 ms/step** | **1.83 ms/tok** | **2,111–2,291 tok/s** |
+| Batched `B=8` | TP4 Persistent Megakernel (`W=4, M=32`) | **8.70 ms/step** | **2.97 ms/tok** | **2,485–2,696 tok/s** |
 | Batched `B=16` | TP4 Persistent Megakernel | **11.22 ms/step** | **3.79 ms/tok** | **4,220 tok/s** |
 | High-batch `B=256` | Live Hot-Switched DP4+EP4 Mega-Graph | **28.37 ms/step** | **11.36 ms/tok** | **22,532 tok/s** |
 | Cold Prefill (`8K`) | FMHA v3 ASM + V17 MXFP4 MoE + AID AR | — | — | **54.9–55.3K tok/s** |
@@ -113,8 +114,11 @@ Instead of launching hundreds of HIP kernels per token through the host driver�
   - **Direct ELF Guard Binding & AMDGPU Cov5 Kernargs**: Resolves the host-pinned `tile_guard` record directly into each loaded HSA executable (`_ZN10tile_guard5g_recE`) so hardware watchdog timeouts stay active under raw AQL dispatch, and packs exact AMDGPU cov5 hidden kernarg headers (`Cov5HiddenArgs`) into pre-compiled HBM3e kernarg slabs (`<0.2 ms` per shape bucket).
   - **Multi-Step GPU-Resident Bursts + Shadow Streaming**: A single host doorbell ring fires up to `8` full speculative verify → greedy/sharded accept → DSpark KV commit → GPU-resident Engram n-gram hash → 3-stage DSpark draft cycles with **zero host synchronization between steps**, while 1-step-ahead async AQL shadow streaming overlaps CPU detokenization & SSE emission with the next GPU burst.
   - **Per-Packet Fence Elision & `barrier=0` Overlap**: Each AQL packet specifies exact `AGENT` vs `NONE` HSA L2 acquire/release scopes (avoiding redundant 32 MiB MALL flushes on XCD-local kernels) and sets `barrier=0` across independent glue/projection ops (`build_swa_idx` ∥ `compute_engram_hashes` ∥ `main_proj`), cutting solo 40-layer+Engram+DSpark latency to **4.62 ms/step** (faster than the previous HIP graph engine on every batch size).
-- **MiMo-V2.6 Zero-CPU HSA/AQL Packet Switch (`aql_full_mimo_4gpu.hip`)**:
-  - Drives all 48 layers + 5-layer DFlash draft + verify-advance directly on hardware AQL queues (`3.16–3.92 ms/step` solo), with GPU-side `decode_gate_set` / `bulk_phase_gate_wait` packets for spatial coexistence and live TP4 ↔ DP4+EP4 hot-switching (`ep4_xgmi_dispatch_fp8_eo` → V17 MXFP4 MoE → `ep4_xgmi_combine_f16_fp8`).
+- **MiMo-V2.6 Zero-Graph HSA/AQL Packet Switch (`aql_full_mimo_4gpu.hip`)**:
+  - Drives both **solo `B=1` (`3.16–3.92 ms/step`)** and **interactive batched `B=1..4` (`M<=16`, `W=2..8`)** decode completely on raw hardware AQL packet queues with **zero HIP graph capture/replay** (`full4g_prog_*` multi-program HBM3e kernarg slabs pre-compiled at startup across `FullChip`, `SpatialExpress`, and `SpatialExpressWide` queues).
+  - Embeds **7 GPU-resident batched glue kernels** (`batch_build_verify_meta`, `batch_copy_verify_kv`, `batch_greedy_verify_advance`, `batch_build_draft_meta`, `batch_copy_draft_kv`, `batch_draft_post_advance`, `batch_accum_affinity`) with `barrier=0` overlap, fused `df_norm` + INT8 draft head, and zero-copy mapped host-coherent ring outputs (eliminating all D2H `hipMemcpyAsync` + `hipStreamSynchronize` stalls between bursts).
+  - Cuts interactive `B=4` (`W=4, M=16`) step latency from **5.38–5.61 ms** (HIP Graph) down to **5.07–5.13 ms/step** (**2,111–2,291 tok/s**, +5–10% vs HIP graphs, `0` cold graph-capture stalls) while keeping `B=4` mixed-length (`512..8K`) decoders under a concurrent cold `8K` prefill shock capped at **35.72 ms max SSE gap** (`0` pauses `>50 ms`).
+  - Coexists cleanly with GPU-side `decode_gate_set` / `bulk_phase_gate_wait` spatial preemption and live TP4 ↔ DP4+EP4 hot-switching (`B>=65`, up to `B=256`).
 
 ### 2. Startup Hardware Auto-Profiling & Spatial Dual-Queue (`hw_profiler.hpp`, `execution_contract.hpp`)
 

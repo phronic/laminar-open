@@ -449,7 +449,6 @@ private:
         uint16_t* attn_out = nullptr;
         uint16_t* dense_out = nullptr;
         uint16_t* dense_gu_tmp = nullptr;
-        uint16_t* dense_act_tmp = nullptr;
         uint16_t* aux_cat = nullptr;
         uint16_t* df_ctx_h = nullptr;
         uint16_t* df_flat_kv = nullptr;
@@ -474,7 +473,6 @@ private:
         uint16_t* pf_res0 = nullptr;         // [16384, 4096] ping-pong residual 0
         uint16_t* pf_res1 = nullptr;         // [16384, 4096] ping-pong residual 1
         uint16_t* pf_norm0 = nullptr;        // [16384, 4096] ping-pong input norm 0
-        uint16_t* pf_norm1 = nullptr;        // [16384, 4096] ping-pong input norm 1
         uint16_t* pf_ffn_in = nullptr;       // [16384, 4096] post-attn norm for MoE
         uint16_t* pf_res_attn = nullptr;     // [16384, 4096] post-attn residual
         uint16_t* pf_moe_out = nullptr;      // [16384, 4096] MoE partial output
@@ -655,6 +653,8 @@ private:
     void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
     void capture_or_launch_draft_graph(int B, int draft_block_size);
     void capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode, ExecutionLane lane = ExecutionLane::FullChip);
+    int get_or_build_batch_aql_prog(int B_pad, int W, ExecutionLane lane);
+    bool can_use_batch_aql(int B_pad, int W, int head_mode) const;
     void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan = nullptr, ExecutionLane lane = ExecutionLane::FullChip);
     void invalidate_gpu_resident_batch_state();
     void run_dflash_draft_batch(
@@ -689,7 +689,6 @@ private:
         const std::unordered_map<const GenerationRequest*, int>& req_to_idx);
     std::unordered_map<std::string, StepOutput> spec_decode_batch_dp4_ep4(
         const std::vector<GenerationRequest*>& reqs);
-    std::vector<float> compute_tp4_logits(int B, int row_offset, bool from_bulk = false, int stream_sel = -1);
     /// Zero-D2H-logits GPU-side sampling + grammar bitmask + penalties + logit_bias + exact logprobs!
     struct GpuRowSampleJob {
         GenerationRequest* req = nullptr;
@@ -795,6 +794,7 @@ private:
     std::unordered_map<int, BatchGraphSlot> verify_graphs_;
     std::unordered_map<int, BatchGraphSlot> draft_graphs_;
     std::unordered_map<int, BatchGraphSlot> mega_step_graphs_;
+    std::unordered_map<int, int> batch_aql_progs_;  // key=(B_pad,W,lane) -> zero-graph multi-program AQL id (M<=16 greedy)
     std::unordered_map<int, BatchGraphSlot> dp4_verify_graphs_;
     std::unordered_map<int, BatchGraphSlot> dp4_draft_graphs_;
     std::unordered_map<int, BatchGraphSlot> dp4_mega_step_graphs_;
@@ -852,6 +852,8 @@ private:
     struct InflightBatch {
         bool active = false;
         bool is_dp4 = false;
+        bool is_aql = false;
+        bool last_is_aql = false;
         bool last_is_dp4 = false;
         ExecutionLane lane = ExecutionLane::FullChip;
         ExecutionLane last_lane = ExecutionLane::FullChip;

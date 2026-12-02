@@ -184,13 +184,13 @@ void MiMoRuntime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_aql_, "full4g_reset_programs", fn_full4g_reset_);
     must_dlsym(h_aql_, "full4g_add_op", fn_full4g_add_op_);
     must_dlsym(h_aql_, "full4g_finalize_programs", fn_full4g_finalize_);
-    must_dlsym(h_aql_, "full4g_run_express_burst", fn_full4g_run_express_burst_);
     must_dlsym(h_aql_, "full4g_run_express_burst_ex", fn_full4g_run_express_burst_ex_);
-    must_dlsym(h_aql_, "full4g_update_op_karg", fn_full4g_update_op_karg_);
-    must_dlsym(h_aql_, "full4g_submit_bulk_async", fn_full4g_submit_bulk_async_);
-    must_dlsym(h_aql_, "full4g_bulk_done", fn_full4g_bulk_done_);
-    must_dlsym(h_aql_, "full4g_wait_bulk", fn_full4g_wait_bulk_);
-    must_dlsym(h_aql_, "full4g_run_tp4_ar_bf16", fn_full4g_run_tp4_ar_bf16_);
+    must_dlsym(h_aql_, "full4g_prog_create", fn_full4g_prog_create_);
+    must_dlsym(h_aql_, "full4g_prog_destroy", fn_full4g_prog_destroy_);
+    must_dlsym(h_aql_, "full4g_prog_add_op", fn_full4g_prog_add_op_);
+    must_dlsym(h_aql_, "full4g_prog_finalize", fn_full4g_prog_finalize_);
+    must_dlsym(h_aql_, "full4g_prog_launch_async", fn_full4g_prog_launch_async_);
+    must_dlsym(h_aql_, "full4g_prog_wait", fn_full4g_prog_wait_);
 
     must_dlsym(h_mq_, "mimo_moear_qkv_ipc_bytes", fn_mq_ipc_);
     must_dlsym(h_mq_, "mimo_moear_qkv_launch", fn_mq_launch_);
@@ -449,60 +449,79 @@ double MiMoRuntime::run_express_burst(int n_steps, ExecutionLane lane) {
     return ms;
 }
 
-void MiMoRuntime::update_op_karg(
-    int gpu, int op_idx, const void* arg_ptr, int arg_bytes,
-    bool is_bulk, int cov5_off) {
-    int rc = fn_full4g_update_op_karg_(gpu, is_bulk ? 1 : 0, op_idx, arg_ptr, arg_bytes, cov5_off);
+int MiMoRuntime::prog_create() {
+    int id = fn_full4g_prog_create_();
+    if (id < 0) throw std::runtime_error("full4g_prog_create failed: rc=" + std::to_string(id));
+    return id;
+}
+void MiMoRuntime::prog_destroy(int prog_id) {
+    if (fn_full4g_prog_destroy_ && prog_id > 0) fn_full4g_prog_destroy_(prog_id);
+}
+void MiMoRuntime::prog_add_op(
+    int prog_id, int gpu, int kid, const void* arg_ptr, int arg_bytes,
+    uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg,
+    int cov5_off, bool barrier, int acq, int rel) {
+    int rc = fn_full4g_prog_add_op_(
+        prog_id, gpu, kid, arg_ptr, arg_bytes, cov5_off,
+        gx, gy, gz, wg, barrier ? 1 : 0, acq, rel);
     if (rc != 0) {
         throw std::runtime_error(
-            "full4g_update_op_karg failed: gpu=" + std::to_string(gpu) +
-            " op_idx=" + std::to_string(op_idx) + " rc=" + std::to_string(rc));
+            "full4g_prog_add_op failed: prog=" + std::to_string(prog_id) +
+            " gpu=" + std::to_string(gpu) + " kid=" + std::to_string(kid) + " rc=" + std::to_string(rc));
     }
 }
-
-void MiMoRuntime::submit_bulk_async() {
-    int rc = fn_full4g_submit_bulk_async_();
-    if (rc != 0) throw std::runtime_error("full4g_submit_bulk_async failed: rc=" + std::to_string(rc));
+void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const MoearQkvParams& p, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) prog_add_op(prog_id, gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, cov5_off, barrier, acq, rel);
+    else { auto p4 = pack_ipc0_tp4<MoearQkvParams4>(p); prog_add_op(prog_id, gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, cov5_off, barrier, acq, rel); }
 }
-
-bool MiMoRuntime::bulk_done() const {
-    return fn_full4g_bulk_done_() != 0;
+void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const XgpuOParams& p, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) prog_add_op(prog_id, gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, cov5_off, barrier, acq, rel);
+    else { auto p4 = pack_ipc0_tp4<XgpuOParams4>(p); prog_add_op(prog_id, gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, cov5_off, barrier, acq, rel); }
 }
-
-void MiMoRuntime::wait_bulk() {
-    int rc = fn_full4g_wait_bulk_();
-    if (rc != 0) throw std::runtime_error("full4g_wait_bulk failed: rc=" + std::to_string(rc));
-}
-
-int MiMoRuntime::launch_tp4_ar_bf16(
-    int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs,
-    hipStream_t const* streams) const {
-    if (!initialized_ || !in_ptrs || !out_ptrs || M < 0) return -1;
-    if (M == 0) return 0;
-
-    hipStream_t const* sts = streams ? streams : streams_;
-    for (int g = 0; g < tp_size_; ++g) {
-        if (!in_ptrs[g] || !out_ptrs[g]) return -1;
-        (void)hipSetDevice(g);
-        if (sts[g]) {
-            hipError_t e = hipStreamSynchronize(sts[g]);
-            if (e != hipSuccess) return -4;
-        }
+void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const PersistentLayerArgs& p, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) prog_add_op(prog_id, gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, cov5_off, barrier, acq, rel);
+    else {
+        PersistentLayerArgs4 a4{};
+        a4.p = pack_ipc0_tp4<PersistentLayerParams4>(p.p);
+        a4.total_wgs = p.total_wgs;
+        a4._pad_tail = p._pad_tail;
+        prog_add_op(prog_id, gpu, kid, &a4, static_cast<int>(sizeof(a4)), gx, gy, gz, wg, cov5_off, barrier, acq, rel);
     }
-
-    uint64_t in_u64[kMaxGpus]{};
-    uint64_t out_u64[kMaxGpus]{};
-    for (int g = 0; g < tp_size_; ++g) {
-        in_u64[g] = reinterpret_cast<uint64_t>(in_ptrs[g]);
-        out_u64[g] = reinterpret_cast<uint64_t>(out_ptrs[g]);
+}
+void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const DraftMlpFp8Params& p, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) prog_add_op(prog_id, gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, cov5_off, barrier, acq, rel);
+    else { auto p4 = pack_ipc0_tp4<DraftMlpFp8Params4>(p); prog_add_op(prog_id, gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, cov5_off, barrier, acq, rel); }
+}
+void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const DraftHeadParams& p, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) prog_add_op(prog_id, gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, cov5_off, barrier, acq, rel);
+    else { auto p4 = pack_ipc0_tp4<DraftHeadParams4>(p); prog_add_op(prog_id, gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, cov5_off, barrier, acq, rel); }
+}
+void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const Ep4Params& p, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg, int cov5_off, bool barrier, int acq, int rel) {
+    if (tp_size_ == 8) {
+        int c5 = (cov5_off < 0) ? static_cast<int>(sizeof(p)) : cov5_off;
+        prog_add_op(prog_id, gpu, kid, &p, static_cast<int>(sizeof(p)), gx, gy, gz, wg, c5, barrier, acq, rel);
+    } else {
+        auto p4 = pack_ep_tp4(p);
+        int c5 = (cov5_off < 0) ? static_cast<int>(sizeof(p4)) : cov5_off;
+        prog_add_op(prog_id, gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, c5, barrier, acq, rel);
     }
-    return fn_full4g_run_tp4_ar_bf16_(M, in_u64, out_u64);
+}
+void MiMoRuntime::prog_finalize(int prog_id) {
+    int rc = fn_full4g_prog_finalize_(prog_id);
+    if (rc != 0) throw std::runtime_error("full4g_prog_finalize failed: rc=" + std::to_string(rc));
+}
+void MiMoRuntime::prog_launch_async(int prog_id, int n_steps, ExecutionLane lane) {
+    int use_sp = 0;
+    if (lane == ExecutionLane::SpatialExpressWide && spatial_plan_.wide_valid) use_sp = 2;
+    else if ((lane == ExecutionLane::SpatialExpress || lane == ExecutionLane::SpatialExpressWide) && spatial_plan_.valid) use_sp = 1;
+    int rc = fn_full4g_prog_launch_async_(prog_id, n_steps, use_sp);
+    if (rc != 0) throw std::runtime_error("full4g_prog_launch_async failed: rc=" + std::to_string(rc));
+}
+void MiMoRuntime::prog_wait() {
+    int rc = fn_full4g_prog_wait_();
+    if (rc != 0) throw std::runtime_error("full4g_prog_wait failed: rc=" + std::to_string(rc));
 }
 
-int MiMoRuntime::run_tp4_ar_bf16(
-    int M, uint16_t* const* in_ptrs, uint16_t* const* out_ptrs) const {
-    return launch_tp4_ar_bf16(M, in_ptrs, out_ptrs, streams_);
-}
 size_t MiMoRuntime::moear_ipc_bytes() const { return fn_mq_ipc_(); }
 size_t MiMoRuntime::xgpu_o_ipc_bytes() const { return fn_xo_ipc_(); }
 size_t MiMoRuntime::draft_head_ipc_bytes() const { return fn_dh_ipc_(); }
