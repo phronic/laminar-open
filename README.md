@@ -18,26 +18,25 @@
 
 ### MiMo-V2.6-Flash (FP8 / MXFP4 MoE + 5-Layer DFlash Speculative Decoding)
 
-| Workload | Execution Mode | Step Latency | Aggregate Throughput |
-| :--- | :--- | ---: | ---: |
-| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16-3.92 ms/step** | **1,575-1,910 tok/s** |
-| Low-batch `B=4` | TP4 Persistent Megakernel (`W=4` Pareto) | **5.61 ms/step** | **1,995 tok/s** |
-| Mid-batch `B=8` | TP4 Persistent Megakernel | **8.91 ms/step** | **2,696 tok/s** |
-| Mid-batch `B=16` | TP4 Persistent Megakernel | **11.22 ms/step** | **4,220 tok/s** |
-| Mixed Fast + Penalty `B=96` | Anti-Poisoning Partitioning + DP4+EP4 | - | **4,558 tok/s** (96/96, 0 stalls) |
-| High-batch `B=256` | Live Hot-Switched DP4+EP4 Mega-Graph | **28.37 ms/step** | **22,532 tok/s** |
+| Workload | Execution Mode | Step Latency | Effective TPOT | Aggregate Throughput |
+| :--- | :--- | ---: | ---: | ---: |
+| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16-3.92 ms/step** | **0.52-0.63 ms/tok** | **1,575-1,910 tok/s** |
+| Batched `B=4` | TP4 Persistent Megakernel (`W=4` Pareto) | **5.61 ms/step** | **2.01 ms/tok** | **1,995 tok/s** |
+| Batched `B=8` | TP4 Persistent Megakernel | **8.91 ms/step** | **2.97 ms/tok** | **2,696 tok/s** |
+| Batched `B=16` | TP4 Persistent Megakernel | **11.22 ms/step** | **3.79 ms/tok** | **4,220 tok/s** |
+| High-batch `B=256` | Live Hot-Switched DP4+EP4 Mega-Graph | **28.37 ms/step** | **11.36 ms/tok** | **22,532 tok/s** |
 
-*Auto-sized KV pool: ~2.13M tokens on 4x MI325X / ~2.54M tokens on 8x MI325X (up to 512 concurrent sequences on TP8/DP8+EP8).*
+*Mixed Fast + Penalty `B=96`: **4,558 tok/s** (96/96, 0 stalls) via Anti-Poisoning Partitioning + DP4+EP4. Auto-sized KV pool: ~2.13M tokens on 4x MI325X / ~2.54M tokens on 8x MI325X (up to 512 concurrent sequences on TP8/DP8+EP8).*
 
 ### DeepSeek-V4.1-Flash (40L Sparse Attn + MXFP4 MoE + Engram + 3-Stage DSpark)
 
-| Workload | Execution Mode | Step Latency | Effective TPOT | Throughput |
+| Workload | Execution Mode | Step Latency | Effective TPOT | Aggregate Throughput |
 | :--- | :--- | ---: | ---: | ---: |
 | Solo `B=1` (1K code/long) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.97-5.00 ms/step** | **1.36-1.49 ms/tok** | **672-738 tok/s** |
 | Solo `B=1` (`<=512` ctx) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.78-4.89 ms/step** | **1.88 ms/tok** | **531 tok/s** |
-| Batched `B=4` | Unified 1-Graph 4-GPU HIP Graph | **4.92 ms/step** | **2.75 ms/tok** | **1,330 tok/s** agg |
-| Batched `B=8` | Unified 1-Graph 4-GPU HIP Graph | **4.82 ms/step** | **3.98 ms/tok** | **1,803 tok/s** agg |
-| Cold Prefill (`3.5K-7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | - | - | **14.8K tok/s** (~66K tok/s MoE) |
+| Batched `B=4` | Unified 1-Graph 4-GPU HIP Graph | **4.92 ms/step** | **2.75 ms/tok** | **1,330 tok/s** |
+| Batched `B=8` | Unified 1-Graph 4-GPU HIP Graph | **4.82 ms/step** | **3.98 ms/tok** | **1,803 tok/s** |
+| Cold Prefill (`3.5K-7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | **241-495 ms/req** | - | **14.8K tok/s** (~66K tok/s MoE) |
 
 ---
 
