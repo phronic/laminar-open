@@ -722,6 +722,7 @@ private:
     };
     PrefillSliceState prefill_slice_;
     int64_t sacc_philox_step_ = 0;
+    int64_t markov_philox_step_ = 0;
     uint32_t ar_xgmi_epoch_ = 0;
 };
 

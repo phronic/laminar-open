@@ -17,6 +17,7 @@ namespace laminar {
 struct SampleContext {
     RequestGrammarMatcher* grammar = nullptr;             // Non-null -> mask & advance matcher per accepted token
     const std::unordered_set<int32_t>* eos_ids = nullptr; // Used when `generated_so_far < params.min_tokens`
+    const std::vector<int32_t>* prompt_tokens = nullptr;  // Prompt tokens (only affect `repetition_penalty`, never presence/frequency)
     int generated_so_far = 0;                             // Tokens already generated prior to this call
     std::vector<TokenLogprobInfo>* out_logprobs = nullptr;// Non-null -> append exact logprob/top_logprobs per token
 };
@@ -58,4 +59,10 @@ std::pair<bool, std::string> check_stop_strings(
     const std::string& text,
     const std::vector<std::string>& stop_strings,
     bool include_stop_str = false);
+
+/// Length of the longest suffix of `text` that is a strict prefix of any non-empty stop string.
+/// Used by streaming/incremental detokenization to hold back partial stop-string matches.
+size_t stop_string_holdback_len(
+    std::string_view text,
+    const std::vector<std::string>& stop_strings);
 }  // namespace laminar

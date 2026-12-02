@@ -922,7 +922,8 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
         std::vector<float> temps(b); std::vector<int64_t> a(b); bool sampled=false;
         for(int i=0;i<b;++i) {
             const auto& req=*reqs[off+i]; rs[i]=req_states_.at(req.request_id).slot_id;
-            a[i]=ids[i*DSPARK_BLOCK]=anchors[off+i]; temps[i]=req.sampling.is_greedy()?0.f:req.sampling.temperature;
+            a[i]=ids[i*DSPARK_BLOCK]=anchors[off+i];
+            temps[i]=(req.sampling.is_greedy() || req.sampling.seed.has_value())?0.f:req.sampling.temperature;
             sampled|=temps[i]>0;
             for(int j=0;j<DSPARK_BLOCK;++j) { int row=i*DSPARK_BLOCK+j; pos[row]=apos[off+i]+1+j; slots[row]=draft_tmp_slot_base_+row; }
         }
@@ -937,11 +938,13 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
             // For mixed greedy+sampled draft batches, run greedy rows separately or use tiny temp only for mixed.
             for(int i=0;i<b;++i) if(temps[i]<=0.f) temps[i]=1e-5f;
         }
+        const int64_t mk_off = sampled ? (++markov_philox_step_) : 0;
         for(int r=0;r<tp_size_;++r) {
             device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
             upload(g.dyn_ids,ids.data(),m,st); upload(g.dyn_pos,pos.data(),m,st); upload(g.dyn_loc,slots.data(),m,st);
             upload(g.draft_req_slots,rs.data(),b,st); upload(g.draft_anchor_pos,apos.data()+off,b,st);
             upload(g.markov_anchors,a.data(),b,st); upload(g.markov_temps,temps.data(),b,st);
+            if(sampled) upload(g.markov_offset,&mk_off,1,st);
         }
         if(tp_size_==4) graph_or_eager(gpu_rt_,draft_graphs_,enable_hip_graphs_,(2*b+sampled)*2+do_store_logits,[&](int r){
             emit_dspark_draft_graph_body(r,b,sampled,do_store_logits);
@@ -996,9 +999,10 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
 namespace {
 bool terminal(const GenerationRequest& q,int id,const std::unordered_set<int32_t>& eos,int generated) {
     const auto& s=q.sampling;
+    const bool allow_stop=(s.min_tokens<=0 || generated>s.min_tokens);
     return (s.max_tokens>0 && generated>=s.max_tokens) ||
-        (!s.ignore_eos && eos.contains(id)) ||
-        std::find(s.stop_token_ids.begin(),s.stop_token_ids.end(),id)!=s.stop_token_ids.end() ||
+        (allow_stop && ((!s.ignore_eos && eos.contains(id)) ||
+                        std::find(s.stop_token_ids.begin(),s.stop_token_ids.end(),id)!=s.stop_token_ids.end())) ||
         (q.grammar_matcher && q.grammar_matcher->is_terminated());
 }
 }
@@ -1704,13 +1708,21 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
     bool need_scaled_z=false;
     for(size_t b=0;b<jobs.size();++b) {
         const auto& job=jobs[b]; auto& q=*job.req; const auto& sp=q.sampling;
+        // Prompt tokens only participate in repetition_penalty (count=0); output tokens apply all penalties (count>=1).
         std::unordered_map<int32_t,int32_t> history;
         if(sp.has_penalties()) {
-            for(auto id:q.prompt_token_ids) ++history[id];
-            for(auto id:q.output_token_ids) ++history[id];
+            if(sp.repetition_penalty!=1.f) {
+                for(auto id:q.prompt_token_ids) if(id>=0 && id<vocab_size_) history.emplace(id,0);
+            }
+            for(auto id:q.output_token_ids) if(id>=0 && id<vocab_size_) ++history[id];
         }
         std::unordered_map<int32_t,float> biases;
         for(auto [id,val]:sp.logit_bias) if(id>=0 && id<vocab_size_ && std::isfinite(val)) biases[id]+=val;
+        std::unordered_set<int32_t> min_tok_suppressed;
+        if(sp.min_tokens>0) {
+            if(!sp.ignore_eos) for(auto eos:eos_ids_) if(eos>=0 && eos<vocab_size_) min_tok_suppressed.insert(eos);
+            for(auto sid:sp.stop_token_ids) if(sid>=0 && sid<vocab_size_) min_tok_suppressed.insert(sid);
+        }
         auto* gm=q.grammar_matcher.get(); int pushed=0;
         valid[b]=job.block_size;
         try {
@@ -1725,10 +1737,10 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
                     for(auto [id,n]:history) if(id>=0 && id<vocab_size_) {pen_ids.push_back(id); counts.push_back(n);}
                     tr.pen_count=int(pen_ids.size())-tr.pen_offset;
                 }
-                bool suppress=j+job.generated_base<sp.min_tokens;
+                bool suppress=(sp.min_tokens>0 && j+job.generated_base<sp.min_tokens && !min_tok_suppressed.empty());
                 tr.bias_offset=int(bias_ids.size());
-                for(auto [id,val]:biases) if(!suppress || !eos_ids_.contains(id)) {bias_ids.push_back(id); bias_vals.push_back(val);}
-                if(suppress) for(auto eos:eos_ids_) {bias_ids.push_back(eos); bias_vals.push_back(-1e30f);}
+                for(auto [id,val]:biases) if(!suppress || !min_tok_suppressed.contains(id)) {bias_ids.push_back(id); bias_vals.push_back(val);}
+                if(suppress) for(auto sid:min_tok_suppressed) {bias_ids.push_back(sid); bias_vals.push_back(-1e30f);}
                 tr.bias_count=int(bias_ids.size())-tr.bias_offset;
                 if(gm && !gm->is_terminated()) {
                     std::vector<int32_t> mask;
@@ -1742,7 +1754,7 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
                         ++pushed;
                     }
                 }
-                if(sp.has_penalties() && draft_ids[row]>=0) ++history[draft_ids[row]];
+                if(sp.has_penalties() && draft_ids[row]>=0 && draft_ids[row]<vocab_size_) ++history[draft_ids[row]];
             }
         } catch(...) {if(pushed) gm->rollback(pushed); throw;}
         if(pushed) gm->rollback(pushed);
@@ -1753,17 +1765,7 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
         std::array<float,4> stats,scaled;
     };
     std::vector<Summary> initial(size_t(rows)*tp_size_);
-    // The core transform kernel doesn't synchronize between its three operations.
-    // Use separate passes so a token present in more than one set cannot race.
-    std::array<std::vector<Tr>,3> pass;
-    for(int k=0;k<3;++k) {
-        pass[k]=transforms;
-        for(auto& tr:pass[k]) {
-            if(k!=0) tr.pen_count=0;
-            if(k!=1) tr.bias_count=0;
-            if(k!=2) tr.bitmask_row=-1;
-        }
-    }
+    const bool any_transform=(!pen_ids.empty() || !bias_ids.empty() || !masks.empty());
     std::vector<float> h_top_vals(size_t(tp_size_)*rows*64);
     std::vector<int32_t> h_top_ids(size_t(tp_size_)*rows*64);
     std::vector<float> h_stats(size_t(tp_size_)*rows*4);
@@ -1771,14 +1773,19 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
     for(int r=0;r<tp_size_;++r) {
         device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
         if(compute_head) lm_head(dsv_rt_,g,g.norm_buf,rows,true,st);
-        upload(g.lt_pen_ids,pen_ids.data(),pen_ids.size(),st); upload(g.lt_pen_cnts,counts.data(),counts.size(),st);
-        upload(g.lt_bias_ids,bias_ids.data(),bias_ids.size(),st); upload(g.lt_bias_vals,bias_vals.data(),bias_vals.size(),st);
-        upload(g.lt_bitmasks,masks.data(),masks.size(),st);
-        for(int k=0;k<3;++k) {
-            if((k==0 && pen_ids.empty()) || (k==1 && bias_ids.empty()) || (k==2 && masks.empty())) continue;
-            upload(g.lt_rows,pass[k].data(),rows,st);
-            gpu::apply_logit_transforms_f32(g.lm_logits_f32,g.lt_rows,g.lt_bitmasks,words,g.lt_pen_ids,g.lt_pen_cnts,
-                g.lt_bias_ids,g.lt_bias_vals,g.vocab_start,g.shard_rows,rows,st);
+        if(any_transform) {
+            upload(g.lt_rows,transforms.data(),rows,st);
+            upload(g.lt_pen_ids,pen_ids.data(),pen_ids.size(),st); upload(g.lt_pen_cnts,counts.data(),counts.size(),st);
+            upload(g.lt_bias_ids,bias_ids.data(),bias_ids.size(),st); upload(g.lt_bias_vals,bias_vals.data(),bias_vals.size(),st);
+            upload(g.lt_bitmasks,masks.data(),masks.size(),st);
+            gpu::apply_logit_transforms_f32(
+                g.lm_logits_f32,g.lt_rows,
+                masks.empty()?nullptr:g.lt_bitmasks,words,
+                pen_ids.empty()?nullptr:g.lt_pen_ids,
+                counts.empty()?nullptr:g.lt_pen_cnts,
+                bias_ids.empty()?nullptr:g.lt_bias_ids,
+                bias_vals.empty()?nullptr:g.lt_bias_vals,
+                g.vocab_start,g.shard_rows,rows,st);
         }
         auto summarize=[&](const float* inv){
             upload(g.stoch_inv_t,inv,rows,st);
@@ -1813,9 +1820,9 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
     for(size_t b=0;b<jobs.size();++b) {
         const auto& job=jobs[b]; auto& q=*job.req; auto& sp=q.sampling; bool want_lp=sp.logprobs || sp.top_logprobs>0;
         std::mt19937_64 seeded;
-        if(sp.seed) seeded.seed(*sp.seed^(uint64_t(job.generated_base)*0x9e3779b97f4a7c15ULL));
-        auto& gen=sp.seed?seeded:rng;
         for(int j=0;j<valid[b];++j) {
+            if(sp.seed) seeded.seed(*sp.seed^(uint64_t(job.generated_base+j)*0x9e3779b97f4a7c15ULL));
+            auto& gen=sp.seed?seeded:rng;
             int row=job.row_start+j; auto* summaries=initial.data()+row*tp_size_;
             if(q.grammar_matcher && q.grammar_matcher->is_terminated()) {
                 if(accepted[b].empty()) {
@@ -1877,8 +1884,7 @@ void DeepSeekV41ModelPackage::sample_rows_gpu_zero_d2h(const std::vector<GpuSamp
                     k_known && (exhausted ||
                         (sp.top_k>0 && guaranteed>=sp.top_k) ||
                         (keep<=guaranteed && sp.top_p<1 && z>=sp.top_p*scaled_z) ||
-                        (keep<=guaranteed && sp.min_p>0 && logit_mass(unseen)<sp.min_p &&
-                         (keep<int(cand.size()) || exhausted)));
+                        (keep<=guaranteed && sp.min_p>0 && logit_mass(unseen)<sp.min_p));
                 // For an unrestricted categorical draw the exact LSE already
                 // gives the normalizer; only its selected prefix is needed.
                 if(!sp.is_greedy() && sp.top_k<=0 && sp.top_p>=1 && sp.min_p<=0) {

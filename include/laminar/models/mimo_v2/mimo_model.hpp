@@ -549,11 +549,14 @@ private:
         hipEvent_t br_done_ev = nullptr;         // Completion event for async shadow streaming
         // GPU-side logit transform buffers (bitmask + sparse penalties + sparse logit_bias -> zero 300MB D2H!)
         gpu::GpuLogitRowTransform* lt_rows = nullptr;  // [1024]
-        int32_t* lt_bitmasks = nullptr;                // [512 * ((vocab+31)/32)] (~9.6 MiB/GPU)
-        int32_t* lt_pen_ids = nullptr;                 // [262144]
-        int32_t* lt_pen_cnts = nullptr;                // [262144]
-        int32_t* lt_bias_ids = nullptr;                // [16384]
-        float* lt_bias_vals = nullptr;                 // [16384]
+        int32_t* lt_bitmasks = nullptr;                // dynamic [lt_bitmasks_cap]
+        size_t lt_bitmasks_cap = 0;
+        int32_t* lt_pen_ids = nullptr;                 // dynamic [lt_pen_cap]
+        int32_t* lt_pen_cnts = nullptr;                // dynamic [lt_pen_cap]
+        size_t lt_pen_cap = 0;
+        int32_t* lt_bias_ids = nullptr;                // dynamic [lt_bias_cap]
+        float* lt_bias_vals = nullptr;                 // dynamic [lt_bias_cap]
+        size_t lt_bias_cap = 0;
         // Piggyback prefill metadata buffers
         int32_t* pb_pf_kv_slots = nullptr;       // [max_seq_len * 16]
         int32_t* pb_pf_q_offsets = nullptr;      // [64]

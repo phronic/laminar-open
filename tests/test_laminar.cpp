@@ -3262,15 +3262,64 @@ void test_sampler_logprobs_bias_min_tokens_and_spec_grammar() {
         sp.logit_bias = {{3, 5.0f}, {2, -10.0f}};
 
         std::vector<TokenLogprobInfo> lps;
-        SampleContext ctx{nullptr, &eos, /*generated_so_far=*/1, &lps};
+        SampleContext ctx{nullptr, &eos, nullptr, /*generated_so_far=*/1, &lps};
         int32_t tok = sample_next_token(logits, 4, sp, nullptr, nullptr, &ctx);
         assert(tok == 3);
         assert(lps.size() == 1 && lps[0].token_id == 3 && lps[0].top_logprobs.size() == 2);
         assert(lps[0].top_logprobs[0].token_id == 3 && lps[0].top_logprobs[1].token_id == 1);
 
-        SampleContext ctx_done{nullptr, &eos, /*generated_so_far=*/3, &lps};
+        SampleContext ctx_done{nullptr, &eos, nullptr, /*generated_so_far=*/3, &lps};
         int32_t tok_eos = sample_next_token(logits, 4, sp, nullptr, nullptr, &ctx_done);
         assert(tok_eos == 0);
+    }
+
+    // 2b. top_p off-by-one at i==0, prompt vs output penalty split, and min_tokens stop_token_ids suppression
+    {
+        // top_p: when probs[0] >= top_p, MUST keep only 1 token (never leak 2nd token!)
+        float logits[4] = {10.0f, 5.0f, 0.0f, 0.0f};
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_p = 0.5f;  // probs[0] > 0.99 -> must ALWAYS pick token 0
+        std::mt19937_64 rng(12345);
+        for (int trial = 0; trial < 200; ++trial) {
+            assert(sample_next_token(logits, 4, sp, nullptr, &rng) == 0);
+        }
+
+        // presence_penalty / frequency_penalty apply to output tokens ONLY; repetition_penalty applies to prompt + output
+        float plogits[3] = {5.0f, 4.5f, 1.0f};
+        std::vector<int32_t> prompt_toks = {0, 0, 0, 0};
+        std::vector<int32_t> empty_out;
+        SampleContext pctx{};
+        pctx.prompt_tokens = &prompt_toks;
+        SamplingParams sp_pf;
+        sp_pf.temperature = 0.0f;
+        sp_pf.presence_penalty = 2.0f;
+        sp_pf.frequency_penalty = 2.0f;
+        // Token 0 is ONLY in prompt, NOT in output -> presence/frequency MUST NOT penalize it!
+        assert(sample_next_token(plogits, 3, sp_pf, &empty_out, nullptr, &pctx) == 0);
+        // Once token 0 appears in output, presence/frequency MUST penalize it -> picks token 1
+        std::vector<int32_t> out_toks = {0};
+        assert(sample_next_token(plogits, 3, sp_pf, &out_toks, nullptr, &pctx) == 1);
+        // repetition_penalty DOES penalize prompt tokens (5.0 / 2.0 = 2.5 < 4.5) -> picks token 1
+        SamplingParams sp_rep;
+        sp_rep.temperature = 0.0f;
+        sp_rep.repetition_penalty = 2.0f;
+        assert(sample_next_token(plogits, 3, sp_rep, &empty_out, nullptr, &pctx) == 1);
+
+        // min_tokens suppresses explicit stop_token_ids too (even when ignore_eos=true)
+        float slogits[3] = {10.0f, 9.0f, 1.0f};
+        std::unordered_set<int32_t> eos = {0};
+        SamplingParams sp_mt;
+        sp_mt.temperature = 0.0f;
+        sp_mt.min_tokens = 2;
+        sp_mt.ignore_eos = true;
+        sp_mt.stop_token_ids = {1};
+        SampleContext mctx{nullptr, &eos, nullptr, /*generated_so_far=*/0, nullptr};
+        // ignore_eos=true lets EOS (0) pass, while stop_token_id (1) is masked because generated < min_tokens
+        assert(sample_next_token(slogits, 3, sp_mt, nullptr, nullptr, &mctx) == 0);
+        // With ignore_eos=false, BOTH EOS (0) and stop_token_id (1) are masked -> picks token 2
+        sp_mt.ignore_eos = false;
+        assert(sample_next_token(slogits, 3, sp_mt, nullptr, nullptr, &mctx) == 2);
     }
 
     // 3. `check_stop_strings` with `include_stop_str = false` vs `true`
@@ -3279,8 +3328,11 @@ void test_sampler_logprobs_bias_min_tokens_and_spec_grammar() {
         assert(s1 && t1 == "hello");
         auto [s2, t2] = check_stop_strings("hello<END>world", {"<END>"}, true);
         assert(s2 && t2 == "hello<END>");
+        assert(stop_string_holdback_len("hello<EN", {"<END>"}) == 3);
+        assert(stop_string_holdback_len("hello<E", {"<END>", "STOP"}) == 2);
+        assert(stop_string_holdback_len("hello!", {"<END>", "STOP"}) == 0);
+        assert(stop_string_holdback_len("hello<END>", {"<END>"}) == 0);
     }
-
     // 4. Multi-token speculative verification (`verify_and_sample_spec_block`) with XGrammar + logprobs (greedy & stochastic)
     {
         std::vector<std::string> vocab = {"<|im_end|>", "A", "B", "C", "Z"};
@@ -3298,7 +3350,7 @@ void test_sampler_logprobs_bias_min_tokens_and_spec_grammar() {
         sp_g.logprobs = true;
         sp_g.top_logprobs = 2;
         std::vector<TokenLogprobInfo> lps_g;
-        SampleContext ctx_g{m_greedy.get(), nullptr, 0, &lps_g};
+        SampleContext ctx_g{m_greedy.get(), nullptr, nullptr, 0, &lps_g};
         auto acc_g = verify_and_sample_spec_block(blk.data(), 4, 5, drafts, sp_g, nullptr, nullptr, &ctx_g);
         assert(acc_g.size() == 4);
         assert(acc_g[0] == 1 && acc_g[1] == 2 && acc_g[2] == 3 && acc_g[3] == 0);
@@ -3317,7 +3369,7 @@ void test_sampler_logprobs_bias_min_tokens_and_spec_grammar() {
         sp_s.top_logprobs = 2;
         std::mt19937_64 rng(99);
         std::vector<TokenLogprobInfo> lps_s;
-        SampleContext ctx_s{m_stoch.get(), nullptr, 0, &lps_s};
+        SampleContext ctx_s{m_stoch.get(), nullptr, nullptr, 0, &lps_s};
         auto acc_s = verify_and_sample_spec_block(blk.data(), 4, 5, drafts, sp_s, nullptr, &rng, &ctx_s);
         assert(acc_s.size() == 4 && acc_s[0] == 1 && acc_s[1] == 2 && acc_s[2] == 3 && acc_s[3] == 0);
         assert(m_stoch->is_terminated() && lps_s.size() == 4);
@@ -3412,6 +3464,14 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
                 else l[25] = 10.0f;                    // "ok"
                 return l;
             }
+            if (emit_split_stop_) {
+                // Emits "hi" + "ok" + "END" + "yes" across separate steps so stop=["okEND"] spans 2 steps!
+                if (step_idx == 0) l[26] = 10.0f;      // "hi"
+                else if (step_idx == 1) l[25] = 10.0f; // "ok" (partial prefix of "okEND")
+                else if (step_idx == 2) l[40] = 10.0f; // "END" (completes "okEND")
+                else l[23] = 10.0f;                    // "yes"
+                return l;
+            }
             if (emit_raw_tool) {
                 const int seq[7] = {30, 32, 34, 16, 35, 33, 31};
                 if (step_idx < 7) l[seq[step_idx]] = 10.0f;
@@ -3458,17 +3518,16 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             SampleContext sctx{};
             sctx.grammar = req.grammar_matcher.get();
             sctx.eos_ids = &eos_;
+            sctx.prompt_tokens = &req.prompt_token_ids;
             sctx.generated_so_far = static_cast<int>(req.output_token_ids.size());
             if (req.sampling.logprobs || req.sampling.top_logprobs > 0) sctx.out_logprobs = &out.token_logprobs;
-            std::vector<int32_t> past = req.prompt_token_ids;
-            past.insert(past.end(), req.output_token_ids.begin(), req.output_token_ids.end());
             std::mt19937_64 rng;
             std::mt19937_64* rp = nullptr;
             if (req.sampling.seed.has_value()) {
                 rng.seed(*req.sampling.seed + static_cast<uint64_t>(req.output_token_ids.size()) * 1315423911ULL);
                 rp = &rng;
             }
-            int32_t tok = sample_next_token(logits.data(), vocab_size(), req.sampling, &past, rp, &sctx);
+            int32_t tok = sample_next_token(logits.data(), vocab_size(), req.sampling, &req.output_token_ids, rp, &sctx);
             out.next_token_ids = {tok};
             out.accepted_count = 1;
             return out;
@@ -3547,6 +3606,7 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
         int slow_batch_calls_ = 0;
         bool force_think_prefix_ = false;
         bool force_stop_seq_ = false;
+        bool emit_split_stop_ = false;
         bool force_raw_tool_ = false;
         bool multi_token_spec_grammar_ = false;
         mutable bool last_prepare_tools_empty_ = false;
@@ -3742,6 +3802,11 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
             R"({"messages":[{"role":"user","content":"x"}],"min_tokens":-1})",
             R"({"messages":[{"role":"user","content":"x"}],"presence_penalty":3.0})",
             R"({"messages":[{"role":"user","content":"x"}],"frequency_penalty":-3.0})",
+            R"({"messages":[{"role":"user","content":"x"}],"repetition_penalty":"bad"})",
+            R"({"messages":[{"role":"user","content":"x"}],"presence_penalty":"bad"})",
+            R"({"messages":[{"role":"user","content":"x"}],"frequency_penalty":"bad"})",
+            R"({"messages":[{"role":"user","content":"x"}],"seed":"not-a-number"})",
+            R"({"messages":[{"role":"user","content":"x"}],"top_k":-2})",
             R"({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"turbo"})",
             R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"missing"}}})",
         };
@@ -3944,6 +4009,54 @@ void test_structured_outputs_logprobs_n_and_anti_poisoning() {
         model.force_stop_seq_ = false;
         assert(st_s0 == 200 && j_s0.at("choices")[0].at("message").at("content").as_string() == "hi");
         assert(st_s1 == 200 && j_s1.at("choices")[0].at("message").at("content").as_string() == "hiEND");
+
+        // Multi-token stop string split across separate decode steps ("ok" + "END" for stop=["okEND"]):
+        // MUST NOT leak partial prefix "ok" in EITHER non-streaming or SSE streaming mode, AND MUST flush
+        // held-back prefix when stop string never completes (hit max_tokens)!
+        model.emit_split_stop_ = true;
+        auto [st_ms0, j_ms0] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"ms"}], "temperature":0, "max_tokens":6,
+            "enable_thinking":false, "stop":["okEND"], "include_stop_str_in_output":false
+        })");
+        auto [st_ms1, j_ms1] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"ms"}], "temperature":0, "max_tokens":6,
+            "enable_thinking":false, "stop":["okEND"], "include_stop_str_in_output":true
+        })");
+        auto [st_mss, raw_mss] = post_raw("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"ms"}], "temperature":0, "max_tokens":6,
+            "enable_thinking":false, "stop":["okEND"], "include_stop_str_in_output":false, "stream":true
+        })");
+        auto [st_flush, j_flush] = post_json("/v1/chat/completions", R"({
+            "messages":[{"role":"user","content":"ms"}], "temperature":0, "max_tokens":2,
+            "enable_thinking":false, "stop":["okEND"], "include_stop_str_in_output":false
+        })");
+        model.emit_split_stop_ = false;
+        assert(st_ms0 == 200 && j_ms0.at("choices")[0].at("message").at("content").as_string() == "hi");
+        assert(st_ms1 == 200 && j_ms1.at("choices")[0].at("message").at("content").as_string() == "hiokEND");
+        assert(st_mss == 200);
+        std::string streamed_ms;
+        for (const auto& ev : parse_sse_events(raw_mss)) {
+            if (!ev.at("choices").empty() && ev.at("choices")[0].at("delta").contains("content") &&
+                ev.at("choices")[0].at("delta").at("content").is_string()) {
+                streamed_ms += ev.at("choices")[0].at("delta").at("content").as_string();
+            }
+        }
+        assert(streamed_ms == "hi");
+        // When max_tokens=2 ends on held-back partial prefix "ok", finalize MUST flush "ok" -> "hiok"
+        assert(st_flush == 200 && j_flush.at("choices")[0].at("message").at("content").as_string() == "hiok");
+
+        // Explicit stop_token_ids MUST still stop even when ignore_eos=true, and /v1/completions logprobs:0 MUST return token logprobs
+        model.force_stop_seq_ = true;
+        auto [st_sid, j_sid] = post_json("/v1/completions", R"({
+            "prompt":"x", "temperature":0, "max_tokens":6,
+            "ignore_eos":true, "stop_token_ids":[40], "logprobs":0
+        })");
+        model.force_stop_seq_ = false;
+        assert(st_sid == 200);
+        assert(j_sid.at("choices")[0].at("text").as_string() == "hi");
+        assert(j_sid.at("choices")[0].at("finish_reason").as_string() == "stop");
+        assert(j_sid.at("choices")[0].at("logprobs").is_object());
+        assert(j_sid.at("choices")[0].at("logprobs").at("tokens").size() == 1);
     }
 
     // I. Anti-poisoning verification across ALL slow-sampling causes (penalties, logprobs, logit_bias, min_tokens)
@@ -4064,6 +4177,9 @@ void test_gpu_logit_transforms_parity() {
     inv_temps[5] = 1.0f / 0.7f;
 
     const std::unordered_set<int32_t> eos_set = {2};
+    // Also test prompt-only token (cnt == 0) in row 0: token 100 appears in prompt only ->
+    // repetition_penalty MUST apply, presence/frequency MUST NOT apply!
+    // Also test same-token penalty + logit_bias + bitmask overlap in single kernel pass (verifies __syncthreads() race fix!).
     for (int m = 0; m < M; ++m) {
         gpu::GpuLogitRowTransform tr{};
         tr.rep_penalty = sps[static_cast<size_t>(m)].repetition_penalty;
@@ -4073,6 +4189,7 @@ void test_gpu_logit_transforms_parity() {
         tr.pen_offset = static_cast<int32_t>(h_pen_ids.size());
         std::unordered_map<int32_t, int32_t> cnts;
         for (int32_t t : pasts[static_cast<size_t>(m)]) cnts[t] += 1;
+        if (m == 0) cnts[100] = 0;  // prompt-only token: cnt == 0
         for (const auto& [tid, c] : cnts) {
             h_pen_ids.push_back(tid);
             h_pen_cnts.push_back(c);
@@ -4082,6 +4199,11 @@ void test_gpu_logit_transforms_parity() {
         for (const auto& [tid, bv] : sps[static_cast<size_t>(m)].logit_bias) {
             h_bias_ids.push_back(tid);
             h_bias_vals.push_back(bv);
+        }
+        if (m == 0) {
+            // Overlap penalty + bias on token 311 (tests intra-kernel __syncthreads() ordering!)
+            h_bias_ids.push_back(311);
+            h_bias_vals.push_back(0.5f);
         }
         if (sps[static_cast<size_t>(m)].min_tokens > 0) {
             for (int32_t eid : eos_set) {
@@ -4148,16 +4270,20 @@ void test_gpu_logit_transforms_parity() {
         const auto& spm = sps[static_cast<size_t>(m)];
         std::unordered_map<int32_t, int> pcnt;
         for (int32_t t : pasts[static_cast<size_t>(m)]) pcnt[t] += 1;
+        if (m == 0) pcnt[100] = 0;
         for (const auto& [tid, cnt] : pcnt) {
             if (tid < 0 || tid >= V) continue;
             float& x = ref[static_cast<size_t>(tid)];
             if (spm.repetition_penalty != 1.0f) x = (x > 0.0f) ? (x / spm.repetition_penalty) : (x * spm.repetition_penalty);
-            if (spm.presence_penalty != 0.0f) x -= spm.presence_penalty;
-            if (spm.frequency_penalty != 0.0f) x -= spm.frequency_penalty * static_cast<float>(cnt);
+            if (cnt > 0) {
+                if (spm.presence_penalty != 0.0f) x -= spm.presence_penalty;
+                if (spm.frequency_penalty != 0.0f) x -= spm.frequency_penalty * static_cast<float>(cnt);
+            }
         }
         for (const auto& [tid, bv] : spm.logit_bias) {
             if (tid >= 0 && tid < V) ref[static_cast<size_t>(tid)] += bv;
         }
+        if (m == 0) ref[311] += 0.5f;
         if (spm.min_tokens > 0) {
             for (int32_t eid : eos_set) ref[static_cast<size_t>(eid)] = -std::numeric_limits<float>::infinity();
         }

@@ -15,23 +15,37 @@ void apply_logit_transforms(
     float* work,
     int vocab_size,
     const SamplingParams& params,
-    const std::vector<int32_t>* past_tokens,
+    const std::vector<int32_t>* output_tokens,
     const SampleContext* ctx,
     int extra_generated) {
-    // 1. Penalties (repetition, presence, frequency)
-    if (past_tokens && !past_tokens->empty() && params.has_penalties()) {
+    // 1. Penalties:
+    //    - repetition_penalty applies to prompt + output tokens (HF / vLLM / SGLang).
+    //    - presence_penalty and frequency_penalty apply to generated output tokens ONLY (OpenAI / vLLM / SGLang).
+    const std::vector<int32_t>* prompt_tokens = ctx ? ctx->prompt_tokens : nullptr;
+    const bool has_output = output_tokens && !output_tokens->empty();
+    const bool has_prompt = prompt_tokens && !prompt_tokens->empty();
+    if (params.has_penalties() && (has_output || (has_prompt && params.repetition_penalty != 1.0f))) {
         std::unordered_map<int32_t, int> counts;
-        counts.reserve(past_tokens->size());
-        for (int32_t tid : *past_tokens) {
-            if (tid >= 0 && tid < vocab_size) counts[tid] += 1;
+        counts.reserve((has_output ? output_tokens->size() : 0) + (has_prompt ? prompt_tokens->size() : 0));
+        if (has_prompt && params.repetition_penalty != 1.0f) {
+            for (int32_t tid : *prompt_tokens) {
+                if (tid >= 0 && tid < vocab_size) counts.emplace(tid, 0);
+            }
         }
-        for (const auto& [tid, cnt] : counts) {
+        if (has_output) {
+            for (int32_t tid : *output_tokens) {
+                if (tid >= 0 && tid < vocab_size) counts[tid] += 1;
+            }
+        }
+        for (const auto& [tid, out_cnt] : counts) {
             float v = work[tid];
             if (params.repetition_penalty != 1.0f) {
                 v = (v > 0.0f) ? (v / params.repetition_penalty) : (v * params.repetition_penalty);
             }
-            v -= params.presence_penalty;
-            v -= params.frequency_penalty * static_cast<float>(cnt);
+            if (out_cnt > 0) {
+                v -= params.presence_penalty;
+                v -= params.frequency_penalty * static_cast<float>(out_cnt);
+            }
             work[tid] = v;
         }
     }
@@ -43,12 +57,18 @@ void apply_logit_transforms(
         }
     }
 
-    // 3. min_tokens EOS suppression
-    if (ctx && ctx->eos_ids && params.min_tokens > 0 &&
-        (ctx->generated_so_far + extra_generated) < params.min_tokens) {
-        for (int32_t eid : *ctx->eos_ids) {
-            if (eid >= 0 && eid < vocab_size) {
-                work[eid] = -std::numeric_limits<float>::infinity();
+    // 3. min_tokens EOS & stop_token_ids suppression
+    if (params.min_tokens > 0 && ctx && (ctx->generated_so_far + extra_generated) < params.min_tokens) {
+        if (ctx->eos_ids && !params.ignore_eos) {
+            for (int32_t eid : *ctx->eos_ids) {
+                if (eid >= 0 && eid < vocab_size) {
+                    work[eid] = -std::numeric_limits<float>::infinity();
+                }
+            }
+        }
+        for (int32_t sid : params.stop_token_ids) {
+            if (sid >= 0 && sid < vocab_size) {
+                work[sid] = -std::numeric_limits<float>::infinity();
             }
         }
     }
@@ -141,10 +161,14 @@ int32_t sample_next_token(
 
     const bool need_logprobs = (ctx && ctx->out_logprobs && (params.logprobs || params.top_logprobs > 0));
     const bool has_grammar = (ctx && ctx->grammar && !ctx->grammar->is_terminated());
-    const bool has_min_tok = (ctx && ctx->eos_ids && params.min_tokens > 0 && ctx->generated_so_far < params.min_tokens);
-    const bool has_transforms =
-        (past_tokens && !past_tokens->empty() && params.has_penalties()) ||
-        !params.logit_bias.empty() || has_min_tok || has_grammar;
+    const bool has_min_tok =
+        params.min_tokens > 0 && ctx && ctx->generated_so_far < params.min_tokens &&
+        ((ctx->eos_ids && !params.ignore_eos) || !params.stop_token_ids.empty());
+    const bool has_pen =
+        params.has_penalties() &&
+        ((past_tokens && !past_tokens->empty()) ||
+         (ctx && ctx->prompt_tokens && !ctx->prompt_tokens->empty() && params.repetition_penalty != 1.0f));
+    const bool has_transforms = has_pen || !params.logit_bias.empty() || has_min_tok || has_grammar;
 
     // Fast path: greedy with zero transforms and no logprobs
     if (params.is_greedy() && !has_transforms && !need_logprobs) {
@@ -170,32 +194,51 @@ int32_t sample_next_token(
         if (!std::isfinite(max_l)) {
             chosen = argmax_finite_fallback(logits, vocab_size);
         } else {
-            const float cutoff = max_l - 13.82f;
+            // Collect all finite candidates when needed for exact top_k / wide top_p / unrestricted draws,
+            // avoiding silent truncation at arbitrary logit cutoffs.
             std::vector<std::pair<float, int32_t>> cand;
-            cand.reserve(256);
+            cand.reserve(static_cast<size_t>(std::min(vocab_size, 1024)));
+            const bool need_all_finite =
+                (params.top_k > 0) || (params.min_p <= 0.0f && params.top_p >= 1.0f) || (params.top_p > 0.9999f);
+            const float cutoff = max_l - 18.42f;  // exp(-18.42) ~= 1e-8
             double tail_mass = 0.0;
             for (int i = 0; i < vocab_size; ++i) {
                 if (!std::isfinite(work[i])) continue;
                 float v = work[i] * inv_t;
-                if (v >= cutoff) {
+                if (need_all_finite || v >= cutoff) {
                     cand.emplace_back(v, i);
                 } else {
                     tail_mass += std::exp(static_cast<double>(v - max_l));
                 }
             }
+            // If top_p mass exceeds retained candidates above cutoff, re-collect all finite tokens.
+            if (!need_all_finite && params.top_p < 1.0f && tail_mass > 0.0) {
+                double retained = 0.0;
+                for (const auto& c : cand) retained += std::exp(static_cast<double>(c.first - max_l));
+                if (retained < static_cast<double>(params.top_p) * (retained + tail_mass)) {
+                    cand.clear();
+                    tail_mass = 0.0;
+                    for (int i = 0; i < vocab_size; ++i) {
+                        if (!std::isfinite(work[i])) continue;
+                        cand.emplace_back(work[i] * inv_t, i);
+                    }
+                }
+            }
             if (cand.empty()) {
                 chosen = argmax_finite_fallback(work.data(), vocab_size);
             } else {
+                auto cand_higher = [](const auto& a, const auto& b) {
+                    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                };
                 int k = (params.top_k > 0 && params.top_k < static_cast<int>(cand.size()))
                             ? params.top_k
                             : static_cast<int>(cand.size());
                 if (k < static_cast<int>(cand.size())) {
-                    std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
-                                     [](const auto& a, const auto& b) { return a.first > b.first; });
+                    std::nth_element(cand.begin(), cand.begin() + k, cand.end(), cand_higher);
                     cand.resize(k);
                     tail_mass = 0.0;
                 }
-                std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::sort(cand.begin(), cand.end(), cand_higher);
 
                 std::vector<double> probs(cand.size());
                 double sum_p = tail_mass;
@@ -218,13 +261,15 @@ int32_t sample_next_token(
                 }
                 if (params.top_p < 1.0f) {
                     double cum = 0.0;
-                    for (size_t i = 0; i < keep; ++i) {
-                        cum += probs[i];
-                        if (cum > static_cast<double>(params.top_p) && i >= 1) {
-                            keep = i + 1;
+                    size_t cnt = 0;
+                    for (; cnt < keep; ++cnt) {
+                        cum += probs[cnt];
+                        if (cum >= static_cast<double>(params.top_p)) {
+                            ++cnt;
                             break;
                         }
                     }
+                    keep = std::max<size_t>(1, cnt);
                 }
                 probs.resize(keep);
 
@@ -259,12 +304,12 @@ std::vector<int32_t> verify_and_sample_spec_block(
     const int K = block_size - 1;
     accepted.reserve(static_cast<size_t>(block_size));
 
-    const bool has_penalties = past_tokens && !past_tokens->empty() && params.has_penalties();
+    const bool has_penalties = params.has_penalties();
     const bool need_logprobs = (ctx && ctx->out_logprobs && (params.logprobs || params.top_logprobs > 0));
     RequestGrammarMatcher* gm = ctx ? ctx->grammar : nullptr;
 
     std::vector<int32_t> running_past;
-    if (has_penalties) running_past = *past_tokens;
+    if (past_tokens && !past_tokens->empty() && has_penalties) running_past = *past_tokens;
 
     thread_local std::mt19937_64 local_rng(std::random_device{}());
     std::mt19937_64* g = rng ? rng : &local_rng;
@@ -310,17 +355,31 @@ std::vector<int32_t> verify_and_sample_spec_block(
             return accepted;
         }
 
-        const float cutoff = max_l - 13.82f;
         std::vector<std::pair<float, int32_t>> cand;
-        cand.reserve(256);
+        cand.reserve(static_cast<size_t>(std::min(vocab_size, 1024)));
+        const bool need_all_finite =
+            (params.top_k > 0) || (params.min_p <= 0.0f && params.top_p >= 1.0f) || (params.top_p > 0.9999f);
+        const float cutoff = max_l - 18.42f;
         double tail_mass = 0.0;
         for (int i = 0; i < vocab_size; ++i) {
             if (!std::isfinite(work[i])) continue;
             float v = work[i] * inv_t;
-            if (v >= cutoff || i == dtok) {
+            if (need_all_finite || v >= cutoff || i == dtok) {
                 cand.emplace_back(v, i);
             } else {
                 tail_mass += std::exp(static_cast<double>(v - max_l));
+            }
+        }
+        if (!need_all_finite && params.top_p < 1.0f && tail_mass > 0.0) {
+            double retained = 0.0;
+            for (const auto& c : cand) retained += std::exp(static_cast<double>(c.first - max_l));
+            if (retained < static_cast<double>(params.top_p) * (retained + tail_mass)) {
+                cand.clear();
+                tail_mass = 0.0;
+                for (int i = 0; i < vocab_size; ++i) {
+                    if (!std::isfinite(work[i])) continue;
+                    cand.emplace_back(work[i] * inv_t, i);
+                }
             }
         }
         if (cand.empty()) {
@@ -333,16 +392,18 @@ std::vector<int32_t> verify_and_sample_spec_block(
             return accepted;
         }
 
+        auto cand_higher = [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        };
         int k = (params.top_k > 0 && params.top_k < static_cast<int>(cand.size()))
                     ? params.top_k
                     : static_cast<int>(cand.size());
         if (k < static_cast<int>(cand.size())) {
-            std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
-                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::nth_element(cand.begin(), cand.begin() + k, cand.end(), cand_higher);
             cand.resize(k);
             tail_mass = 0.0;
         }
-        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(cand.begin(), cand.end(), cand_higher);
 
         std::vector<double> probs(cand.size());
         double sum_p = tail_mass;
@@ -442,6 +503,23 @@ std::pair<bool, std::string> check_stop_strings(
         return {true, text.substr(0, include_stop_str ? (earliest + match_len) : earliest)};
     }
     return {false, text};
+}
+
+size_t stop_string_holdback_len(
+    std::string_view text, const std::vector<std::string>& stop_strings) {
+    if (text.empty() || stop_strings.empty()) return 0;
+    size_t hold = 0;
+    for (const auto& s : stop_strings) {
+        if (s.size() <= 1) continue;
+        const size_t max_len = std::min(text.size(), s.size() - 1);
+        for (size_t len = max_len; len > hold; --len) {
+            if (text.compare(text.size() - len, len, s, 0, len) == 0) {
+                hold = len;
+                break;
+            }
+        }
+    }
+    return hold;
 }
 
 }  // namespace laminar

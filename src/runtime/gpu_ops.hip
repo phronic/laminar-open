@@ -1857,7 +1857,9 @@ __global__ void apply_logit_transforms_f32_kernel(
     float* row = logits + static_cast<size_t>(m) * shard_rows;
     const int shard_end = shard_offset + shard_rows;
 
-    // 1. Sparse penalties (only touches unique past tokens falling in this shard — O(|past|/tp)!)
+    // 1. Sparse penalties (only touches unique history tokens falling in this shard — O(|history|/tp)!)
+    //    `cnt == 0` encodes prompt-only tokens (apply repetition_penalty only);
+    //    `cnt > 0` encodes generated output tokens (apply repetition_penalty + presence_penalty + frequency_penalty*cnt).
     if (tr.pen_count > 0 && pen_tok_ids && pen_tok_counts &&
         (tr.rep_penalty != 1.0f || tr.pres_penalty != 0.0f || tr.freq_penalty != 0.0f)) {
         for (int i = tid; i < tr.pen_count; i += blockDim.x) {
@@ -1869,13 +1871,16 @@ __global__ void apply_logit_transforms_f32_kernel(
                 if (tr.rep_penalty != 1.0f) {
                     v = (v > 0.0f) ? (v / tr.rep_penalty) : (v * tr.rep_penalty);
                 }
-                v -= tr.pres_penalty + tr.freq_penalty * static_cast<float>(cnt);
+                if (cnt > 0) {
+                    v -= tr.pres_penalty + tr.freq_penalty * static_cast<float>(cnt);
+                }
                 row[loc] = v;
             }
         }
     }
+    __syncthreads();
 
-    // 2. Sparse logit_bias & min_tokens EOS suppression (value <= -1e29f forces -inf)
+    // 2. Sparse logit_bias & min_tokens EOS/stop_token suppression (value <= -1e29f forces -inf)
     if (tr.bias_count > 0 && bias_tok_ids && bias_vals) {
         for (int i = tid; i < tr.bias_count; i += blockDim.x) {
             const int32_t gtid = bias_tok_ids[tr.bias_offset + i];
@@ -1886,6 +1891,7 @@ __global__ void apply_logit_transforms_f32_kernel(
             }
         }
     }
+    __syncthreads();
 
     // 3. Grammar bitmask (full coalesced sweep over shard_rows: 1 bit per vocab token)
     if (tr.bitmask_row >= 0 && bitmasks && bitmask_stride > 0) {

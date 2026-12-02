@@ -1098,6 +1098,11 @@ MiMoV2ModelPackage::~MiMoV2ModelPackage() {
         if (g.br_done_ev) (void)hipEventDestroy(g.br_done_ev);
         if (g.ev_bulk_slice_done) (void)hipEventDestroy(g.ev_bulk_slice_done);
         if (g.ev_bulk_phase_a_done) (void)hipEventDestroy(g.ev_bulk_phase_a_done);
+        if (g.lt_bitmasks) (void)hipFree(g.lt_bitmasks);
+        if (g.lt_pen_ids) (void)hipFree(g.lt_pen_ids);
+        if (g.lt_pen_cnts) (void)hipFree(g.lt_pen_cnts);
+        if (g.lt_bias_ids) (void)hipFree(g.lt_bias_ids);
+        if (g.lt_bias_vals) (void)hipFree(g.lt_bias_vals);
         for (void* p : g.allocs) (void)hipFree(p);
     }
 }
@@ -2050,11 +2055,14 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         (void)hipEventCreateWithFlags(&g.br_done_ev, hipEventDisableTiming);
         const int bm_stride = (vocab_size_ + 31) / 32;
         g.lt_rows = g_alloc<gpu::GpuLogitRowTransform>(1024, g.allocs);
-        g.lt_bitmasks = g_alloc<int32_t>(static_cast<size_t>(512) * bm_stride, g.allocs);
-        g.lt_pen_ids = g_alloc<int32_t>(262144, g.allocs);
-        g.lt_pen_cnts = g_alloc<int32_t>(262144, g.allocs);
-        g.lt_bias_ids = g_alloc<int32_t>(16384, g.allocs);
-        g.lt_bias_vals = g_alloc<float>(16384, g.allocs);
+        g.lt_bitmasks_cap = static_cast<size_t>(512) * static_cast<size_t>(bm_stride);
+        (void)hipMalloc(&g.lt_bitmasks, g.lt_bitmasks_cap * sizeof(int32_t));
+        g.lt_pen_cap = 262144ULL;
+        (void)hipMalloc(&g.lt_pen_ids, g.lt_pen_cap * sizeof(int32_t));
+        (void)hipMalloc(&g.lt_pen_cnts, g.lt_pen_cap * sizeof(int32_t));
+        g.lt_bias_cap = 16384ULL;
+        (void)hipMalloc(&g.lt_bias_ids, g.lt_bias_cap * sizeof(int32_t));
+        (void)hipMalloc(&g.lt_bias_vals, g.lt_bias_cap * sizeof(float));
         g.pb_pf_kv_slots = g_alloc<int32_t>(static_cast<size_t>(cfg_.max_seq_len) * 16, g.allocs);
         g.pb_pf_q_offsets = g_alloc<int32_t>(64, g.allocs);
         g.pb_pf_kv_offsets = g_alloc<int32_t>(64, g.allocs);
@@ -5007,13 +5015,14 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
     std::vector<int32_t> h_bitmasks;
     std::vector<int32_t> h_pen_ids, h_pen_cnts, h_bias_ids;
     std::vector<float> h_bias_vals;
+    std::vector<float> h_unit(static_cast<size_t>(total_rows), 1.0f);
     std::vector<float> h_inv_t(static_cast<size_t>(total_rows), 1.0f);
-    std::vector<int32_t> h_dtoks(static_cast<size_t>(total_rows), -1);
     std::vector<int> grammar_valid_len(static_cast<size_t>(N_jobs), 0);
     std::vector<int32_t> bm_scratch;
 
     int num_bm_rows = 0;
     bool any_transform = false;
+    bool need_scaled_z = false;
     for (int ji = 0; ji < N_jobs; ++ji) {
         const auto& job = jobs[ji];
         auto* req = job.req;
@@ -5021,15 +5030,35 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
         const int W = std::max(1, job.block_size);
         const int K = W - 1;
         const bool need_pen = sp.has_penalties();
-        const bool need_lp = (sp.logprobs || sp.top_logprobs > 0);
-        const bool gpu_use_raw_logits = sp.is_greedy() || need_lp;
-        const float gpu_inv_t = gpu_use_raw_logits ? 1.0f : (1.0f / std::max(sp.temperature, 1e-5f));
+        const float row_inv_t = sp.is_greedy() ? 1.0f : (1.0f / std::max(sp.temperature, 1e-5f));
 
+        // Prompt tokens only affect repetition_penalty (cnt=0); output tokens apply all penalties (cnt>=1).
         std::unordered_map<int32_t, int> base_counts;
         if (need_pen) {
             base_counts.reserve(req->prompt_token_ids.size() + req->output_token_ids.size() + static_cast<size_t>(W));
-            for (int32_t t : req->prompt_token_ids) if (t >= 0 && t < vocab_size_) base_counts[t] += 1;
-            for (int32_t t : req->output_token_ids) if (t >= 0 && t < vocab_size_) base_counts[t] += 1;
+            if (sp.repetition_penalty != 1.0f) {
+                for (int32_t t : req->prompt_token_ids) {
+                    if (t >= 0 && t < vocab_size_) base_counts.emplace(t, 0);
+                }
+            }
+            for (int32_t t : req->output_token_ids) {
+                if (t >= 0 && t < vocab_size_) base_counts[t] += 1;
+            }
+        }
+        std::unordered_map<int32_t, float> dedup_biases;
+        for (const auto& [tid, bv] : sp.logit_bias) {
+            if (tid >= 0 && tid < vocab_size_ && std::isfinite(bv)) dedup_biases[tid] += bv;
+        }
+        std::unordered_set<int32_t> min_tok_suppressed;
+        if (sp.min_tokens > 0) {
+            if (!sp.ignore_eos) {
+                for (int32_t eid : eos_ids_) {
+                    if (eid >= 0 && eid < vocab_size_) min_tok_suppressed.insert(eid);
+                }
+            }
+            for (int32_t sid : sp.stop_token_ids) {
+                if (sid >= 0 && sid < vocab_size_) min_tok_suppressed.insert(sid);
+            }
         }
 
         RequestGrammarMatcher* gm = req->grammar_matcher.get();
@@ -5039,8 +5068,8 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
         for (int j = 0; j < W; ++j) {
             const int row = job.row_start + j;
             if (row < 0 || row >= total_rows) break;
-            h_inv_t[row] = gpu_inv_t;
-            h_dtoks[row] = (job.has_draft && job.draft_cands && j < K) ? job.draft_cands[j] : -1;
+            h_inv_t[row] = row_inv_t;
+            need_scaled_z |= (!sp.is_greedy() && row_inv_t != 1.0f && sp.top_k <= 0);
 
             auto& tr = h_rows[row];
             if (need_pen) {
@@ -5048,41 +5077,38 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
                 tr.pres_penalty = sp.presence_penalty;
                 tr.freq_penalty = sp.frequency_penalty;
                 if (j > 0 && job.has_draft && job.draft_cands) {
-                    base_counts[job.draft_cands[j - 1]] += 1;
+                    const int32_t prev_d = job.draft_cands[j - 1];
+                    if (prev_d >= 0 && prev_d < vocab_size_) base_counts[prev_d] += 1;
                 }
                 tr.pen_offset = static_cast<int32_t>(h_pen_ids.size());
-                if (h_pen_ids.size() + base_counts.size() <= 262144ULL) {
-                    for (const auto& [tid, cnt] : base_counts) {
-                        h_pen_ids.push_back(tid);
-                        h_pen_cnts.push_back(cnt);
-                    }
-                    tr.pen_count = static_cast<int32_t>(h_pen_ids.size()) - tr.pen_offset;
-                    if (tr.pen_count > 0) any_transform = true;
+                for (const auto& [tid, cnt] : base_counts) {
+                    h_pen_ids.push_back(tid);
+                    h_pen_cnts.push_back(cnt);
                 }
+                tr.pen_count = static_cast<int32_t>(h_pen_ids.size()) - tr.pen_offset;
+                if (tr.pen_count > 0) any_transform = true;
             }
 
-            const bool suppress_eos = (sp.min_tokens > 0 && (job.generated_base + j) < sp.min_tokens);
-            if (!sp.logit_bias.empty() || suppress_eos) {
+            const bool suppress_stop = (sp.min_tokens > 0 && (job.generated_base + j) < sp.min_tokens && !min_tok_suppressed.empty());
+            if (!dedup_biases.empty() || suppress_stop) {
                 tr.bias_offset = static_cast<int32_t>(h_bias_ids.size());
-                for (const auto& [tid, bv] : sp.logit_bias) {
-                    if (tid >= 0 && tid < vocab_size_ && std::isfinite(bv) && h_bias_ids.size() < 16384ULL) {
+                for (const auto& [tid, bv] : dedup_biases) {
+                    if (!suppress_stop || !min_tok_suppressed.count(tid)) {
                         h_bias_ids.push_back(tid);
                         h_bias_vals.push_back(bv);
                     }
                 }
-                if (suppress_eos) {
-                    for (int32_t eid : eos_ids_) {
-                        if (eid >= 0 && eid < vocab_size_ && h_bias_ids.size() < 16384ULL) {
-                            h_bias_ids.push_back(eid);
-                            h_bias_vals.push_back(-1e30f);
-                        }
+                if (suppress_stop) {
+                    for (int32_t sid : min_tok_suppressed) {
+                        h_bias_ids.push_back(sid);
+                        h_bias_vals.push_back(-1e30f);
                     }
                 }
                 tr.bias_count = static_cast<int32_t>(h_bias_ids.size()) - tr.bias_offset;
                 if (tr.bias_count > 0) any_transform = true;
             }
 
-            if (gm && !gm->is_terminated() && num_bm_rows < 512) {
+            if (gm && !gm->is_terminated()) {
                 if (gm->fill_next_token_bitmask(bm_scratch)) {
                     tr.bitmask_row = num_bm_rows++;
                     h_bitmasks.insert(h_bitmasks.end(), bm_scratch.begin(), bm_scratch.end());
@@ -5104,12 +5130,25 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
         grammar_valid_len[ji] = g_valid;
     }
 
-    std::vector<float> s_vals[kMaxGpus], s_stats[kMaxGpus];
+    auto ensure_lt_cap = [&](auto*& ptr, size_t& cap, size_t need) {
+        if (need <= cap) return;
+        if (ptr) (void)hipFree(ptr);
+        size_t new_cap = std::max(need, cap ? (cap * 2) : need);
+        if (hipMalloc(&ptr, new_cap * sizeof(*ptr)) != hipSuccess) {
+            ptr = nullptr;
+            cap = 0;
+            throw std::runtime_error("hipMalloc failed growing MiMo logit transform buffer");
+        }
+        cap = new_cap;
+    };
+
+    std::vector<float> s_vals[kMaxGpus], s_stats[kMaxGpus], s_scaled_stats[kMaxGpus];
     std::vector<int32_t> s_ids[kMaxGpus];
     for (int r = r_begin; r < r_end; ++r) {
         s_vals[r].resize(static_cast<size_t>(total_rows) * 64);
         s_ids[r].resize(static_cast<size_t>(total_rows) * 64);
         s_stats[r].resize(static_cast<size_t>(total_rows) * 4);
+        if (need_scaled_z) s_scaled_stats[r].resize(static_cast<size_t>(total_rows) * 4);
         (void)hipSetDevice(r);
         hipStream_t st = use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r);
         auto& g = gpus_[r];
@@ -5118,6 +5157,23 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
         float* lm_out = (dp_local_rank >= 0) ? g.dp_lm_logits_f32 : g.lm_logits_shard;
 
         if (any_transform) {
+            if (!h_bitmasks.empty()) ensure_lt_cap(g.lt_bitmasks, g.lt_bitmasks_cap, h_bitmasks.size());
+            if (!h_pen_ids.empty()) {
+                size_t prev_cap = g.lt_pen_cap;
+                if (h_pen_ids.size() > prev_cap) {
+                    size_t tmp_cap = prev_cap;
+                    ensure_lt_cap(g.lt_pen_ids, tmp_cap, h_pen_ids.size());
+                    ensure_lt_cap(g.lt_pen_cnts, g.lt_pen_cap, h_pen_ids.size());
+                }
+            }
+            if (!h_bias_ids.empty()) {
+                size_t prev_cap = g.lt_bias_cap;
+                if (h_bias_ids.size() > prev_cap) {
+                    size_t tmp_cap = prev_cap;
+                    ensure_lt_cap(g.lt_bias_ids, tmp_cap, h_bias_ids.size());
+                    ensure_lt_cap(g.lt_bias_vals, g.lt_bias_cap, h_bias_ids.size());
+                }
+            }
             (void)hipMemcpyAsync(g.lt_rows, h_rows.data(), static_cast<size_t>(total_rows) * sizeof(gpu::GpuLogitRowTransform), hipMemcpyHostToDevice, st);
             if (!h_bitmasks.empty()) {
                 (void)hipMemcpyAsync(g.lt_bitmasks, h_bitmasks.data(), h_bitmasks.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
@@ -5139,11 +5195,17 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
                 h_bias_vals.empty() ? nullptr : g.lt_bias_vals,
                 soff, sr, total_rows, st);
         }
-        (void)hipMemcpyAsync(g.stoch_inv_t, h_inv_t.data(), static_cast<size_t>(total_rows) * sizeof(float), hipMemcpyHostToDevice, st);
-        (void)hipMemcpyAsync(g.stoch_draft_toks, h_dtoks.data(), static_cast<size_t>(total_rows) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        if (need_scaled_z) {
+            (void)hipMemcpyAsync(g.stoch_inv_t, h_inv_t.data(), static_cast<size_t>(total_rows) * sizeof(float), hipMemcpyHostToDevice, st);
+            gpu::shard_topk64_lse_f32(
+                lm_out, g.stoch_inv_t, nullptr, soff, sr, total_rows,
+                g.stoch_top_vals, g.stoch_top_ids, g.stoch_stats, st);
+            (void)hipMemcpyAsync(s_scaled_stats[r].data(), g.stoch_stats, s_scaled_stats[r].size() * sizeof(float), hipMemcpyDeviceToHost, st);
+        }
+        // Raw pass with draft_toks=nullptr yields exact unseen_ub in stats[2] (stats[3] == 2.0f) for exact refinement.
+        (void)hipMemcpyAsync(g.stoch_inv_t, h_unit.data(), static_cast<size_t>(total_rows) * sizeof(float), hipMemcpyHostToDevice, st);
         gpu::shard_topk64_lse_f32(
-            lm_out, g.stoch_inv_t, g.stoch_draft_toks,
-            soff, sr, total_rows,
+            lm_out, g.stoch_inv_t, nullptr, soff, sr, total_rows,
             g.stoch_top_vals, g.stoch_top_ids, g.stoch_stats, st);
         (void)hipMemcpyAsync(s_vals[r].data(), g.stoch_top_vals, s_vals[r].size() * sizeof(float), hipMemcpyDeviceToHost, st);
         (void)hipMemcpyAsync(s_ids[r].data(), g.stoch_top_ids, s_ids[r].size() * sizeof(int32_t), hipMemcpyDeviceToHost, st);
@@ -5157,52 +5219,154 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
     thread_local std::mt19937_64 tl_rng(std::random_device{}());
     std::uniform_real_distribution<double> u01(0.0, 1.0);
 
+    using Cand = std::pair<float, int32_t>;
+    auto cand_higher = [](const Cand& a, const Cand& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+
     auto sample_merged_row = [&](int row, const SamplingParams& sp, int32_t dtok, bool do_reject,
                                  std::mt19937_64& rng, bool& accepted_draft,
                                  TokenLogprobInfo* out_lp) -> int32_t {
         accepted_draft = false;
-        const bool need_lp = (out_lp != nullptr);
-        const bool gpu_is_raw = sp.is_greedy() || need_lp;
+        const int top_lp = out_lp ? std::clamp(sp.top_logprobs, 0, 20) : 0;
         double raw_gmax = -1e30;
-        for (int r = r_begin; r < r_end; ++r) raw_gmax = std::max(raw_gmax, static_cast<double>(s_stats[r][row * 4 + 0]));
+        for (int r = r_begin; r < r_end; ++r) {
+            raw_gmax = std::max(raw_gmax, static_cast<double>(s_stats[r][row * 4 + 0]));
+        }
         if (raw_gmax <= -1e29) {
             if (out_lp) { out_lp->token_id = 0; out_lp->logprob = 0.0f; out_lp->top_logprobs.clear(); }
             return 0;
         }
+        const double scale = sp.is_greedy() ? 1.0 : (1.0 / std::max<double>(sp.temperature, 1e-5));
         double raw_total_z = 0.0;
-        float dtok_val = -1e30f;
-        bool has_dtok_val = false;
+        double scaled_total_z = 0.0;
         for (int r = r_begin; r < r_end; ++r) {
-            float rm = s_stats[r][row * 4 + 0];
-            float rs = s_stats[r][row * 4 + 1];
-            if (rs > 0.0f && rm > -1e29f) raw_total_z += static_cast<double>(rs) * std::exp(static_cast<double>(rm) - raw_gmax);
-            if (s_stats[r][row * 4 + 3] > 0.5f) {
-                dtok_val = s_stats[r][row * 4 + 2];
-                has_dtok_val = true;
+            const float rm = s_stats[r][row * 4 + 0];
+            const float rs = s_stats[r][row * 4 + 1];
+            if (rs > 0.0f && rm > -1e29f) {
+                raw_total_z += static_cast<double>(rs) * std::exp(static_cast<double>(rm) - raw_gmax);
+            }
+            const float* ss = (need_scaled_z && !sp.is_greedy() && scale != 1.0)
+                                  ? (s_scaled_stats[r].data() + static_cast<size_t>(row) * 4)
+                                  : (s_stats[r].data() + static_cast<size_t>(row) * 4);
+            if (ss[1] > 0.0f && ss[0] > -1e29f) {
+                scaled_total_z += static_cast<double>(ss[1]) * std::exp(static_cast<double>(ss[0]) - raw_gmax * scale);
             }
         }
-        std::pair<float, int32_t> cand[kMaxGpus * 64 + 1];
-        int nc = 0;
-        bool dtok_in_cand = false;
+        auto logit_mass = [&](float v) { return std::exp((static_cast<double>(v) - raw_gmax) * scale); };
+
+        std::array<std::array<float, 64>, kMaxGpus> last_vals{};
+        std::array<std::array<int32_t, 64>, kMaxGpus> last_ids{};
+        std::array<float, kMaxGpus> upper{};
+        upper.fill(-1e30f);
+        std::vector<Cand> cand;
+        cand.reserve(static_cast<size_t>((r_end - r_begin) * 64));
         for (int r = r_begin; r < r_end; ++r) {
             const float* vp = s_vals[r].data() + static_cast<size_t>(row) * 64;
             const int32_t* ip = s_ids[r].data() + static_cast<size_t>(row) * 64;
-            for (int k = 0; k < 64; ++k) {
-                if (ip[k] < 0) break;
-                cand[nc++] = {vp[k], ip[k]};
-                if (ip[k] == dtok) dtok_in_cand = true;
+            std::copy_n(vp, 64, last_vals[r].data());
+            std::copy_n(ip, 64, last_ids[r].data());
+            for (int k = 0; k < 64 && ip[k] >= 0; ++k) cand.emplace_back(vp[k], ip[k]);
+            upper[r] = (s_stats[r][row * 4 + 3] > 1.5f) ? s_stats[r][row * 4 + 2] : s_stats[r][row * 4 + 0];
+        }
+
+        const double u_accept = (do_reject && dtok >= 0 && !sp.is_greedy()) ? u01(rng) : 0.0;
+        const double u_sample = sp.is_greedy() ? 0.0 : u01(rng);
+        int keep = 0;
+        double kept_z = 0.0;
+        bool unrestricted_prefix = false;
+        while (true) {
+            std::sort(cand.begin(), cand.end(), cand_higher);
+            if (cand.empty()) {
+                if (out_lp) { out_lp->token_id = 0; out_lp->logprob = 0.0f; out_lp->top_logprobs.clear(); }
+                return 0;
+            }
+            float unseen = -1e30f;
+            for (int r = r_begin; r < r_end; ++r) unseen = std::max(unseen, upper[r]);
+            const bool exhausted = (unseen <= -1e29f);
+            const int guaranteed = exhausted
+                ? static_cast<int>(cand.size())
+                : static_cast<int>(std::lower_bound(cand.begin(), cand.end(), unseen,
+                    [](const Cand& c, float bound) { return c.first > bound; }) - cand.begin());
+
+            const int bound = (sp.top_k > 0) ? std::min(sp.top_k, static_cast<int>(cand.size()))
+                                             : static_cast<int>(cand.size());
+            keep = bound;
+            kept_z = 0.0;
+            unrestricted_prefix = false;
+            if (sp.is_greedy()) {
+                keep = 1;
+                kept_z = 1.0;
+            } else {
+                double denom = scaled_total_z;
+                if (sp.top_k > 0) {
+                    denom = 0.0;
+                    for (int i = 0; i < bound; ++i) denom += logit_mass(cand[i].first);
+                }
+                for (int i = 0; i < bound; ++i) {
+                    double p = logit_mass(cand[i].first);
+                    if (i > 0 && sp.min_p > 0.0f && p < static_cast<double>(sp.min_p)) { keep = i; break; }
+                    kept_z += p;
+                    if (sp.top_p < 1.0f && kept_z >= denom * static_cast<double>(sp.top_p)) { keep = i + 1; break; }
+                }
+            }
+            const bool k_known = (sp.top_k <= 0) || (guaranteed >= sp.top_k) || exhausted;
+            bool enough = sp.is_greedy()
+                ? (guaranteed >= 1)
+                : (k_known && (exhausted ||
+                    (sp.top_k > 0 && guaranteed >= sp.top_k) ||
+                    (keep <= guaranteed && sp.top_p < 1.0f && kept_z >= static_cast<double>(sp.top_p) * scaled_total_z) ||
+                    (keep <= guaranteed && sp.min_p > 0.0f && logit_mass(unseen) < static_cast<double>(sp.min_p))));
+            if (!sp.is_greedy() && sp.top_k <= 0 && sp.top_p >= 1.0f && sp.min_p <= 0.0f) {
+                double p_pref = 0.0;
+                bool dtok_resolved = !(do_reject && dtok >= 0);
+                for (int i = 0; i < guaranteed; ++i) {
+                    p_pref += logit_mass(cand[i].first);
+                    if (cand[i].second == dtok) dtok_resolved = true;
+                }
+                if (exhausted || (p_pref > u_sample * scaled_total_z && (dtok_resolved || logit_mass(unseen) / std::max(scaled_total_z, 1e-30) <= u_accept))) {
+                    keep = guaranteed;
+                    kept_z = exhausted ? p_pref : scaled_total_z;
+                    unrestricted_prefix = !exhausted;
+                    enough = true;
+                }
+            }
+            if (enough && (guaranteed >= top_lp || exhausted)) break;
+
+            // Exact GPU refinement: mask previously returned top-64 IDs to -inf and pull next 64/shard.
+            std::array<float, 64> off_bias;
+            off_bias.fill(-1e30f);
+            for (int r = r_begin; r < r_end; ++r) {
+                if (upper[r] <= -1e29f) continue;
+                int n = 0;
+                while (n < 64 && last_ids[r][n] >= 0) ++n;
+                if (n == 0) { upper[r] = -1e30f; continue; }
+                (void)hipSetDevice(r);
+                hipStream_t st = use_bulk_st ? aql_->bulk_stream(r) : aql_->stream(r);
+                auto& g = gpus_[r];
+                const int sr = (dp_local_rank >= 0) ? vocab_size_ : g.shard_rows;
+                const int soff = (dp_local_rank >= 0) ? 0 : (r * g.shard_rows);
+                float* row_logits = ((dp_local_rank >= 0) ? g.dp_lm_logits_f32 : g.lm_logits_shard)
+                                    + static_cast<size_t>(row) * sr;
+                gpu::GpuLogitRowTransform tr{1.0f, 0.0f, 0.0f, -1, 0, 0, 0, n};
+                (void)hipMemcpyAsync(g.lt_rows, &tr, sizeof(tr), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(g.lt_bias_ids, last_ids[r].data(), static_cast<size_t>(n) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(g.lt_bias_vals, off_bias.data(), static_cast<size_t>(n) * sizeof(float), hipMemcpyHostToDevice, st);
+                gpu::apply_logit_transforms_f32(
+                    row_logits, g.lt_rows, nullptr, bm_stride, nullptr, nullptr,
+                    g.lt_bias_ids, g.lt_bias_vals, soff, sr, 1, st);
+                gpu::shard_topk64_lse_f32(
+                    row_logits, g.stoch_inv_t, nullptr, soff, sr, 1,
+                    g.stoch_top_vals, g.stoch_top_ids, g.stoch_stats, st);
+                std::array<float, 4> st4{};
+                (void)hipMemcpyAsync(last_vals[r].data(), g.stoch_top_vals, 64 * sizeof(float), hipMemcpyDeviceToHost, st);
+                (void)hipMemcpyAsync(last_ids[r].data(), g.stoch_top_ids, 64 * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+                (void)hipMemcpyAsync(st4.data(), g.stoch_stats, 4 * sizeof(float), hipMemcpyDeviceToHost, st);
+                (void)hipStreamSynchronize(st);
+                upper[r] = (st4[3] > 1.5f) ? st4[2] : st4[0];
+                for (int k = 0; k < 64 && last_ids[r][k] >= 0; ++k) cand.emplace_back(last_vals[r][k], last_ids[r][k]);
             }
         }
-        if (do_reject && dtok >= 0 && has_dtok_val && !dtok_in_cand) {
-            cand[nc++] = {dtok_val, dtok};
-        }
-        if (nc == 0) {
-            if (out_lp) { out_lp->token_id = 0; out_lp->logprob = 0.0f; out_lp->top_logprobs.clear(); }
-            return 0;
-        }
-        std::sort(cand, cand + nc, [](const auto& a, const auto& b) {
-            return (a.first > b.first) || (a.first == b.first && a.second < b.second);
-        });
 
         auto fill_logprob = [&](int32_t chosen_tok, float chosen_raw_val) {
             if (!out_lp) return;
@@ -5210,7 +5374,7 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
             out_lp->token_id = chosen_tok;
             out_lp->logprob = static_cast<float>(static_cast<double>(chosen_raw_val) - lse);
             out_lp->top_logprobs.clear();
-            const int tk = std::clamp(sp.top_logprobs, 0, std::min(20, nc));
+            const int tk = std::min(top_lp, static_cast<int>(cand.size()));
             out_lp->top_logprobs.reserve(static_cast<size_t>(tk));
             for (int i = 0; i < tk; ++i) {
                 out_lp->top_logprobs.push_back(TopLogprobEntry{
@@ -5219,70 +5383,39 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
         };
 
         if (sp.is_greedy()) {
-            int32_t bi = cand[0].second;
+            const int32_t bi = cand[0].second;
             if (do_reject && dtok >= 0 && bi == dtok) accepted_draft = true;
             fill_logprob(bi, cand[0].first);
             return bi;
         }
 
-        const double scale = gpu_is_raw ? (1.0 / std::max<double>(sp.temperature, 1e-5)) : 1.0;
-        const double smax = static_cast<double>(cand[0].first) * scale;
-        const int k_lim = (sp.top_k > 0 && sp.top_k < nc) ? sp.top_k : nc;
-        double probs[kMaxGpus * 64 + 1];
-        double top_z = 0.0;
-        for (int i = 0; i < k_lim; ++i) {
-            double p = std::exp(static_cast<double>(cand[i].first) * scale - smax);
-            probs[i] = p;
-            top_z += p;
-        }
-        double denom = (sp.top_k > 0 && sp.top_k < nc)
-                           ? top_z
-                           : (gpu_is_raw ? top_z : std::max(raw_total_z, top_z));
-        if (denom <= 0.0) denom = 1.0;
-        for (int i = 0; i < k_lim; ++i) probs[i] /= denom;
+        std::vector<double> probs(static_cast<size_t>(keep));
+        const double inv_z = (kept_z > 0.0) ? (1.0 / kept_z) : 1.0;
+        for (int i = 0; i < keep; ++i) probs[i] = logit_mass(cand[i].first) * inv_z;
 
-        int keep = k_lim;
-        if (sp.min_p > 0.0f) {
-            double thr = probs[0] * static_cast<double>(sp.min_p);
-            int c = 0;
-            while (c < keep && probs[c] >= thr) ++c;
-            keep = std::max(1, c);
-        }
-        if (sp.top_p < 1.0f) {
-            double cum = 0.0;
-            int c = 0;
-            for (; c < keep; ++c) {
-                cum += probs[c];
-                if (cum >= static_cast<double>(sp.top_p)) { ++c; break; }
-            }
-            keep = std::max(1, c);
-        }
-        double renorm = 0.0;
-        for (int i = 0; i < keep; ++i) renorm += probs[i];
-        if (renorm > 0.0) {
-            for (int i = 0; i < keep; ++i) probs[i] /= renorm;
-        }
         if (do_reject && dtok >= 0) {
             int didx = -1;
             double pd = 0.0;
             for (int i = 0; i < keep; ++i) {
                 if (cand[i].second == dtok) { didx = i; pd = probs[i]; break; }
             }
-            if (didx >= 0 && u01(rng) < pd) {
+            if (didx >= 0 && u_accept < pd) {
                 accepted_draft = true;
                 fill_logprob(dtok, cand[didx].first);
                 return dtok;
             }
-            if (didx >= 0 && keep > 1) {
+            if (didx >= 0 && keep > 1 && !unrestricted_prefix) {
                 probs[didx] = 0.0;
                 double rem = 0.0;
                 for (int i = 0; i < keep; ++i) rem += probs[i];
                 if (rem <= 1e-12) probs[didx] = 1.0;
             }
         }
-        double tot = 0.0;
-        for (int i = 0; i < keep; ++i) tot += probs[i];
-        double u = u01(rng) * tot;
+        double tot = unrestricted_prefix ? 1.0 : 0.0;
+        if (!unrestricted_prefix) {
+            for (int i = 0; i < keep; ++i) tot += probs[i];
+        }
+        double u = u_sample * tot;
         double acc_p = 0.0;
         for (int i = 0; i < keep; ++i) {
             acc_p += probs[i];
@@ -5305,11 +5438,13 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
         RequestGrammarMatcher* gm = req->grammar_matcher.get();
 
         std::mt19937_64 seeded_rng;
-        std::mt19937_64* rng = &tl_rng;
-        if (sp.seed.has_value()) {
-            seeded_rng.seed(*sp.seed ^ (static_cast<uint64_t>(job.generated_base) * 0x9e3779b97f4a7c15ULL));
-            rng = &seeded_rng;
-        }
+        auto rng_for_pos = [&](int j) -> std::mt19937_64& {
+            if (sp.seed.has_value()) {
+                seeded_rng.seed(*sp.seed ^ (static_cast<uint64_t>(job.generated_base + j) * 0x9e3779b97f4a7c15ULL));
+                return seeded_rng;
+            }
+            return tl_rng;
+        };
 
         auto& acc = out_accepted[ji];
         auto& lps = out_logprobs[ji];
@@ -5323,7 +5458,7 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
             TokenLogprobInfo lp_tmp;
             const bool do_rej = (job.has_draft && job.draft_cands != nullptr);
             int32_t tok = sample_merged_row(
-                job.row_start + j, sp, do_rej ? job.draft_cands[j] : -1, do_rej, *rng, hit, need_lp ? &lp_tmp : nullptr);
+                job.row_start + j, sp, do_rej ? job.draft_cands[j] : -1, do_rej, rng_for_pos(j), hit, need_lp ? &lp_tmp : nullptr);
             if (gm) (void)gm->accept_token(tok);
             acc.push_back(tok);
             if (need_lp) lps.push_back(std::move(lp_tmp));
@@ -5333,7 +5468,7 @@ void MiMoV2ModelPackage::sample_rows_gpu_zero_d2h(
             bool dummy = false;
             TokenLogprobInfo lp_tmp;
             int32_t tok = sample_merged_row(
-                job.row_start + K, sp, -1, false, *rng, dummy, need_lp ? &lp_tmp : nullptr);
+                job.row_start + K, sp, -1, false, rng_for_pos(K), dummy, need_lp ? &lp_tmp : nullptr);
             if (gm) (void)gm->accept_token(tok);
             acc.push_back(tok);
             if (need_lp) lps.push_back(std::move(lp_tmp));
@@ -6939,6 +7074,10 @@ bool MiMoV2ModelPackage::supports_gpu_resident_batch(const std::vector<Generatio
     if (!use_dp4 && choose_batch_block_size(reqs) > 8) return false;
     for (auto* req : reqs) {
         if (req->needs_slow_sampling()) {
+            return false;
+        }
+        // GPU-resident top-64/shard sampling is exact for greedy or top_k <= 64; wide top_k > 64 routes to exact refinement.
+        if (!req->sampling.is_greedy() && req->sampling.top_k > 64) {
             return false;
         }
         int pref = req->total_len() - 1;
@@ -9193,13 +9332,14 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     const int M_local = B_local_pad * 8;
 
     bool all_greedy_no_pen = true;
-    bool any_penalties = false;
+    bool any_exact_sample = false;
     for (auto* req : reqs) {
-        const bool has_slow = req->needs_slow_sampling();
-        if (has_slow) any_penalties = true;
-        if (!req->sampling.is_greedy() || has_slow) all_greedy_no_pen = false;
+        const auto& sp = req->sampling;
+        const bool need_exact = req->needs_slow_sampling() || (!sp.is_greedy() && (sp.top_k > 64 || sp.seed.has_value()));
+        if (need_exact) any_exact_sample = true;
+        if (!sp.is_greedy() || need_exact) all_greedy_no_pen = false;
     }
-    const int head_mode = all_greedy_no_pen ? 1 : (!any_penalties ? 2 : 0);
+    const int head_mode = all_greedy_no_pen ? 1 : (!any_exact_sample ? 2 : 0);
     std::array<std::vector<std::array<int32_t, 7>>, kMaxGpus> rank_draft_cands;
     for (int r = 0; r < tp_size_; ++r) {
         const int Br = static_cast<int>(rank_reqs[r].size());
@@ -9684,9 +9824,10 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_batc
     bool all_greedy_no_pen = true;
     bool any_penalties = false;
     for (auto* req : reqs) {
-        const bool has_slow = req->needs_slow_sampling();
+        const auto& sp = req->sampling;
+        const bool has_slow = req->needs_slow_sampling() || (!sp.is_greedy() && (sp.top_k > 64 || sp.seed.has_value()));
         if (has_slow) any_penalties = true;
-        if (!req->sampling.is_greedy() || has_slow) all_greedy_no_pen = false;
+        if (!sp.is_greedy() || has_slow) all_greedy_no_pen = false;
     }
     std::vector<float> h_inv_t;
     std::vector<int32_t> h_dtoks;
@@ -10190,9 +10331,10 @@ std::unordered_map<std::string, StepOutput> MiMoV2ModelPackage::spec_decode_and_
     bool all_greedy_no_pen = true;
     bool any_penalties = false;
     auto check_sampling = [&](GenerationRequest* req) {
-        const bool has_slow = req->needs_slow_sampling();
+        const auto& sp = req->sampling;
+        const bool has_slow = req->needs_slow_sampling() || (!sp.is_greedy() && (sp.top_k > 64 || sp.seed.has_value()));
         if (has_slow) any_penalties = true;
-        if (!req->sampling.is_greedy() || has_slow) all_greedy_no_pen = false;
+        if (!sp.is_greedy() || has_slow) all_greedy_no_pen = false;
     };
     for (auto* req : decode_reqs) check_sampling(req);
     for (const auto& item : prefill_items) {

@@ -170,8 +170,8 @@ void apply_logit_transforms_f32(
     const GpuLogitRowTransform* rows,     // [M] per-row transform descriptors
     const int32_t* bitmasks,              // [num_mask_rows, bitmask_stride] int32 bitmask (nullable)
     int bitmask_stride,                   // int32 words per row ((vocab_size + 31) / 32)
-    const int32_t* pen_tok_ids,           // Flattened unique past token IDs (nullable)
-    const int32_t* pen_tok_counts,        // Flattened counts parallel to pen_tok_ids (nullable)
+    const int32_t* pen_tok_ids,           // Flattened unique history token IDs (nullable)
+    const int32_t* pen_tok_counts,        // Output-only counts parallel to pen_tok_ids (0 = prompt-only: rep_penalty only; >0 = rep + pres + freq*cnt)
     const int32_t* bias_tok_ids,          // Flattened sparse bias/EOS-suppress token IDs (nullable)
     const float* bias_vals,               // Flattened bias values (-1e30f or -inf for hard suppress) (nullable)
     int shard_offset,                     // rank * shard_rows

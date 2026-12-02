@@ -349,7 +349,11 @@ SamplingParams parse_sampling_params(const Json& body) {
         if (!body.at("top_k").is_number()) {
             throw std::invalid_argument("`top_k` must be an integer");
         }
-        sp.top_k = static_cast<int>(body.at("top_k").as_int(-1));
+        int64_t tk = body.at("top_k").as_int(-1);
+        if (tk < -1) {
+            throw std::invalid_argument("`top_k` must be -1, 0 (disabled), or >= 1");
+        }
+        sp.top_k = static_cast<int>(std::min<int64_t>(tk, 1048576));
     }
     if (body.contains("min_p") && !body.at("min_p").is_null()) {
         if (!body.at("min_p").is_number()) {
@@ -395,6 +399,9 @@ SamplingParams parse_sampling_params(const Json& body) {
         sp.n = static_cast<int>(nv);
     }
     if (body.contains("repetition_penalty") && !body.at("repetition_penalty").is_null()) {
+        if (!body.at("repetition_penalty").is_number()) {
+            throw std::invalid_argument("`repetition_penalty` must be a number");
+        }
         double rp = body.at("repetition_penalty").as_double(1.0);
         if (!std::isfinite(rp) || rp <= 0.0) {
             throw std::invalid_argument("`repetition_penalty` must be > 0");
@@ -402,6 +409,9 @@ SamplingParams parse_sampling_params(const Json& body) {
         sp.repetition_penalty = static_cast<float>(rp);
     }
     if (body.contains("presence_penalty") && !body.at("presence_penalty").is_null()) {
+        if (!body.at("presence_penalty").is_number()) {
+            throw std::invalid_argument("`presence_penalty` must be a number");
+        }
         double pp = body.at("presence_penalty").as_double(0.0);
         if (!std::isfinite(pp) || pp < -2.0 || pp > 2.0) {
             throw std::invalid_argument("`presence_penalty` must be in [-2, 2]");
@@ -409,6 +419,9 @@ SamplingParams parse_sampling_params(const Json& body) {
         sp.presence_penalty = static_cast<float>(pp);
     }
     if (body.contains("frequency_penalty") && !body.at("frequency_penalty").is_null()) {
+        if (!body.at("frequency_penalty").is_number()) {
+            throw std::invalid_argument("`frequency_penalty` must be a number");
+        }
         double fp = body.at("frequency_penalty").as_double(0.0);
         if (!std::isfinite(fp) || fp < -2.0 || fp > 2.0) {
             throw std::invalid_argument("`frequency_penalty` must be in [-2, 2]");
@@ -440,7 +453,7 @@ SamplingParams parse_sampling_params(const Json& body) {
         } else if (lp.is_number()) {
             int64_t lv = lp.as_int(0);
             if (lv < 0 || lv > 20) throw std::invalid_argument("`logprobs` integer must be in [0, 20]");
-            sp.logprobs = (lv > 0);
+            sp.logprobs = true;
             sp.top_logprobs = static_cast<int>(lv);
         } else {
             throw std::invalid_argument("`logprobs` must be a boolean or integer");
@@ -472,7 +485,10 @@ SamplingParams parse_sampling_params(const Json& body) {
     if (body.contains("skip_special_tokens") && body.at("skip_special_tokens").is_bool()) {
         sp.skip_special_tokens = body.at("skip_special_tokens").as_bool(true);
     }
-    if (body.contains("seed") && body.at("seed").is_number()) {
+    if (body.contains("seed") && !body.at("seed").is_null()) {
+        if (!body.at("seed").is_number()) {
+            throw std::invalid_argument("`seed` must be an integer");
+        }
         sp.seed = static_cast<uint64_t>(body.at("seed").as_int());
     }
 
@@ -2595,7 +2611,16 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, Response& r
         } else if (p.name == "response_format") {
             response_format = trim_sv(p.data);
         } else if (p.name == "temperature") {
-            temperature = std::strtof(p.data.c_str(), nullptr);
+            std::string ts = trim_sv(p.data);
+            if (!ts.empty()) {
+                char* endp = nullptr;
+                double tv = std::strtod(ts.c_str(), &endp);
+                if (endp != ts.c_str() + ts.size() || !std::isfinite(tv) || tv < 0.0) {
+                    response.error(400, "Bad Request", "`temperature` must be a finite non-negative number", close_conn, req_id);
+                    return;
+                }
+                temperature = static_cast<float>(tv);
+            }
         }
     }
     if (file_bytes.empty()) {

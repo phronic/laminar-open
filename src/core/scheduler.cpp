@@ -342,14 +342,37 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
 
     EngineOutputDelta final_delta;
     final_delta.request_id = rid;
-    if (st.parser && reason != FinishReason::Aborted) {
-        auto fl = st.parser->flush(req.tools);
-        final_delta.text = std::move(fl.content);
-        final_delta.reasoning_content = std::move(fl.reasoning_content);
-        final_delta.tool_calls = std::move(fl.tool_deltas);
-        if (!fl.tool_calls.empty()) st.seen_tool_calls = true;
+    if (reason != FinishReason::Aborted) {
+        std::string tail_raw;
+        if (st.emitted_text_len < st.decoded_bytes.size()) {
+            st.decoded_bytes = sanitize_utf8(st.decoded_bytes);
+            if (!req.sampling.stop.empty()) {
+                auto [stopped, trimmed] = check_stop_strings(
+                    st.decoded_bytes, req.sampling.stop, req.sampling.include_stop_str_in_output);
+                if (stopped) st.decoded_bytes = std::move(trimmed);
+            }
+            if (st.emitted_text_len < st.decoded_bytes.size()) {
+                tail_raw = st.decoded_bytes.substr(st.emitted_text_len);
+                st.emitted_text_len = st.decoded_bytes.size();
+            }
+        }
+        if (st.parser) {
+            if (!tail_raw.empty()) {
+                auto pf = st.parser->feed(tail_raw, req.tools);
+                final_delta.text += pf.content;
+                final_delta.reasoning_content += pf.reasoning_content;
+                for (auto& td : pf.tool_deltas) final_delta.tool_calls.push_back(std::move(td));
+                if (!pf.tool_calls.empty()) st.seen_tool_calls = true;
+            }
+            auto fl = st.parser->flush(req.tools);
+            final_delta.text += fl.content;
+            final_delta.reasoning_content += fl.reasoning_content;
+            for (auto& td : fl.tool_deltas) final_delta.tool_calls.push_back(std::move(td));
+            if (!fl.tool_calls.empty()) st.seen_tool_calls = true;
+        } else if (!tail_raw.empty()) {
+            final_delta.text = std::move(tail_raw);
+        }
     }
-
     FinishReason out_reason = reason;
     if (out_reason == FinishReason::Stop && st.seen_tool_calls) {
         out_reason = FinishReason::ToolCalls;
@@ -432,11 +455,10 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
     std::vector<TokenLogprobInfo> accepted_lps;
     const auto committed_before = req.output_token_ids.size();
     auto is_stop_id = [&](int32_t tid) {
-        if (req.sampling.ignore_eos) return false;
         if (req.sampling.min_tokens > 0 && static_cast<int>(committed_before + accepted.size()) < req.sampling.min_tokens) {
             return false;
         }
-        if (model_eos.count(tid)) return true;
+        if (!req.sampling.ignore_eos && model_eos.count(tid)) return true;
         for (int32_t s : req.sampling.stop_token_ids) {
             if (s == tid) return true;
         }
@@ -501,17 +523,26 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         safe_end = decoded_ptr->size();
     }
 
+    size_t emit_end = safe_end;
     if (!req.sampling.stop.empty()) {
         auto [stopped, trimmed] = check_stop_strings(
             decoded_ptr->substr(0, safe_end), req.sampling.stop, req.sampling.include_stop_str_in_output);
         if (stopped) {
             *decoded_ptr = std::move(trimmed);
             safe_end = decoded_ptr->size();
+            emit_end = safe_end;
             finish = FinishReason::Stop;
+        } else if (finish == FinishReason::None) {
+            // Hold back any suffix that is a strict prefix of a stop string so neither
+            // SSE streams nor aggregated non-streaming outputs leak partial stop matches.
+            const size_t hold = stop_string_holdback_len(
+                std::string_view(decoded_ptr->data(), safe_end), req.sampling.stop);
+            emit_end = (safe_end > hold) ? (safe_end - hold) : 0;
+            if (emit_end < prev_emitted) emit_end = prev_emitted;
         }
     }
 
-    std::string raw_delta = (safe_end > prev_emitted) ? decoded_ptr->substr(prev_emitted, safe_end - prev_emitted) : "";
+    std::string raw_delta = (emit_end > prev_emitted) ? decoded_ptr->substr(prev_emitted, emit_end - prev_emitted) : "";
     EngineOutputDelta delta;
     delta.request_id = rid;
     delta.new_token_ids = accepted;
@@ -532,7 +563,7 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
         std::lock_guard<std::mutex> lk(mu_);
         auto it = active_.find(rid);
         if (it != active_.end()) {
-            it->second.emitted_text_len = safe_end;
+            it->second.emitted_text_len = std::max(it->second.emitted_text_len, emit_end);
             if (got_tools) it->second.seen_tool_calls = true;
             if (!delta.reasoning_content.empty() && delta.text.empty() && delta.tool_calls.empty()) {
                 it->second.reasoning_tokens += static_cast<int>(accepted.size());
@@ -1163,8 +1194,12 @@ bool LaminarScheduler::step_once() {
                                     if (!r->sampling.stop.empty()) { all_will_continue = false; break; }
                                     int cur_out = static_cast<int>(r->output_token_ids.size());
                                     for (int32_t tid : toks) {
-                                        if (!r->sampling.ignore_eos) {
-                                            if (model_eos.count(tid)) { all_will_continue = false; break; }
+                                        const bool allow_stop =
+                                            (r->sampling.min_tokens <= 0 || cur_out >= r->sampling.min_tokens);
+                                        if (allow_stop) {
+                                            if (!r->sampling.ignore_eos && model_eos.count(tid)) {
+                                                all_will_continue = false; break;
+                                            }
                                             for (int32_t s : r->sampling.stop_token_ids) {
                                                 if (s == tid) { all_will_continue = false; break; }
                                             }
@@ -1215,8 +1250,12 @@ bool LaminarScheduler::step_once() {
                                 int cur_out = static_cast<int>(r->output_token_ids.size());
                                 bool will_fin = false;
                                 for (int32_t tid : oit->second.next_token_ids) {
-                                    if (!r->sampling.ignore_eos) {
-                                        if (model_eos.count(tid)) { will_fin = true; break; }
+                                    const bool allow_stop =
+                                        (r->sampling.min_tokens <= 0 || cur_out >= r->sampling.min_tokens);
+                                    if (allow_stop) {
+                                        if (!r->sampling.ignore_eos && model_eos.count(tid)) {
+                                            will_fin = true; break;
+                                        }
                                         for (int32_t s : r->sampling.stop_token_ids) {
                                             if (s == tid) { will_fin = true; break; }
                                         }
