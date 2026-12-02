@@ -8,7 +8,7 @@
 [![Models](https://img.shields.io/badge/Models-MiMo--V2.6_%7C_DeepSeek--V4.1-6B4FBB.svg)](#supported-models)
 
 > **Stop burning half your step time in Python, PyTorch, ZMQ, and RCCL.**  
-> Laminar is a single-process C++20/HIP/HSA inference engine that drives AMD MI300/MI325X hardware directly — hardware AQL packet queues, CU-masked spatial dual-queue concurrency, live TP ↔ DP+EP topology hot-switching, zero-D2H GPU sampling, and direct xGMI peer-to-peer megakernels — exposed through a drop-in OpenAI-compatible HTTP/SSE server.
+> Laminar is a single-process C++20/HIP/HSA inference engine that drives AMD MI300/MI325X hardware directly (hardware AQL packet queues, CU-masked spatial dual-queue concurrency, live TP ↔ DP+EP topology hot-switching, zero-D2H GPU sampling, and direct xGMI peer-to-peer megakernels) exposed through a drop-in OpenAI-compatible HTTP/SSE server.
 
 ---
 
@@ -18,11 +18,11 @@
 
 | Workload | Execution Mode | Step Latency | Aggregate Throughput |
 | :--- | :--- | ---: | ---: |
-| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16–3.92 ms/step** | **1,575–1,910 tok/s** |
+| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16-3.92 ms/step** | **1,575-1,910 tok/s** |
 | Low-batch `B=4` | TP4 Persistent Megakernel (`W=4` Pareto) | **5.61 ms/step** | **1,995 tok/s** |
 | Mid-batch `B=8` | TP4 Persistent Megakernel | **8.91 ms/step** | **2,696 tok/s** |
 | Mid-batch `B=16` | TP4 Persistent Megakernel | **11.22 ms/step** | **4,220 tok/s** |
-| Mixed Fast + Penalty `B=96` | Anti-Poisoning Partitioning + DP4+EP4 | — | **4,558 tok/s** (96/96, 0 stalls) |
+| Mixed Fast + Penalty `B=96` | Anti-Poisoning Partitioning + DP4+EP4 | - | **4,558 tok/s** (96/96, 0 stalls) |
 | High-batch `B=256` | Live Hot-Switched DP4+EP4 Mega-Graph | **28.37 ms/step** | **22,532 tok/s** |
 
 *Auto-sized KV pool: ~2.13M tokens on 4x MI325X / ~2.54M tokens on 8x MI325X (up to 512 concurrent sequences on TP8/DP8+EP8).*
@@ -31,11 +31,11 @@
 
 | Workload | Execution Mode | Step Latency | Effective TPOT | Throughput |
 | :--- | :--- | ---: | ---: | ---: |
-| Solo `B=1` (1K code/long) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.97–5.00 ms/step** | **1.36–1.49 ms/tok** | **672–738 tok/s** |
-| Solo `B=1` (`<=512` ctx) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.78–4.89 ms/step** | **1.88 ms/tok** | **531 tok/s** |
+| Solo `B=1` (1K code/long) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.97-5.00 ms/step** | **1.36-1.49 ms/tok** | **672-738 tok/s** |
+| Solo `B=1` (`<=512` ctx) | Unified 1-Graph Verify+Accept+Commit+Draft | **4.78-4.89 ms/step** | **1.88 ms/tok** | **531 tok/s** |
 | Batched `B=4` | Unified 1-Graph 4-GPU HIP Graph | **4.92 ms/step** | **2.75 ms/tok** | **1,330 tok/s** agg |
 | Batched `B=8` | Unified 1-Graph 4-GPU HIP Graph | **4.82 ms/step** | **3.98 ms/tok** | **1,803 tok/s** agg |
-| Cold Prefill (`3.5K–7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | — | — | **14.8K tok/s** (~66K tok/s MoE) |
+| Cold Prefill (`3.5K-7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | - | - | **14.8K tok/s** (~66K tok/s MoE) |
 
 ---
 
@@ -45,11 +45,11 @@ Most LLM servers look fast in an empty benchmark and turn turbulent the moment r
 
 Laminar is engineered from the metal up for **flat, predictable, laminar token flow under chaotic mixed load**:
 
-- **Hardware CU-Mask Spatial Dual-Queue + Phase Gating**: At startup, Laminar auto-profiles your XCC/AID topology (`laminar_hw_autoprofile`) and carves each GPU with native AMD HSA CU masks (`SpatialExpress` for decode, `SpatialBulk` for chunked prefill) plus GPU-side phase gates (`decode_gate_set`). Long prefills and interactive decodes execute **physically concurrently on disjoint CUs of the same GPUs**, cutting worst-case mixed-context decode freezes from **18–28 s down to 0.3–0.4 s** (0 freezes under 128K shock and prefill storms).
+- **Hardware CU-Mask Spatial Dual-Queue + Phase Gating**: At startup, Laminar auto-profiles your XCC/AID topology (`laminar_hw_autoprofile`) and carves each GPU with native AMD HSA CU masks (`SpatialExpress` for decode, `SpatialBulk` for chunked prefill) plus GPU-side phase gates (`decode_gate_set`). Long prefills and interactive decodes execute **physically concurrently on disjoint CUs of the same GPUs**, cutting worst-case mixed-context decode freezes from **18-28 s down to 0.3-0.4 s** (0 freezes under 128K shock and prefill storms).
 - **Zero-CPU Multi-Step GPU Execution**: On MiMo-V2, Laminar emits raw HSA AQL packets directly into hardware queues (2 packets/SWA layer, 3/Full layer) and runs multi-step speculative verify → accept → KV update → draft bursts completely on-GPU with zero host loop. On DeepSeek-V4.1, Target Verify + GPU greedy accept bridge + Commit-KV + 3-stage DSpark Draft + Markov Head run in **one single 4-GPU HIP graph** with one host sync.
 - **Live Dual-Topology TP ↔ DP+EP Hot-Switch**: Never choose between solo latency and batch throughput at deployment time. One live Laminar server runs TP4/TP8 at low concurrency for sub-5 ms steps and seamlessly hot-switches per-batch to DP4+EP4 / DP8+EP8 at high concurrency (`--dp-ep-min-bs`, default `65`) using P2P KV watermarks and online **MoE Expert-Affinity Weaving**.
-- **Anti-Poisoning Decode Partitioning**: One request with XGrammar structured outputs, penalties, `logit_bias`, `min_tokens`, or `logprobs` is automatically isolated from fast GPU-resident batches and interleaved fairly without starving — sustaining **96/96 mixed fast + penalty concurrency at 4,558 tok/s**.
-- **Zero-D2H Sharded GPU Logit Transforms**: Applies penalties, `logit_bias`, `min_tokens` suppression, XGrammar bitmasks, and exact full-vocab LSE directly on sharded logits in VRAM — eliminating 300 MB FP32 PCIe downloads (**5.3x faster `logprobs`**, **7.1x faster penalties**, **1.55x faster unique JSON schemas**).
+- **Anti-Poisoning Decode Partitioning**: One request with XGrammar structured outputs, penalties, `logit_bias`, `min_tokens`, or `logprobs` is automatically isolated from fast GPU-resident batches and interleaved fairly without starving, sustaining **96/96 mixed fast + penalty concurrency at 4,558 tok/s**.
+- **Zero-D2H Sharded GPU Logit Transforms**: Applies penalties, `logit_bias`, `min_tokens` suppression, XGrammar bitmasks, and exact full-vocab LSE directly on sharded logits in VRAM, eliminating 300 MB FP32 PCIe downloads (**5.3x faster `logprobs`**, **7.1x faster penalties**, **1.55x faster unique JSON schemas**).
 - **100 Hz Coalesced SSE Streaming**: Adaptive delta coalescing delivers crisp, jitter-free token streams (`<=100 events/s` ceiling, `0 events/s` idle, immediate first token and immediate flush on finish) with proper multi-token stop-string holdback so partial stop prefixes never leak.
 
 ---
@@ -196,7 +196,7 @@ build/
     └── liblaminar_model_deepseek_v41.so
 ```
 
-Adding a new architecture requires implementing `laminar::ModelPackage` (documented in `include/laminar/models/model_package.hpp`), exporting `LAMINAR_EXPORT_MODEL_PLUGIN(...)`, adding a `manifest.json` + `package.mk`, and passing the built-in `run_model_package_conformance_tests()` suite — with zero changes to core.
+Adding a new architecture requires implementing `laminar::ModelPackage` (documented in `include/laminar/models/model_package.hpp`), exporting `LAMINAR_EXPORT_MODEL_PLUGIN(...)`, adding a `manifest.json` + `package.mk`, and passing the built-in `run_model_package_conformance_tests()` suite, with zero changes to core.
 
 ---
 
