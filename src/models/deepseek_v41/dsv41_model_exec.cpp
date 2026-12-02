@@ -1281,7 +1281,6 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
                 with_burst_advance ? g.aql_burst_step_idx : nullptr,
                 with_burst_advance ? g.aql_burst_acc_counts : nullptr,
                 with_burst_advance ? g.aql_burst_acc_tokens : nullptr,
-                with_burst_advance ? g.aql_burst_anchor_pos : nullptr,
                 with_burst_advance ? g.aql_engram_hist : nullptr,
                 b, w, DSPARK_BLOCK, dspark_noise_token_id_, draft_tmp_slot_base_, 0};
             ab.emit(DK_GLUE_GREEDY_VERIFY_BRIDGE_DIRECT, vb, 1, 1, 1, 64,
@@ -2390,7 +2389,6 @@ std::unordered_map<std::string, StepOutput> DeepSeekV41ModelPackage::collect_aql
     device(0); auto st0 = gpu_rt_.stream(0);
     download(stg->burst_acc_counts, gpus_[0].aql_burst_acc_counts, size_t(steps) * b, st0);
     download(stg->burst_acc_tokens, gpus_[0].aql_burst_acc_tokens, size_t(steps) * b * w, st0);
-    download(stg->burst_anchor_pos, gpus_[0].aql_burst_anchor_pos, size_t(steps) * b, st0);
     download(stg->draft_out, gpus_[0].markov_draft_out, dm, st0);
     download(stg->engram_hist, gpus_[0].aql_engram_hist, size_t(b) * 4, st0);
     sync(st0);

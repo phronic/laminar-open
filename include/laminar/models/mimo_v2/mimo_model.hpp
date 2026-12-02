@@ -535,7 +535,6 @@ private:
         gpu::GpuSamplingParam* br_sp = nullptr;  // [64] GPU-resident sampling params + Philox RNG state
         int32_t* br_active_b = nullptr;          // [1] active real batch size B
         int32_t* br_valid_rows = nullptr;        // [1] Elastic-W compacted active verify rows M_active
-        int32_t* br_step_idx = nullptr;          // [1] burst step index 0..MAX_BURST-1
         uint8_t* br_ipc_buf = nullptr;           // xGMI IPC buffer for tp4_verify_reject_advance + tp4_draft_post_advance
         uint32_t* br_ctl = nullptr;              // [64] epoch ctl for br_ipc_buf
         // GPU-side logit transform buffers (bitmask + sparse penalties + sparse logit_bias -> zero 300MB D2H!)

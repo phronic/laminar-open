@@ -1393,9 +1393,8 @@ struct alignas(64) KernArgSlot { uint8_t bytes[1024]; };
 
 // Complete Kernel Descriptor Table (loaded from all 8 compiled HSACO ELFs on each GPU!)
 struct FullMimoKernelTable {
-    // Target 48-layer Express (bs=1 M=8) kernels:
+    // Target 48-layer Express (bs=1..4, M<=16) kernels:
     KernelDesc moear_qkv_fast16_skipar;     // L0: skip_ar=true, moe_ids=false, M<=8
-    KernelDesc moear_qkv_fast16_ar_noid;    // L1 (after Dense L0): skip_ar=false, moe_ids=false, M<=8
     KernelDesc moear_qkv_fast16_ar_ids;     // Full L5..L47 (after MoE): skip_ar=false, moe_ids=true, M<=8
     KernelDesc moear_qkv_swa_ar_noid;       // SWA L1 (after Dense L0): skip_ar=false, moe_ids=false, M<=8, preload=true
     KernelDesc moear_qkv_swa_ar_ids;        // SWA L2..L46 (after MoE): skip_ar=false, moe_ids=true, M<=8, preload=true
@@ -1407,7 +1406,6 @@ struct FullMimoKernelTable {
     KernelDesc dense_gu_silu;               // L0 Dense MLP gate_up + SiLU
     KernelDesc dense_down;                  // L0 Dense MLP down
     KernelDesc persistent_layer_m8;         // L1..L47 1-launch o_proj + AR + Norm + Router + MXFP4 GU + DN!
-    KernelDesc tv_i8_verify;                // 1-launch TP4 exact BF16 LM-head (with res_in) + greedy chain walk!
     KernelDesc tv_i8_verify_nores;          // 1-launch TP4 exact BF16 LM-head (no res_in) + greedy chain walk!
     // 5-Layer DFlash Draft kernels:
     KernelDesc dflash_pre_setup;            // dflash_pre_draft_setup_kernel
@@ -1420,38 +1418,8 @@ struct FullMimoKernelTable {
     KernelDesc draft_mlp_1l_nonorm;         // DFlash L4 1-launch W8A16 MLP + xGMI AR + resid!
     KernelDesc draft_head_i8_1k;            // DFlash 1-launch TP4 INT8 LM-head argmax!
     KernelDesc draft_head_i8_1k_v2;         // DFlash 1-launch TP4 INT8 LM-head + online (max,sum_exp) L0 prob pre-trim!
-    // High-Batch (bs=64, M_glob=512) & 16K Prefill kernels (Dual-Residency TP4 <-> DP4+EP4!):
-    KernelDesc moear_qkv_hi_sa_skipar;      // DP4 local QKV stage A (skip_ar=true, 0 MoE AR!)
-    KernelDesc moear_qkv_hi_sa_ar;          // TP4 QKV stage A (with INT8 MoE AR!)
-    KernelDesc moear_qkv_hi_sb_m64;         // TP4 QKV stage B (M=512 -> 64x2)
-    KernelDesc moear_qkv_hi_sb_m32;         // DP4 QKV stage B (M=128 -> 32x1)
-    KernelDesc verify_attn_hi_s1;           // Full Attn M=512/128 Stage 1 (32x32 1xHBM)
-    KernelDesc verify_attn_hi_s2;           // Full Attn M=512/128 Stage 2
-    KernelDesc verify_attn_swa_hi;          // SWA-128 Attn M=512/128 1-pass
-    KernelDesc xgpu_o_quant_x;              // W8A8 o_proj quant_x
-    KernelDesc xgpu_o_w8a8_gemm_tp4;        // TP4 o_proj W8A8 GEMM (with xGMI AR)
-    KernelDesc xgpu_o_w8a8_gemm_dp4;        // DP4 o_proj W8A8 GEMM (local, 0 AR!)
-    KernelDesc xgpu_o_hi_red_tp4;           // TP4 o_proj reduce + resid + norm
-    KernelDesc xgpu_o_hi_red_dp4;           // DP4 o_proj reduce + resid + norm (0 AR!)
-    KernelDesc tp4_v17_quant_x;             // V17 M=512/2048 MoE quant
-    KernelDesc tp4_v17_sort_1wg;            // V17 M=512 MoE sort (1 WG)
-    KernelDesc tp4_v17_sort_hist;           // V17 M=2048 MoE sort hist
-    KernelDesc tp4_v17_sort_scan;           // V17 M=2048 MoE sort scan
-    KernelDesc tp4_v17_sort_scatter;        // V17 M=2048 MoE sort scatter
-    KernelDesc tp4_v17_gu_m32;              // TP4 I=512 V17 M32 GU
-    KernelDesc tp4_v17_dn_m32;              // TP4 I=512 V17 M32 DN
-    KernelDesc tp4_v17_gu_m64;              // TP4 I=512 V17 M64 GU (prefill 2048)
-    KernelDesc tp4_v17_dn_m64;              // TP4 I=512 V17 M64 DN (prefill 2048)
-    KernelDesc tp4_v17_topk_vec;            // TP4 V17 topk reduce
-    KernelDesc tp4_v17_topk_4wg;            // TP4 V17 4WG topk reduce (prefill 2048)
-    KernelDesc ep4_v17_gu_m32;              // EP4 I=2048 64E V17 M32 GU
-    KernelDesc ep4_v17_dn_m32;              // EP4 I=2048 64E V17 M32 DN
-    KernelDesc ep4_v17_topk_vec;            // EP4 V17 topk reduce
-    KernelDesc swa128_prefill;              // SWA-128 Prefill kernel (for real 16K prefill chunks!)
-    KernelDesc xgmi_ep4_disp_fp8;           // AID-localized EP4 FP8 dispatch
-    KernelDesc xgmi_ep4_comb_bf16;          // AID-localized EP4 BF16 combine
-    KernelDesc xgmi_ep4_comb_fp8;           // AID-localized EP4 FP8 combine
-    KernelDesc xgmi_tp4_ar_bf16;            // AID-localized TP4 BF16 AR
+    KernelDesc tp4_v17_topk_vec;            // TP4 L47 V17 topk reduce
+    KernelDesc xgmi_tp4_ar_bf16;            // AID-localized TP4 L47 BF16 AR
 
     // Lightweight GPU Glue Kernels (from our own .so):
     KernelDesc glue_embed_gather;
@@ -1612,194 +1580,130 @@ static FullMimoSwitchCtx* gf = nullptr;
 // Kernel ID enum for Python/C++ program builder (maps cleanly to FullMimoKernelTable!)
 enum FluidKernelId : int {
     K_MOEAR_QKV_FAST16_SKIPAR = 0,
-    K_MOEAR_QKV_FAST16_AR_NOID = 1,
-    K_MOEAR_QKV_FAST16_AR_IDS = 2,
-    K_MOEAR_QKV_SWA_AR_NOID = 3,
-    K_MOEAR_QKV_SWA_AR_IDS = 4,
-    K_VERIFY_ATTN_FULL_BS1_1L = 5,
-    K_XGPU_O_FAST16_W8A16 = 6,
-    K_DENSE_GU_SILU = 7,
-    K_DENSE_DOWN = 8,
-    K_PERSISTENT_LAYER_M8 = 9,
-    K_TV_I8_VERIFY = 10,
-    K_DFLASH_PRE_SETUP = 11,
-    K_DFLASH_POST_SETUP = 12,
-    K_XGPU_O_FC5120 = 13,
-    K_DRAFT_LINEAR_K4096 = 14,
-    K_DRAFT_QKV_ROPE_KV = 15,
-    K_VERIFY_ATTN_DFLASH_1L = 16,
-    K_DRAFT_MLP_1L_NORM = 17,
-    K_DRAFT_MLP_1L_NONORM = 18,
-    K_DRAFT_HEAD_I8_1K = 19,
-    K_MOEAR_QKV_HI_SA_SKIPAR = 20,
-    K_MOEAR_QKV_HI_SA_AR = 21,
-    K_MOEAR_QKV_HI_SB_M64 = 22,
-    K_MOEAR_QKV_HI_SB_M32 = 23,
-    K_VERIFY_ATTN_HI_S1 = 24,
-    K_VERIFY_ATTN_HI_S2 = 25,
-    K_VERIFY_ATTN_SWA_HI = 26,
-    K_XGPU_O_QUANT_X = 27,
-    K_XGPU_O_W8A8_GEMM_TP4 = 28,
-    K_XGPU_O_W8A8_GEMM_DP4 = 29,
-    K_XGPU_O_HI_RED_TP4 = 30,
-    K_XGPU_O_HI_RED_DP4 = 31,
-    K_TP4_V17_QUANT_X = 32,
-    K_TP4_V17_SORT_1WG = 33,
-    K_TP4_V17_SORT_HIST = 34,
-    K_TP4_V17_SORT_SCAN = 35,
-    K_TP4_V17_SORT_SCATTER = 36,
-    K_TP4_V17_GU_M32 = 37,
-    K_TP4_V17_DN_M32 = 38,
-    K_TP4_V17_GU_M64 = 39,
-    K_TP4_V17_DN_M64 = 40,
-    K_TP4_V17_TOPK_VEC = 41,
-    K_TP4_V17_TOPK_4WG = 42,
-    K_EP4_V17_GU_M32 = 43,
-    K_EP4_V17_DN_M32 = 44,
-    K_EP4_V17_TOPK_VEC = 45,
-    K_SWA128_PREFILL = 46,
-    K_XGMI_EP4_DISP_FP8 = 47,
-    K_XGMI_EP4_COMB_BF16 = 48,
-    K_XGMI_EP4_COMB_FP8 = 49,
-    K_XGMI_TP4_AR_BF16 = 50,
-    K_GLUE_EMBED_GATHER = 51,
-    K_GLUE_AUX_CAPTURE = 52,
-    K_GLUE_RMSNORM = 53,
-    K_GLUE_DRAFT_CTX_KV = 54,
-    K_GLUE_STEP_ADVANCE = 55,
-    K_DRAFT_HEAD_BF16_M8 = 56,
-    K_GLUE_ADD_RMSNORM = 57,
-    K_GLUE_VERIFY_ADVANCE = 58,
-    K_VERIFY_ATTN_FULL_BS1_1L_FP8 = 59,
-    K_MOEAR_QKV_FAST16_M16_SKIPAR = 60,
-    K_MOEAR_QKV_FAST16_M16_AR_NOID = 61,
-    K_MOEAR_QKV_FAST16_M16_AR_IDS = 62,
-    K_MOEAR_QKV_SWA_M16_AR_NOID = 63,
-    K_MOEAR_QKV_SWA_M16_AR_IDS = 64,
-    K_XGPU_O_FAST16_W8A16_M16 = 65,
-    K_PERSISTENT_LAYER_M16 = 66,
-    K_XGPU_O_FC5120_M16 = 67,
-    K_DRAFT_MLP_1L_M16_NORM = 68,
-    K_DRAFT_MLP_1L_M16_NONORM = 69,
-    K_VERIFY_ATTN_FULL_M16_S1 = 70,
-    K_VERIFY_ATTN_DFLASH_M16_S1 = 71,
-    K_VERIFY_ATTN_SPLIT_S2 = 72,
-    K_GLUE_CHAIN16_STAGE2_PRE = 73,
-    K_GLUE_CHAIN16_COMBINE = 74,
-    K_MOEAR_QKV_SWA_AR_NOID_FP8 = 75,
-    K_MOEAR_QKV_SWA_AR_IDS_FP8 = 76,
-    K_MOEAR_QKV_SWA_M16_AR_NOID_FP8 = 77,
-    K_MOEAR_QKV_SWA_M16_AR_IDS_FP8 = 78,
-    K_DRAFT_HEAD_I8_1K_V2 = 79,
-    K_TV_I8_VERIFY_NORES = 80,
-    K_GLUE_DECODE_GATE_WRITE = 81,
-    K_VERIFY_ATTN_FULL_B4_1L = 82,
-    K_VERIFY_ATTN_FULL_B4_1L_FP8 = 83,
-    K_VERIFY_ATTN_DFLASH_B4_1L = 84,
-    K_DRAFT_HEAD_I8_1K_V2_M16 = 85,
-    K_GLUE_BATCH_BUILD_VERIFY_META = 86,
-    K_GLUE_BATCH_COPY_VERIFY_KV = 87,
-    K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE = 88,
-    K_GLUE_BATCH_BUILD_DRAFT_META = 89,
-    K_GLUE_BATCH_COPY_DRAFT_KV = 90,
-    K_GLUE_BATCH_DRAFT_POST_ADVANCE = 91,
-    K_GLUE_BATCH_ACCUM_AFFINITY = 92,
+    K_MOEAR_QKV_FAST16_AR_IDS = 1,
+    K_MOEAR_QKV_SWA_AR_NOID = 2,
+    K_MOEAR_QKV_SWA_AR_IDS = 3,
+    K_VERIFY_ATTN_FULL_BS1_1L = 4,
+    K_XGPU_O_FAST16_W8A16 = 5,
+    K_DENSE_GU_SILU = 6,
+    K_DENSE_DOWN = 7,
+    K_PERSISTENT_LAYER_M8 = 8,
+    K_DFLASH_PRE_SETUP = 9,
+    K_DFLASH_POST_SETUP = 10,
+    K_XGPU_O_FC5120 = 11,
+    K_DRAFT_LINEAR_K4096 = 12,
+    K_DRAFT_QKV_ROPE_KV = 13,
+    K_VERIFY_ATTN_DFLASH_1L = 14,
+    K_DRAFT_MLP_1L_NORM = 15,
+    K_DRAFT_MLP_1L_NONORM = 16,
+    K_DRAFT_HEAD_I8_1K = 17,
+    K_TP4_V17_TOPK_VEC = 18,
+    K_XGMI_TP4_AR_BF16 = 19,
+    K_GLUE_EMBED_GATHER = 20,
+    K_GLUE_AUX_CAPTURE = 21,
+    K_GLUE_RMSNORM = 22,
+    K_GLUE_DRAFT_CTX_KV = 23,
+    K_GLUE_STEP_ADVANCE = 24,
+    K_DRAFT_HEAD_BF16_M8 = 25,
+    K_GLUE_ADD_RMSNORM = 26,
+    K_GLUE_VERIFY_ADVANCE = 27,
+    K_VERIFY_ATTN_FULL_BS1_1L_FP8 = 28,
+    K_MOEAR_QKV_FAST16_M16_SKIPAR = 29,
+    K_MOEAR_QKV_FAST16_M16_AR_IDS = 30,
+    K_MOEAR_QKV_SWA_M16_AR_NOID = 31,
+    K_MOEAR_QKV_SWA_M16_AR_IDS = 32,
+    K_XGPU_O_FAST16_W8A16_M16 = 33,
+    K_PERSISTENT_LAYER_M16 = 34,
+    K_XGPU_O_FC5120_M16 = 35,
+    K_DRAFT_MLP_1L_M16_NORM = 36,
+    K_DRAFT_MLP_1L_M16_NONORM = 37,
+    K_VERIFY_ATTN_FULL_M16_S1 = 38,
+    K_VERIFY_ATTN_DFLASH_M16_S1 = 39,
+    K_VERIFY_ATTN_SPLIT_S2 = 40,
+    K_GLUE_CHAIN16_STAGE2_PRE = 41,
+    K_GLUE_CHAIN16_COMBINE = 42,
+    K_MOEAR_QKV_SWA_AR_NOID_FP8 = 43,
+    K_MOEAR_QKV_SWA_AR_IDS_FP8 = 44,
+    K_MOEAR_QKV_SWA_M16_AR_NOID_FP8 = 45,
+    K_MOEAR_QKV_SWA_M16_AR_IDS_FP8 = 46,
+    K_DRAFT_HEAD_I8_1K_V2 = 47,
+    K_TV_I8_VERIFY_NORES = 48,
+    K_GLUE_DECODE_GATE_WRITE = 49,
+    K_VERIFY_ATTN_FULL_B4_1L = 50,
+    K_VERIFY_ATTN_FULL_B4_1L_FP8 = 51,
+    K_VERIFY_ATTN_DFLASH_B4_1L = 52,
+    K_DRAFT_HEAD_I8_1K_V2_M16 = 53,
+    K_GLUE_BATCH_BUILD_VERIFY_META = 54,
+    K_GLUE_BATCH_COPY_VERIFY_KV = 55,
+    K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE = 56,
+    K_GLUE_BATCH_BUILD_DRAFT_META = 57,
+    K_GLUE_BATCH_COPY_DRAFT_KV = 58,
+    K_GLUE_BATCH_DRAFT_POST_ADVANCE = 59,
+    K_GLUE_BATCH_ACCUM_AFFINITY = 60,
 };
 static KernelDesc get_kd_by_id(const FullMimoKernelTable& kt, int kid) {
     switch (kid) {
-        case K_MOEAR_QKV_FAST16_SKIPAR:  return kt.moear_qkv_fast16_skipar;
-        case K_MOEAR_QKV_FAST16_AR_NOID: return kt.moear_qkv_fast16_ar_noid;
-        case K_MOEAR_QKV_FAST16_AR_IDS:  return kt.moear_qkv_fast16_ar_ids;
-        case K_MOEAR_QKV_SWA_AR_NOID:    return kt.moear_qkv_swa_ar_noid;
-        case K_MOEAR_QKV_SWA_AR_IDS:     return kt.moear_qkv_swa_ar_ids;
-        case K_VERIFY_ATTN_FULL_BS1_1L:  return kt.verify_attn_full_bs1_1l;
-        case K_XGPU_O_FAST16_W8A16:      return kt.xgpu_o_fast16_w8a16;
-        case K_DENSE_GU_SILU:            return kt.dense_gu_silu;
-        case K_DENSE_DOWN:               return kt.dense_down;
-        case K_PERSISTENT_LAYER_M8:      return kt.persistent_layer_m8;
-        case K_TV_I8_VERIFY:             return kt.tv_i8_verify;
-        case K_DFLASH_PRE_SETUP:         return kt.dflash_pre_setup;
-        case K_DFLASH_POST_SETUP:        return kt.dflash_post_setup;
-        case K_XGPU_O_FC5120:            return kt.xgpu_o_fc5120;
-        case K_DRAFT_LINEAR_K4096:       return kt.draft_linear_k4096;
-        case K_DRAFT_QKV_ROPE_KV:        return kt.draft_qkv_rope_kv;
-        case K_VERIFY_ATTN_DFLASH_1L:    return kt.verify_attn_dflash_1l;
-        case K_DRAFT_MLP_1L_NORM:        return kt.draft_mlp_1l_norm;
-        case K_DRAFT_MLP_1L_NONORM:      return kt.draft_mlp_1l_nonorm;
-        case K_DRAFT_HEAD_I8_1K:         return kt.draft_head_i8_1k;
-        case K_MOEAR_QKV_HI_SA_SKIPAR:   return kt.moear_qkv_hi_sa_skipar;
-        case K_MOEAR_QKV_HI_SA_AR:       return kt.moear_qkv_hi_sa_ar;
-        case K_MOEAR_QKV_HI_SB_M64:      return kt.moear_qkv_hi_sb_m64;
-        case K_MOEAR_QKV_HI_SB_M32:      return kt.moear_qkv_hi_sb_m32;
-        case K_VERIFY_ATTN_HI_S1:        return kt.verify_attn_hi_s1;
-        case K_VERIFY_ATTN_HI_S2:        return kt.verify_attn_hi_s2;
-        case K_VERIFY_ATTN_SWA_HI:       return kt.verify_attn_swa_hi;
-        case K_XGPU_O_QUANT_X:           return kt.xgpu_o_quant_x;
-        case K_XGPU_O_W8A8_GEMM_TP4:     return kt.xgpu_o_w8a8_gemm_tp4;
-        case K_XGPU_O_W8A8_GEMM_DP4:     return kt.xgpu_o_w8a8_gemm_dp4;
-        case K_XGPU_O_HI_RED_TP4:        return kt.xgpu_o_hi_red_tp4;
-        case K_XGPU_O_HI_RED_DP4:        return kt.xgpu_o_hi_red_dp4;
-        case K_TP4_V17_QUANT_X:          return kt.tp4_v17_quant_x;
-        case K_TP4_V17_SORT_1WG:         return kt.tp4_v17_sort_1wg;
-        case K_TP4_V17_SORT_HIST:        return kt.tp4_v17_sort_hist;
-        case K_TP4_V17_SORT_SCAN:        return kt.tp4_v17_sort_scan;
-        case K_TP4_V17_SORT_SCATTER:     return kt.tp4_v17_sort_scatter;
-        case K_TP4_V17_GU_M32:           return kt.tp4_v17_gu_m32;
-        case K_TP4_V17_DN_M32:           return kt.tp4_v17_dn_m32;
-        case K_TP4_V17_GU_M64:           return kt.tp4_v17_gu_m64;
-        case K_TP4_V17_DN_M64:           return kt.tp4_v17_dn_m64;
-        case K_TP4_V17_TOPK_VEC:         return kt.tp4_v17_topk_vec;
-        case K_TP4_V17_TOPK_4WG:         return kt.tp4_v17_topk_4wg;
-        case K_EP4_V17_GU_M32:           return kt.ep4_v17_gu_m32;
-        case K_EP4_V17_DN_M32:           return kt.ep4_v17_dn_m32;
-        case K_EP4_V17_TOPK_VEC:         return kt.ep4_v17_topk_vec;
-        case K_SWA128_PREFILL:           return kt.swa128_prefill;
-        case K_XGMI_EP4_DISP_FP8:        return kt.xgmi_ep4_disp_fp8;
-        case K_XGMI_EP4_COMB_BF16:       return kt.xgmi_ep4_comb_bf16;
-        case K_XGMI_EP4_COMB_FP8:        return kt.xgmi_ep4_comb_fp8;
-        case K_XGMI_TP4_AR_BF16:         return kt.xgmi_tp4_ar_bf16;
-        case K_GLUE_EMBED_GATHER:        return kt.glue_embed_gather;
-        case K_GLUE_AUX_CAPTURE:         return kt.glue_aux_capture;
-        case K_GLUE_RMSNORM:             return kt.glue_rmsnorm;
-        case K_GLUE_DRAFT_CTX_KV:        return kt.glue_draft_ctx_kv;
-        case K_GLUE_STEP_ADVANCE:        return kt.glue_step_advance;
-        case K_DRAFT_HEAD_BF16_M8:       return kt.draft_head_bf16_m8;
-        case K_GLUE_ADD_RMSNORM:         return kt.glue_add_rmsnorm;
-        case K_GLUE_VERIFY_ADVANCE:      return kt.glue_verify_advance;
-        case K_VERIFY_ATTN_FULL_BS1_1L_FP8: return kt.verify_attn_full_bs1_1l_fp8;
-        case K_MOEAR_QKV_FAST16_M16_SKIPAR:  return kt.moear_qkv_fast16_m16_skipar;
-        case K_MOEAR_QKV_FAST16_M16_AR_NOID: return kt.moear_qkv_fast16_m16_ar_noid;
-        case K_MOEAR_QKV_FAST16_M16_AR_IDS:  return kt.moear_qkv_fast16_m16_ar_ids;
-        case K_MOEAR_QKV_SWA_M16_AR_NOID:    return kt.moear_qkv_swa_m16_ar_noid;
-        case K_MOEAR_QKV_SWA_M16_AR_IDS:     return kt.moear_qkv_swa_m16_ar_ids;
-        case K_XGPU_O_FAST16_W8A16_M16:      return kt.xgpu_o_fast16_w8a16_m16;
-        case K_PERSISTENT_LAYER_M16:         return kt.persistent_layer_m16;
-        case K_XGPU_O_FC5120_M16:            return kt.xgpu_o_fc5120_m16;
-        case K_DRAFT_MLP_1L_M16_NORM:        return kt.draft_mlp_1l_m16_norm;
-        case K_DRAFT_MLP_1L_M16_NONORM:      return kt.draft_mlp_1l_m16_nonorm;
-        case K_VERIFY_ATTN_FULL_M16_S1:      return kt.verify_attn_full_m16_s1;
-        case K_VERIFY_ATTN_DFLASH_M16_S1:    return kt.verify_attn_dflash_m16_s1;
-        case K_VERIFY_ATTN_SPLIT_S2:         return kt.verify_attn_split_s2;
-        case K_GLUE_CHAIN16_STAGE2_PRE:      return kt.glue_chain16_stage2_pre;
-        case K_GLUE_CHAIN16_COMBINE:         return kt.glue_chain16_combine;
-        case K_MOEAR_QKV_SWA_AR_NOID_FP8:     return kt.moear_qkv_swa_ar_noid_fp8;
-        case K_MOEAR_QKV_SWA_AR_IDS_FP8:      return kt.moear_qkv_swa_ar_ids_fp8;
-        case K_MOEAR_QKV_SWA_M16_AR_NOID_FP8: return kt.moear_qkv_swa_m16_ar_noid_fp8;
-        case K_MOEAR_QKV_SWA_M16_AR_IDS_FP8:  return kt.moear_qkv_swa_m16_ar_ids_fp8;
-        case K_DRAFT_HEAD_I8_1K_V2:           return kt.draft_head_i8_1k_v2;
-        case K_TV_I8_VERIFY_NORES:            return kt.tv_i8_verify_nores;
-        case K_GLUE_DECODE_GATE_WRITE:        return kt.glue_decode_gate_write;
-        case K_VERIFY_ATTN_FULL_B4_1L:          return kt.verify_attn_full_b4_1l;
-        case K_VERIFY_ATTN_FULL_B4_1L_FP8:      return kt.verify_attn_full_b4_1l_fp8;
-        case K_VERIFY_ATTN_DFLASH_B4_1L:        return kt.verify_attn_dflash_b4_1l;
-        case K_DRAFT_HEAD_I8_1K_V2_M16:         return kt.draft_head_i8_1k_v2_m16;
-        case K_GLUE_BATCH_BUILD_VERIFY_META:    return kt.glue_batch_build_verify_meta;
-        case K_GLUE_BATCH_COPY_VERIFY_KV:       return kt.glue_batch_copy_verify_kv;
-        case K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE:return kt.glue_batch_greedy_verify_advance;
-        case K_GLUE_BATCH_BUILD_DRAFT_META:     return kt.glue_batch_build_draft_meta;
-        case K_GLUE_BATCH_COPY_DRAFT_KV:        return kt.glue_batch_copy_draft_kv;
-        case K_GLUE_BATCH_DRAFT_POST_ADVANCE:   return kt.glue_batch_draft_post_advance;
-        case K_GLUE_BATCH_ACCUM_AFFINITY:       return kt.glue_batch_accum_affinity;
+        case K_MOEAR_QKV_FAST16_SKIPAR:          return kt.moear_qkv_fast16_skipar;
+        case K_MOEAR_QKV_FAST16_AR_IDS:          return kt.moear_qkv_fast16_ar_ids;
+        case K_MOEAR_QKV_SWA_AR_NOID:            return kt.moear_qkv_swa_ar_noid;
+        case K_MOEAR_QKV_SWA_AR_IDS:             return kt.moear_qkv_swa_ar_ids;
+        case K_VERIFY_ATTN_FULL_BS1_1L:          return kt.verify_attn_full_bs1_1l;
+        case K_XGPU_O_FAST16_W8A16:              return kt.xgpu_o_fast16_w8a16;
+        case K_DENSE_GU_SILU:                    return kt.dense_gu_silu;
+        case K_DENSE_DOWN:                       return kt.dense_down;
+        case K_PERSISTENT_LAYER_M8:              return kt.persistent_layer_m8;
+        case K_DFLASH_PRE_SETUP:                 return kt.dflash_pre_setup;
+        case K_DFLASH_POST_SETUP:                return kt.dflash_post_setup;
+        case K_XGPU_O_FC5120:                    return kt.xgpu_o_fc5120;
+        case K_DRAFT_LINEAR_K4096:               return kt.draft_linear_k4096;
+        case K_DRAFT_QKV_ROPE_KV:                return kt.draft_qkv_rope_kv;
+        case K_VERIFY_ATTN_DFLASH_1L:            return kt.verify_attn_dflash_1l;
+        case K_DRAFT_MLP_1L_NORM:                return kt.draft_mlp_1l_norm;
+        case K_DRAFT_MLP_1L_NONORM:              return kt.draft_mlp_1l_nonorm;
+        case K_DRAFT_HEAD_I8_1K:                 return kt.draft_head_i8_1k;
+        case K_TP4_V17_TOPK_VEC:                 return kt.tp4_v17_topk_vec;
+        case K_XGMI_TP4_AR_BF16:                 return kt.xgmi_tp4_ar_bf16;
+        case K_GLUE_EMBED_GATHER:                return kt.glue_embed_gather;
+        case K_GLUE_AUX_CAPTURE:                 return kt.glue_aux_capture;
+        case K_GLUE_RMSNORM:                     return kt.glue_rmsnorm;
+        case K_GLUE_DRAFT_CTX_KV:                return kt.glue_draft_ctx_kv;
+        case K_GLUE_STEP_ADVANCE:                return kt.glue_step_advance;
+        case K_DRAFT_HEAD_BF16_M8:               return kt.draft_head_bf16_m8;
+        case K_GLUE_ADD_RMSNORM:                 return kt.glue_add_rmsnorm;
+        case K_GLUE_VERIFY_ADVANCE:              return kt.glue_verify_advance;
+        case K_VERIFY_ATTN_FULL_BS1_1L_FP8:      return kt.verify_attn_full_bs1_1l_fp8;
+        case K_MOEAR_QKV_FAST16_M16_SKIPAR:      return kt.moear_qkv_fast16_m16_skipar;
+        case K_MOEAR_QKV_FAST16_M16_AR_IDS:      return kt.moear_qkv_fast16_m16_ar_ids;
+        case K_MOEAR_QKV_SWA_M16_AR_NOID:        return kt.moear_qkv_swa_m16_ar_noid;
+        case K_MOEAR_QKV_SWA_M16_AR_IDS:         return kt.moear_qkv_swa_m16_ar_ids;
+        case K_XGPU_O_FAST16_W8A16_M16:          return kt.xgpu_o_fast16_w8a16_m16;
+        case K_PERSISTENT_LAYER_M16:             return kt.persistent_layer_m16;
+        case K_XGPU_O_FC5120_M16:                return kt.xgpu_o_fc5120_m16;
+        case K_DRAFT_MLP_1L_M16_NORM:            return kt.draft_mlp_1l_m16_norm;
+        case K_DRAFT_MLP_1L_M16_NONORM:          return kt.draft_mlp_1l_m16_nonorm;
+        case K_VERIFY_ATTN_FULL_M16_S1:          return kt.verify_attn_full_m16_s1;
+        case K_VERIFY_ATTN_DFLASH_M16_S1:        return kt.verify_attn_dflash_m16_s1;
+        case K_VERIFY_ATTN_SPLIT_S2:             return kt.verify_attn_split_s2;
+        case K_GLUE_CHAIN16_STAGE2_PRE:          return kt.glue_chain16_stage2_pre;
+        case K_GLUE_CHAIN16_COMBINE:             return kt.glue_chain16_combine;
+        case K_MOEAR_QKV_SWA_AR_NOID_FP8:        return kt.moear_qkv_swa_ar_noid_fp8;
+        case K_MOEAR_QKV_SWA_AR_IDS_FP8:         return kt.moear_qkv_swa_ar_ids_fp8;
+        case K_MOEAR_QKV_SWA_M16_AR_NOID_FP8:    return kt.moear_qkv_swa_m16_ar_noid_fp8;
+        case K_MOEAR_QKV_SWA_M16_AR_IDS_FP8:     return kt.moear_qkv_swa_m16_ar_ids_fp8;
+        case K_DRAFT_HEAD_I8_1K_V2:              return kt.draft_head_i8_1k_v2;
+        case K_TV_I8_VERIFY_NORES:               return kt.tv_i8_verify_nores;
+        case K_GLUE_DECODE_GATE_WRITE:           return kt.glue_decode_gate_write;
+        case K_VERIFY_ATTN_FULL_B4_1L:           return kt.verify_attn_full_b4_1l;
+        case K_VERIFY_ATTN_FULL_B4_1L_FP8:       return kt.verify_attn_full_b4_1l_fp8;
+        case K_VERIFY_ATTN_DFLASH_B4_1L:         return kt.verify_attn_dflash_b4_1l;
+        case K_DRAFT_HEAD_I8_1K_V2_M16:          return kt.draft_head_i8_1k_v2_m16;
+        case K_GLUE_BATCH_BUILD_VERIFY_META:     return kt.glue_batch_build_verify_meta;
+        case K_GLUE_BATCH_COPY_VERIFY_KV:        return kt.glue_batch_copy_verify_kv;
+        case K_GLUE_BATCH_GREEDY_VERIFY_ADVANCE: return kt.glue_batch_greedy_verify_advance;
+        case K_GLUE_BATCH_BUILD_DRAFT_META:      return kt.glue_batch_build_draft_meta;
+        case K_GLUE_BATCH_COPY_DRAFT_KV:         return kt.glue_batch_copy_draft_kv;
+        case K_GLUE_BATCH_DRAFT_POST_ADVANCE:    return kt.glue_batch_draft_post_advance;
+        case K_GLUE_BATCH_ACCUM_AFFINITY:        return kt.glue_batch_accum_affinity;
         default: return {};
     }
 }
@@ -1813,7 +1717,6 @@ extern "C" int full4g_init(
     const char* draft_mlp_elf,
     const char* draft_head_elf,
     const char* tp4_moe_elf,
-    const char* ep4_moe_elf,
     const char* xgmi_elf,
     const char* self_glue_elf) {
 
@@ -1878,7 +1781,6 @@ extern "C" int full4g_init(
         hsa_executable_t e_dfm  = load_elf(gf->gpu[g], draft_mlp_elf);
         hsa_executable_t e_dh   = load_elf(gf->gpu[g], draft_head_elf);
         hsa_executable_t e_tp4  = load_elf(gf->gpu[g], tp4_moe_elf);
-        hsa_executable_t e_ep4  = load_elf(gf->gpu[g], ep4_moe_elf);
         hsa_executable_t e_xg   = load_elf(gf->gpu[g], xgmi_elf);
         hsa_executable_t e_glue = load_elf(gf->gpu[g], self_glue_elf);
 
@@ -1891,20 +1793,15 @@ extern "C" int full4g_init(
             kt.xgpu_o_fast16_w8a16_m16 = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi2048ELi2048ELb1ELb0EEEvNS_6ParamsE.kd");
             kt.xgpu_o_fc5120           = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi16EEEvNS_6ParamsE.kd");
             kt.xgpu_o_fc5120_m16       = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi5120ELi20480ELb0ELi32EEEvNS_6ParamsE.kd");
-            kt.verify_attn_hi_s1       = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_flat_32x32_1xhbm_stage1ILi8ELb1ELb1ELi0ELi16ELi192EEEvNS_6ParamsE.kd");
-            kt.moear_qkv_hi_sb_m64     = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi64ELi2EEEvNS_6ParamsE.kd");
         } else {
             kt.xgpu_o_fast16_w8a16     = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi1024ELi1024ELb1ELb1EEEvNS_6ParamsE.kd");
             kt.xgpu_o_fast16_w8a16_m16 = lk(e_xo, "_ZN11mimo_xgpu_o31mimo_xgpu_o_fast16_w8a16_kernelILi1024ELi1024ELb1ELb0EEEvNS_6ParamsE.kd");
             kt.xgpu_o_fc5120           = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi2560ELi20480ELb0ELi16EEEvNS_6ParamsE.kd");
             kt.xgpu_o_fc5120_m16       = lk(e_xo, "_ZN11mimo_xgpu_o25mimo_xgpu_o_fast16_kernelILi2560ELi20480ELb0ELi32EEEvNS_6ParamsE.kd");
-            kt.verify_attn_hi_s1       = lk(e_va, "_ZN16mimo_verify_attn40mimo_verify_attn_flat_32x32_1xhbm_stage1ILi8ELb1ELb1ELi0ELi8ELi192EEEvNS_6ParamsE.kd");
-            kt.moear_qkv_hi_sb_m64     = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi64ELi1EEEvNS_6ParamsE.kd");
         }
 
-        // Target Express (bs=1 M=8)
+        // Target Express (bs=1..4, M<=16)
         kt.moear_qkv_fast16_skipar  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb1ELb0ELb1EEEvNS_6ParamsE.kd");
-        kt.moear_qkv_fast16_ar_noid = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb0ELb1EEEvNS_6ParamsE.kd");
         kt.moear_qkv_fast16_ar_ids  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb1ELb1EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_ar_noid     = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb0ELb1ELb1ELb0EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_ar_ids      = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb1ELb1ELb0EEEvNS_6ParamsE.kd");
@@ -1915,7 +1812,6 @@ extern "C" int full4g_init(
         kt.dense_gu_silu            = lk(e_dm, "_ZN14mimo_dense_mlp30mimo_dense_gate_up_silu_kernelENS_6ParamsE.kd");
         kt.dense_down               = lk(e_dm, "_ZN14mimo_dense_mlp22mimo_dense_down_kernelENS_6ParamsE.kd");
         kt.persistent_layer_m8      = lk(e_pl, "_ZN21mimo_persistent_layer31mimo_persistent_layer_m8_kernelILb1EEEvNS_6ParamsEi.kd");
-        kt.tv_i8_verify             = lk(e_dh, "_ZN10mimo_tv_i830mimo_targeted_verify_i8_kernelILb1EEEvNS_6ParamsE.kd");
         kt.tv_i8_verify_nores       = lk(e_dh, "_ZN10mimo_tv_i830mimo_targeted_verify_i8_kernelILb0EEEvNS_6ParamsE.kd");
         // DFlash Draft (5-layer)
         kt.dflash_pre_setup         = lk(e_xo, "_ZN11mimo_xgpu_o29dflash_pre_draft_setup_kernelENS_20DflashPreDraftParamsE.kd");
@@ -1927,37 +1823,8 @@ extern "C" int full4g_init(
         kt.draft_mlp_1l_nonorm      = lk(e_dfm,"_ZN18mimo_draft_mlp_fp835mimo_draft_mlp_1launch_w8a16_kernelILi8ELb0EEEvNS_6ParamsE.kd");
         kt.draft_head_i8_1k         = lk(e_dh, "_ZN15mimo_draft_head33mimo_draft_head_i8_1k_inwg_kernelILb0EEEvNS_6ParamsE.kd");
         kt.draft_head_i8_1k_v2      = lk(e_dh, "_ZN15mimo_draft_head33mimo_draft_head_i8_1k_inwg_kernelILb1EEEvNS_6ParamsE.kd");
-        // High-Batch (bs=64 M=512) & 16K Prefill
-        kt.moear_qkv_hi_sa_skipar   = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_a_kernelILb1ELb0EEEvNS_6ParamsE.kd");
-        kt.moear_qkv_hi_sa_ar       = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_a_kernelILb0ELb1EEEvNS_6ParamsE.kd");
-        kt.moear_qkv_hi_sb_m32      = lk(e_mq, "_ZN14mimo_moear_qkv32mimo_moear_qkv_hi_stage_b_kernelILi32ELi1EEEvNS_6ParamsE.kd");
-        kt.verify_attn_hi_s2        = lk(e_va, "_ZN16mimo_verify_attn31mimo_verify_attn_flat_q8_stage2ILi5ELi128ELi1ELb1EEEvNS_6ParamsE.kd");
-        kt.verify_attn_swa_hi       = lk(e_va, "_ZN16mimo_verify_attn29mimo_verify_attn_swa_1pass_dvILi2ELi8ELi64ELi9EEEvNS_6ParamsE.kd");
-        kt.xgpu_o_quant_x           = lk(e_xo, "_ZN11mimo_xgpu_o26mimo_xgpu_o_quant_x_kernelENS_6ParamsE.kd");
-        kt.xgpu_o_w8a8_gemm_tp4     = lk(e_xo, "_ZN11mimo_xgpu_o28mimo_xgpu_o_w8a8_gemm_kernelILi64ELi4ELb1EEEvNS_6ParamsE.kd");
-        kt.xgpu_o_w8a8_gemm_dp4     = lk(e_xo, "_ZN11mimo_xgpu_o28mimo_xgpu_o_w8a8_gemm_kernelILi32ELi4ELb0EEEvNS_6ParamsE.kd");
-        kt.xgpu_o_hi_red_tp4        = lk(e_xo, "_ZN11mimo_xgpu_o28mimo_xgpu_o_hi_reduce_kernelILi64ELb1EEEvNS_6ParamsE.kd");
-        kt.xgpu_o_hi_red_dp4        = lk(e_xo, "_ZN11mimo_xgpu_o28mimo_xgpu_o_hi_reduce_kernelILi32ELb0EEEvNS_6ParamsE.kd");
-        kt.tp4_v17_quant_x          = lk(e_tp4,"_ZN8mimo_moe21v17_quant_x_eo_kernelEPKtPjPfi.kd");
-        kt.tp4_v17_sort_1wg         = lk(e_tp4,"_ZN8mimo_moe19v17_sort_1wg_kernelILi32EEEvPKiPiS3_S3_S3_S3_i.kd");
-        kt.tp4_v17_sort_hist        = lk(e_tp4,"_ZN8mimo_moe20v17_sort_hist_kernelEPKiPii.kd");
-        kt.tp4_v17_sort_scan        = lk(e_tp4,"_ZN8mimo_moe26v17_sort_scan_tiles_kernelILi64EEEvPiS1_S1_S1_S1_S1_.kd");
-        kt.tp4_v17_sort_scatter     = lk(e_tp4,"_ZN8mimo_moe23v17_sort_scatter_kernelEPKiPiS2_i.kd");
-        kt.tp4_v17_gu_m32           = lk(e_tp4,"_ZN8mimo_moe17v17_gu_m32_kernelENS_9V17ParamsE.kd");
-        kt.tp4_v17_dn_m32           = lk(e_tp4,"_ZN8mimo_moe17v17_dn_m32_kernelILb1EEEvNS_9V17ParamsE.kd");
-        kt.tp4_v17_gu_m64           = lk(e_tp4,"_ZN8mimo_moe17v17_gu_m64_kernelENS_9V17ParamsE.kd");
-        kt.tp4_v17_dn_m64           = lk(e_tp4,"_ZN8mimo_moe17v17_dn_m64_kernelILb1ELi0EEEvNS_9V17ParamsE.kd");
         kt.tp4_v17_topk_vec         = lk(e_tp4,"_ZN8mimo_moe26v17_topk_reduce_vec_kernelEPKtPKiPti.kd");
-        kt.tp4_v17_topk_4wg         = lk(e_tp4,"_ZN8mimo_moe26v17_topk_reduce_4wg_kernelEPKtPKiPti.kd");
-        kt.ep4_v17_gu_m32           = lk(e_ep4,"_ZN8mimo_moe17v17_gu_m32_kernelENS_9V17ParamsE.kd");
-        kt.ep4_v17_dn_m32           = lk(e_ep4,"_ZN8mimo_moe17v17_dn_m32_kernelILb1EEEvNS_9V17ParamsE.kd");
-        kt.ep4_v17_topk_vec         = lk(e_ep4,"_ZN8mimo_moe26v17_topk_reduce_vec_kernelEPKtPKiPti.kd");
-        kt.swa128_prefill           = lk(e_va, "_ZN16mimo_verify_attn26mimo_swa128_prefill_kernelILi4ELb1EEEvNS_16SwaPrefillParamsE.kd");
-        kt.xgmi_ep4_disp_fp8        = lk(e_xg, "ep4_dispatch_fp8_xcc_kernel.kd");
-        kt.xgmi_ep4_comb_bf16       = lk(e_xg, "ep4_combine_bf16_xcc_kernel.kd");
-        kt.xgmi_ep4_comb_fp8        = lk(e_xg, "ep4_combine_fp8_xcc_kernel.kd");
         kt.xgmi_tp4_ar_bf16         = lk(e_xg, "tp4_ar_bf16_xcc_kernel.kd");
-
         // Our GPU glue kernels
         kt.glue_embed_gather        = lk(e_glue, "fluid_embed_gather_kernel.kd");
         kt.glue_aux_capture         = lk(e_glue, "fluid_aux_capture_kernel.kd");
@@ -1970,7 +1837,6 @@ extern "C" int full4g_init(
 
         // Solo M=16 super-speculation kernels (direct16 & chained16)
         kt.moear_qkv_fast16_m16_skipar  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb1ELb0ELb0EEEvNS_6ParamsE.kd");
-        kt.moear_qkv_fast16_m16_ar_noid = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb0ELb0EEEvNS_6ParamsE.kd");
         kt.moear_qkv_fast16_m16_ar_ids  = lk(e_mq, "_ZN14mimo_moear_qkv28mimo_moear_qkv_fast16_kernelILb0ELb1ELb0EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_m16_ar_noid     = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb0ELb0ELb1ELb0EEEvNS_6ParamsE.kd");
         kt.moear_qkv_swa_m16_ar_ids      = lk(e_mq, "_ZN14mimo_moear_qkv25mimo_moear_qkv_swa_kernelILb0ELb1ELb0ELb1ELb0EEEvNS_6ParamsE.kd");
@@ -2161,9 +2027,6 @@ extern "C" int full4g_add_op(
     return 0;
 }
 
-extern "C" int full4g_finalize_programs() {
-    return gf ? 0 : -1;
-}
 
 static void host_emit_aql_program(
     hsa_queue_t* q, hsa_signal_t comp_sig, const AqlOpDesc* ops, size_t n_ops, int n_steps) {

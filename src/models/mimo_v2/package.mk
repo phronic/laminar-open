@@ -27,7 +27,7 @@ MIMO_V2_KERNEL_NAMES := moear_qkv verify_attn xgpu_o dense_mlp persistent draft_
 MIMO_V2_TP8_KERNEL_NAMES := moear_qkv_tp8 xgpu_o_tp8 dense_mlp_tp8 persistent_tp8 draft_mlp_tp8 draft_head_tp8 tp8_moe aql_switch_tp8 prefill_ar_tp8
 MIMO_V2_KERNEL_NAMES += $(MIMO_V2_TP8_KERNEL_NAMES)
 MIMO_V2_KERNEL_SOS   := $(patsubst %,$(MIMO_V2_KOUT)/liblaminar_%.so,$(MIMO_V2_KERNEL_NAMES))
-MIMO_V2_KERNEL_ELFS  := $(patsubst %,$(MIMO_V2_KOUT)/laminar_%.elf,$(filter-out prefill_ar rope_kv,$(MIMO_V2_KERNEL_NAMES)))
+MIMO_V2_KERNEL_ELFS  := $(patsubst %,$(MIMO_V2_KOUT)/laminar_%.elf,$(filter-out prefill_ar rope_kv ep4_moe,$(MIMO_V2_KERNEL_NAMES)))
 MIMO_V2_FMHA_COS     := $(MIMO_V2_KOUT)/fmha_v3_hd192x128_causal_group.co $(MIMO_V2_KOUT)/fmha_v3_hd192x128_causal.co
 
 MODEL_PLUGINS        += $(MIMO_V2_PLUGIN) $(MIMO_V2_MANIFEST)

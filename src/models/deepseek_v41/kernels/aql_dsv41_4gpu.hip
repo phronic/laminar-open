@@ -246,9 +246,6 @@ dsv41_aql_greedy_verify_bridge_kernel(Dsv41GlueVerifyBridgeArgs a) {
                     dst[j] = (j < acc) ? static_cast<int32_t>(a.target_argmax[base + j]) : -1;
                 }
             }
-            if (a.burst_anchor_pos_hist != nullptr) {
-                a.burst_anchor_pos_hist[s * a.B + b] = anchor_pos;
-            }
         }
     }
     if (a.engram_hist_dev != nullptr) {
@@ -983,18 +980,3 @@ extern "C" int dsv41_aql_prog_run(int prog_id, int n_steps, double* out_elapsed_
     return 0;
 }
 
-extern "C" int dsv41_aql_is_done() {
-    if (!g_ctx) return 1;
-    for (int g = 0; g < NGPU; ++g) {
-        if (hsa_signal_load_scacquire(g_ctx->sig[g]) != 0) return 0;
-    }
-    return 1;
-}
-
-extern "C" int dsv41_aql_prog_num_ops(int prog_id) {
-    if (!g_ctx) return -1;
-    std::lock_guard<std::mutex> lk(g_ctx->prog_mu);
-    auto it = g_ctx->progs.find(prog_id);
-    if (it == g_ctx->progs.end() || !it->second) return -1;
-    return static_cast<int>(it->second->h_ops[0].size());
-}

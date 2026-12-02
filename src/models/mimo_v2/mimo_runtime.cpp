@@ -183,7 +183,6 @@ void MiMoRuntime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_aql_, "full4g_get_decode_gate_ptrs", fn_full4g_get_decode_gate_ptrs_);
     must_dlsym(h_aql_, "full4g_reset_programs", fn_full4g_reset_);
     must_dlsym(h_aql_, "full4g_add_op", fn_full4g_add_op_);
-    must_dlsym(h_aql_, "full4g_finalize_programs", fn_full4g_finalize_);
     must_dlsym(h_aql_, "full4g_run_express_burst_ex", fn_full4g_run_express_burst_ex_);
     must_dlsym(h_aql_, "full4g_prog_create", fn_full4g_prog_create_);
     must_dlsym(h_aql_, "full4g_prog_destroy", fn_full4g_prog_destroy_);
@@ -248,11 +247,11 @@ void MiMoRuntime::init(const std::string& kernel_dir, int tp_size) {
 
     std::string e_mq = elf(tpn("moear_qkv")), e_va = elf("verify_attn"), e_xo = elf(tpn("xgpu_o")),
                 e_dm = elf(tpn("dense_mlp")), e_pl = elf(tpn("persistent")), e_dfm = elf(tpn("draft_mlp")),
-                e_dh = elf(tpn("draft_head")), e_tp_moe = elf(is_tp8 ? "tp8_moe" : "tp4_moe"), e_ep_moe = elf("ep4_moe"),
+                e_dh = elf(tpn("draft_head")), e_tp_moe = elf(is_tp8 ? "tp8_moe" : "tp4_moe"),
                 e_xg = elf(tpn("xgmi")), e_gl = elf(tpn("aql_switch"));
     int rc = fn_full4g_init_(
         e_mq.c_str(), e_va.c_str(), e_xo.c_str(), e_dm.c_str(), e_pl.c_str(),
-        e_dfm.c_str(), e_dh.c_str(), e_tp_moe.c_str(), e_ep_moe.c_str(), e_xg.c_str(), e_gl.c_str());
+        e_dfm.c_str(), e_dh.c_str(), e_tp_moe.c_str(), e_xg.c_str(), e_gl.c_str());
     if (rc != 0) {
         throw std::runtime_error("full4g_init(tp=" + std::to_string(tp_size_) + ") failed with rc=" + std::to_string(rc));
     }
@@ -435,10 +434,6 @@ void MiMoRuntime::add_op_tp(
     }
 }
 
-void MiMoRuntime::finalize_programs() {
-    int rc = fn_full4g_finalize_();
-    if (rc != 0) throw std::runtime_error("full4g_finalize_programs failed: rc=" + std::to_string(rc));
-}
 
 double MiMoRuntime::run_express_burst(int n_steps, ExecutionLane lane) {
     double ms = 0.0;

@@ -346,7 +346,6 @@ private:
         float* part_sq = nullptr;                // [20 * MAX_VERIFY_ROWS]
         float* ss_buf = nullptr;                 // [MAX_VERIFY_ROWS * 48]
         uint32_t* ss_tag = nullptr;              // [MAX_VERIFY_ROWS * 16]
-        uint32_t* mix_done_cnt = nullptr;        // [64]
 
         // Attention front / SparseAttn / MoE / Compressor / Indexer / Engram / TV / Markov scratch
         float* af_partial = nullptr;             // [5, MAX_VERIFY_ROWS, 2048]
@@ -378,7 +377,6 @@ private:
         uint16_t* prefill_comp_kv = nullptr;     // [MAX_PREFILL_CHUNK, 1024]
         int32_t* prefill_tok_idx = nullptr;      // [MAX_PREFILL_CHUNK]
         uint16_t* prefill_ar_peer = nullptr;     // [MAX_PREFILL_CHUNK, 25600]
-        float* prefill_idx_scores = nullptr;     // [MAX_PREFILL_CHUNK, 512] (or dynamic)
 
         // MoE scratch
         int32_t* moe_ids = nullptr;              // [MAX_PREFILL_CHUNK, 6]
@@ -507,7 +505,6 @@ private:
         int32_t* aql_burst_step_idx = nullptr;   // [1]
         int32_t* aql_burst_acc_counts = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH]
         int32_t* aql_burst_acc_tokens = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W]
-        int32_t* aql_burst_anchor_pos = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH]
     };
 
     // Host zero-copy Engram table (2 layers: L1 & L14, pinned host memory with HIP device pointer!)
@@ -552,7 +549,6 @@ private:
         int32_t burst_step_zero;
         int32_t burst_acc_counts[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH];
         int32_t burst_acc_tokens[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W];
-        int32_t burst_anchor_pos[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH];
         int64_t argmax_out[MAX_VERIFY_ROWS];
         int64_t draft_out[16 * 8];
     };

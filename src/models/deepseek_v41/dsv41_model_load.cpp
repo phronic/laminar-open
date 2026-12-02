@@ -693,7 +693,7 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.draft_logits_bf16,M*g.shard_rows); a(g.draft_logits_f32,M*g.shard_rows);
         a(g.pre_buf_a,P*4); a(g.pre_buf_b,P*4); a(g.post_buf,P*4); a(g.comb_buf,P*16);
         a(g.part_mix,xgpu_rows*40*24); a(g.part_sq,xgpu_rows*40);
-        z(g.ss_buf,2*xgpu_rows*stripes); z(g.ss_tag,2*xgpu_rows*stripes*16); z(g.mix_done_cnt,64);
+        z(g.ss_buf,2*xgpu_rows*stripes); z(g.ss_tag,2*xgpu_rows*stripes*16);
         a(g.af_partial,5*M*2048); a(g.woa_sk_part,2*M*2048);
         a(g.sa_part_o,M*40*16*HEAD_DIM); a(g.sa_part_lse,M*40*16); z(g.sa_split_done,256*96);
         a(g.lt_z_buf,M*2048); a(g.lt_woa_sk_part,4*16*2048);
@@ -707,7 +707,6 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.prefill_router_logits,P*NUM_EXPERTS); a(g.prefill_moe_inter,P*MOE_INTER_TOTAL);
         a(g.prefill_moe_in,P*H); a(g.prefill_moe_out,P*H); a(g.prefill_sh_up,P*2*I);
         a(g.prefill_comp_kv,P*1024); a(g.prefill_tok_idx,P); a(g.prefill_ar_peer,P*5*H);
-        a(g.prefill_idx_scores,P*INDEX_TOPK);
         constexpr size_t MT = MAX_PREFILL_MOE_TILE;
         constexpr size_t MAX_GRPS = NUM_EXPERTS + (MT * TOP_K) / 16 + 16;
         a(g.moe_ids,P*TOP_K); a(g.moe_tw,P*TOP_K); a(g.moe_router_part,std::max(10*M, 4*MT)*NUM_EXPERTS);
@@ -768,7 +767,6 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         z(g.aql_burst_step_idx, 4);
         z(g.aql_burst_acc_counts, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH);
         z(g.aql_burst_acc_tokens, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W);
-        z(g.aql_burst_anchor_pos, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH);
         if (engram_hasher_.enabled()) {
             const auto& tm = engram_hasher_.token_map();
             const auto& ml = engram_hasher_.multipliers_flat();

@@ -1103,7 +1103,7 @@ EngineCapabilities MiMoV2ModelPackage::capabilities() const {
     c.dp_ep_gpu_resident = (has_dflash_ && dp4_ep4_ready_);
     c.piggyback_mixed_batch = has_dflash_;
     c.targeted_verify_head = (has_dflash_ && enable_targeted_verify_i8_);
-    c.graph_enabled = (has_dflash_ || express_ready_);
+    c.graph_enabled = false;  // 100% zero-HIP-graph HSA/AQL execution across B=1..256+
     return c;
 }
 
@@ -2010,7 +2010,6 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.br_active_b = g_alloc<int32_t>(1, g.allocs, true);
         g.br_valid_rows = g_alloc<int32_t>(1, g.allocs, true);
         g.br_swa_ring_bases = g_alloc<int32_t>(64, g.allocs, true);
-        g.br_step_idx = g_alloc<int32_t>(1, g.allocs, true);
         g.br_ipc_buf = g_alloc<uint8_t>(gpu::batch_verify_ipc_bytes(tp_size_), g.allocs, true, st);
         br_ipc_ptrs_[r] = g.br_ipc_buf;
         g.br_ctl = g_alloc<uint32_t>(64, g.allocs, true, st);
@@ -3705,7 +3704,6 @@ void MiMoV2ModelPackage::build_express_aql_program() {
         }
     }
     }  // end pi (FullChip + SpatialExpress)
-    aql_->finalize_programs();
     express_ready_ = true;
 }
 
@@ -7245,7 +7243,7 @@ int MiMoV2ModelPackage::get_or_build_batch_aql_prog(int B_pad, int W, int head_m
                 g.br_req_to_token, max_pos_, g.br_prefix_lens, g.br_cand_tokens, g.br_sp,
                 g.dyn_pos, g.dyn_loc,
                 g.batch_df_pos, g.batch_df_loc, g.batch_df_loc_i32, g.batch_df_sel_idx,
-                (r == 0) ? pinned_batch_.step_zero : g.br_step_idx,
+                (r == 0) ? pinned_batch_.step_zero : nullptr,
                 (r == 0) ? pinned_batch_.ring_acc_lens : nullptr,
                 (r == 0) ? pinned_batch_.ring_tokens : nullptr, st, g.dyn_q_offsets);
 
@@ -7459,7 +7457,7 @@ int MiMoV2ModelPackage::get_or_build_batch_aql_prog(int B_pad, int W, int head_m
                 g.br_ctl, r, B_pad, W, (n_sel <= 96), g.br_active_b,
                 g.batch_df_next, g.argmax_vals, g.argmax_ids,
                 g.br_cand_tokens, g.br_sp,
-                (r == 0) ? pinned_batch_.step_zero : g.br_step_idx,
+                (r == 0) ? pinned_batch_.step_zero : nullptr,
                 (r == 0) ? pinned_batch_.final_drafts : nullptr, st);
             if (is_spatial_exp && aql_->decode_gate_flag(r) != nullptr) {
                 gpu::decode_gate_set(aql_->decode_gate_flag(r), 0u, st);
@@ -7740,7 +7738,7 @@ int MiMoV2ModelPackage::get_or_build_batch_aql_prog(int B_pad, int W, int head_m
         bva.pred_ids_i64 = g.batch_df_next;
         bva.req_to_token = g.br_req_to_token;
         bva.dyn_q_offsets = g.dyn_q_offsets;
-        bva.step_idx_ptr = (r == 0) ? pinned_batch_.step_zero : g.br_step_idx;
+        bva.step_idx_ptr = (r == 0) ? pinned_batch_.step_zero : nullptr;
         bva.prefix_lens = g.br_prefix_lens;
         bva.cand_tokens = g.br_cand_tokens;
         bva.sp_arr = g.br_sp;
@@ -7889,7 +7887,7 @@ int MiMoV2ModelPackage::get_or_build_batch_aql_prog(int B_pad, int W, int head_m
         bpa.draft_next_i64 = g.batch_df_next;
         bpa.cand_tokens = g.br_cand_tokens;
         bpa.sp_arr = g.br_sp;
-        bpa.step_idx_ptr = (r == 0) ? pinned_batch_.step_zero : g.br_step_idx;
+        bpa.step_idx_ptr = (r == 0) ? pinned_batch_.step_zero : nullptr;
         bpa.out_final_drafts = (r == 0) ? pinned_batch_.final_drafts : nullptr;
         bpa.B_pad = B_pad;
         bpa.W = W;

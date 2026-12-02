@@ -526,7 +526,6 @@ public:
 
     // Function pointers (direct C calls, zero overhead)
     using Launch1Fn = int (*)(const void*, void*);
-    using Launch2Fn = int (*)(const void*, const void*, void*);
     using Launch3Fn = int (*)(const void*, const void*, const void*, void*);
     using Launch4Fn = int (*)(const void*, const void*, const void*, const void*, void*);
     using PreshuffleMoeFn = int (*)(const void*, const void*, void*, const void*, const void*, void*, int, void*);

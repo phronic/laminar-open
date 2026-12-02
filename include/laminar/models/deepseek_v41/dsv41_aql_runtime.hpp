@@ -203,7 +203,6 @@ struct Dsv41GlueVerifyBridgeArgs {
     int32_t* burst_step_idx;         // [1] current burst step (0..max_steps-1)
     int32_t* burst_acc_counts;       // [MAX_BURST_STEPS * B]
     int32_t* burst_acc_tokens;       // [MAX_BURST_STEPS * B * W]
-    int32_t* burst_anchor_pos_hist;  // [MAX_BURST_STEPS * B]
     int32_t* engram_hist_dev;        // [B * 4] oldest-first 3 preds + pad (updated in-place when non-null)
     int B, W, draft_block, noise_tok, draft_tmp_base, _pad;
 };
@@ -302,11 +301,6 @@ int dsv41_aql_wait();
 // Convenience: launch_async + wait, returning wall elapsed ms if non-null.
 int dsv41_aql_prog_run(int prog_id, int n_steps, double* out_elapsed_ms);
 
-// Non-blocking poll (returns 1 if all 4 GPUs done, 0 if in flight).
-int dsv41_aql_is_done();
-
-// Return the number of ops compiled into `prog_id` on GPU 0 (for diagnostics/telemetry).
-int dsv41_aql_prog_num_ops(int prog_id);
 
 }  // extern "C"
 

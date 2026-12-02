@@ -246,7 +246,6 @@ struct GenerationRequest {
     int h2d_layer_consumer_id = -1;     // LayerDoneCounter consumer slot (-1 = no layer-wise H2D in flight)
     uint64_t h2d_layer_fence_id = 0;    // Non-zero when async layer-wise Host->GPU KV load-back is in flight
     int prefill_layer_cursor = 0;       // Mode 2 layer-sliced prefill resumption cursor (0..num_layers)
-    int prefill_slice_chunk_start = 0;
     int prefill_slice_chunk_end = 0;
     int dp_rank = -1;                   // Assigned DP rank (0..tp_size-1) when active in DP+EP mode (-1 = unassigned)
     int tp4_kv_valid_len = 0;           // Prefix length whose KV is up-to-date in TP KV slabs across all ranks

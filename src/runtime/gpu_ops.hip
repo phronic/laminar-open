@@ -925,24 +925,6 @@ __global__ void rvq_encode_kernel(float* residual, const float* codebook, int32_
     for (int i = tid; i < dim; i += blockDim.x) res[i] -= wcb[i];
 }
 
-__global__ void sum4_bf16_kernel(uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        a[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]) + bf16_to_f32(c[i]) + bf16_to_f32(d[i]));
-    }
-}
-
-__global__ void sum_n_bf16_kernel(uint16_t* a, const uint16_t* peers_flat, int n_peers, size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float acc = bf16_to_f32(a[i]);
-        for (int p = 0; p < n_peers; ++p) {
-            acc += bf16_to_f32(peers_flat[static_cast<size_t>(p) * n + i]);
-        }
-        a[i] = f32_to_bf16(acc);
-    }
-}
-
 struct KvPeerPtrs {
     const uint16_t* p[8];
 };
@@ -1272,33 +1254,6 @@ void audio_attn_bf16(
 
 void rvq_encode_step(float* residual, const float* codebook, int32_t* out_codes, int T, int dim, int bins, hipStream_t stream) {
     hipLaunchKernelGGL(rvq_encode_kernel, dim3(T), dim3(256), 0, stream, residual, codebook, out_codes, T, dim, bins);
-}
-
-void tp_p2p_allreduce_bf16(
-    uint16_t* const* ptrs, int tp_size, uint16_t* scratch_g0, size_t num_elems, const hipStream_t* streams) {
-    if (tp_size <= 1 || num_elems == 0) return;
-    size_t bytes = num_elems * sizeof(uint16_t);
-    for (int r = 0; r < tp_size; ++r) {
-        (void)hipSetDevice(r);
-        (void)hipStreamSynchronize(streams[r]);
-    }
-    (void)hipSetDevice(0);
-    for (int r = 1; r < tp_size; ++r) {
-        (void)hipMemcpyPeerAsync(scratch_g0 + static_cast<size_t>(r - 1) * num_elems, 0, ptrs[r], r, bytes, streams[0]);
-    }
-    if (tp_size == 4) {
-        hipLaunchKernelGGL(
-            sum4_bf16_kernel, dim3(static_cast<uint32_t>((num_elems + 255) / 256)), dim3(256), 0, streams[0],
-            ptrs[0], scratch_g0, scratch_g0 + num_elems, scratch_g0 + 2 * num_elems, num_elems);
-    } else {
-        hipLaunchKernelGGL(
-            sum_n_bf16_kernel, dim3(static_cast<uint32_t>((num_elems + 255) / 256)), dim3(256), 0, streams[0],
-            ptrs[0], scratch_g0, tp_size - 1, num_elems);
-    }
-    for (int r = 1; r < tp_size; ++r) {
-        (void)hipMemcpyPeerAsync(ptrs[r], r, ptrs[0], 0, bytes, streams[0]);
-    }
-    (void)hipStreamSynchronize(streams[0]);
 }
 
 

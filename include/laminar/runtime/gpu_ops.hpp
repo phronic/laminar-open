@@ -406,10 +406,6 @@ void rvq_encode_step(
     float* residual, const float* codebook, int32_t* out_codes,
     int T, int dim, int bins, hipStream_t stream);
 
-// Multi-GPU (TP4 or TP8) P2P BF16 All-Reduce (sums tp_size rank buffers on GPU0 and broadcasts back via xGMI P2P!)
-void tp_p2p_allreduce_bf16(
-    uint16_t* const* ptrs, int tp_size, uint16_t* scratch_g0, size_t num_elems, const hipStream_t* streams);
-
 // P2P xGMI KV head gather/scatter for seamless TP <-> DP hot-switching (runs on owning GPU!)
 // Generalized Gather: copies [count] slots from `num_peers` (4 or 8) TP KV slabs [kv_cap, nkv_per_peer, D]
 // into local DP slab [kv_cap, num_peers*nkv_per_peer, D].
