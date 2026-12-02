@@ -139,6 +139,17 @@ Agents propose. Gates verify. A human approves the canary.
 
 That is how a small team builds a full pipeline without lowering the bar: the agents carry the surface area, and the gates carry the risk.
 
+### The contracts are human, the implementations are agents
+
+Human approved is not a rubber stamp at the end. The parts that define correctness are written and owned by people, and they cover the stack from the HTTP surface to the kernel boundary.
+
+- **Top to bottom.** The request and OpenAI surface, scheduling with priorities and preemption, the execution contract, KV layout and slot invariants, the model package ABI and topology policy, kernel selection, release gates, and the rules the agents themselves run under. There is no layer where the contract is implied.
+- **Literal files, not policy prose.** `execution_contract.hpp`, `model_package.hpp`, `kv_cache.hpp`, `scheduler.hpp`, `config.hpp`, `parsers.hpp`. A package declares its architectures and supported topologies, must support 8 GPUs, must support 4 when it fits on 4, reserves KV slot 0 as padding, and indexes real tokens by logical position. `validate_model_package_contract()` enforces the topology policy before a package can load.
+- **Agents are fenced.** Each agent gets an isolated workspace, an egress allowlist, CPU, memory, disk and GPU caps, credentials in tmpfs that expire with the sandbox, and token, GPU hour and wall time budgets. An agent may read the contract and the checker. It may not edit either. Its output is a branch and a candidate version.
+- **Rigorous by construction.** Conformance tests are generated around each interface method. Every component declares its tests in `.aio-verify`, and promotion requires build, correctness, numerical and golden output, interface conformance, performance, stability and canary gates. A/B comparisons report significance against the noise floor. Verification is pinned to the exact commit.
+
+An agent may choose how to implement a kernel. It may not choose what correct means.
+
 > If you only need a faster kernel, there are good ones. If you need the whole stack to be cheap, inspectable and operable, it has to be built as one system.
 
 ---
