@@ -27,42 +27,6 @@ __device__ __forceinline__ float wave_max(float v) {
     return v;
 }
 
-__global__ void mimo_router_topk_kernel(
-    const float* logits, const float* bias, int32_t* out_ids, float* out_tw, int M, int E, int topk) {
-    int m = blockIdx.x;
-    if (m >= M || threadIdx.x != 0) return;
-    const float* row = logits + static_cast<size_t>(m) * E;
-    float scores[256];
-    float choice[256];
-    for (int e = 0; e < E; ++e) {
-        float s = 1.0f / (1.0f + expf(-row[e]));
-        scores[e] = s;
-        choice[e] = s + bias[e];
-    }
-    int32_t picked[16];
-    float picked_s[16];
-    float sum = 0.0f;
-    for (int k = 0; k < topk; ++k) {
-        int best_e = 0;
-        float best_v = -1e30f;
-        for (int e = 0; e < E; ++e) {
-            if (choice[e] > best_v) {
-                best_v = choice[e];
-                best_e = e;
-            }
-        }
-        choice[best_e] = -1e30f;
-        picked[k] = best_e;
-        picked_s[k] = scores[best_e];
-        sum += scores[best_e];
-    }
-    float inv = 1.0f / (sum + 1e-20f);
-    for (int k = 0; k < topk; ++k) {
-        out_ids[m * topk + k] = picked[k];
-        out_tw[m * topk + k] = picked_s[k] * inv;
-    }
-}
-
 struct DflashScatterPtrs {
     const uint16_t* k_norm[5];
     uint16_t* k_cache[5];
@@ -526,11 +490,6 @@ __global__ void reset_ipc_flags_fast_kernel(
 
 }  // namespace
 
-void mimo_router_topk(
-    const float* logits_f32, const float* bias_f32, int32_t* out_ids, float* out_tw,
-    int M, int E, int topk, hipStream_t stream) {
-    hipLaunchKernelGGL(mimo_router_topk_kernel, dim3(M), dim3(64), 0, stream, logits_f32, bias_f32, out_ids, out_tw, M, E, topk);
-}
 
 void dflash_ctx_kv_scatter(
     const uint16_t* flat_kv, const uint16_t* const k_norm_w[5],

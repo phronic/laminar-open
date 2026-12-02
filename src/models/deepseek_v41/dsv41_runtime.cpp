@@ -46,7 +46,6 @@ DeepSeekV41Runtime::~DeepSeekV41Runtime() {
     close(h_fp8_b32_);
     close(h_moe_);
     close(h_sparse_attn_);
-    close(h_xgpu_);
     close(h_compress_);
     close(h_tv_w8a16_);
     close(h_aux_);
@@ -68,7 +67,6 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     h_fp8_b32_ = must_dlopen(p("fp8_block32" + tp8_sfx));
     h_moe_ = must_dlopen(p("mxfp4_moe"));
     h_sparse_attn_ = must_dlopen(p("sparse_attn"));
-    h_xgpu_ = must_dlopen(p("xgpu_o_mhc"));
     h_compress_ = must_dlopen(p("compress_index"));
     h_tv_w8a16_ = must_dlopen(p("tv_w8a16" + tp8_sfx));
     h_aux_ = must_dlopen(p("aux_fused" + tp8_sfx));
@@ -78,26 +76,16 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     check_abi(h_fp8_b32_, "dsv41_fp8_b32_linear_params_size", sizeof(Fp8B32LinearParams), "Fp8B32LinearParams");
     check_abi(h_fp8_b32_, "dsv41_fp8_b32_wqb_rope_params_size", sizeof(Fp8B32WqBRopeParams), "Fp8B32WqBRopeParams");
     check_abi(h_fp8_b32_, "dsv41_fp8_b32_attn_front_fused_params_size", sizeof(Fp8B32AttnFrontFusedParams), "Fp8B32AttnFrontFusedParams");
-    check_abi(h_fp8_b32_, "dsv41_fp8_b32_attn_front_sa_m1_params_size", sizeof(Fp8B32AttnFrontSaM1Params), "Fp8B32AttnFrontSaM1Params");
-    check_abi(h_fp8_b32_, "dsv41_fp8_b32_shared_mlp_params_size", sizeof(Fp8B32SharedMlpParams), "Fp8B32SharedMlpParams");
     check_abi(h_fp8_b32_, "dsv41_bf16_lm_head_params_size", sizeof(Fp8B32Bf16LmHeadParams), "Fp8B32Bf16LmHeadParams");
 
     check_abi(h_moe_, "dsv41_moe_grouped_params_size", sizeof(MoeGroupedParams), "MoeGroupedParams");
-    check_abi(h_moe_, "dsv41_moe_fused_ar_mhc_params_size", sizeof(MoeFusedArMhcParams), "MoeFusedArMhcParams");
     check_abi(h_moe_, "dsv41_layer_tail_params_size", sizeof(MoeLayerTailAttnParams), "MoeLayerTailAttnParams");
     check_abi(h_moe_, "dsv41_cross_next_af_params_size", sizeof(MoeNextAttnFrontParams), "MoeNextAttnFrontParams");
 
     check_abi(h_sparse_attn_, "dsv41_sparse_attn_params_size", sizeof(SparseAttnParams), "SparseAttnParams");
 
-    check_abi(h_xgpu_, "dsv41_xgpu_o_mhc_inv_rope_fp8_params_size", sizeof(XgpuInvRopeWoAFp8Params), "XgpuInvRopeWoAFp8Params");
-    check_abi(h_xgpu_, "dsv41_xgpu_o_mhc_wob_mhc_norm_params_size", sizeof(XgpuWoBMhcNormParams4), "XgpuWoBMhcNormParams4");
-    check_abi(h_xgpu_, "dsv41_xgpu_o_mhc_ar_mhc_params_size", sizeof(XgpuArMhcParams4), "XgpuArMhcParams4");
-
-    check_abi(h_compress_, "dsv41_c1_params_size", sizeof(C1Params), "C1Params");
-    check_abi(h_compress_, "dsv41_c2_params_size", sizeof(C2Params), "C2Params");
     check_abi(h_compress_, "dsv41_c1_fused_params_size", sizeof(C1FusedParams), "C1FusedParams");
     check_abi(h_compress_, "dsv41_c2_fused_params_size", sizeof(C2FusedParams), "C2FusedParams");
-    check_abi(h_compress_, "dsv41_idx_qw_params_size", sizeof(IdxQWParams), "IdxQWParams");
     check_abi(h_compress_, "rad_idx_wqb_qw_params_size", sizeof(RadIdxWqbQwParams), "RadIdxWqbQwParams");
     check_abi(h_compress_, "rad_idx_logits_params_size", sizeof(RadIdxLogitsParams), "RadIdxLogitsParams");
     check_abi(h_compress_, "rad_idx_topk_params_size", sizeof(RadParallelTopKV3Params), "RadParallelTopKV3Params");
@@ -119,29 +107,18 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_linear_launch", fp8_b32_linear);
     must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_wqb_rope_launch", fp8_b32_wqb_rope);
     must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_attn_front_fused_launch", fp8_b32_attn_front_fused);
-    must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_attn_front_sa_m1_launch", fp8_b32_attn_front_sa_m1);
-    must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_shared_mlp_launch", fp8_b32_shared_mlp);
     must_dlsym(h_fp8_b32_, "dsv41_bf16_lm_head_launch", bf16_lm_head);
     must_dlsym(h_fp8_b32_, "dsv41_bf16_lm_head_pack_k128n", bf16_lm_head_pack_k128n);
-    must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_dequant_bf16", fp8_b32_dequant_bf16);
 
     must_dlsym(h_moe_, "dsv41_moe_preshuffle_grouped", moe_preshuffle_grouped);
     must_dlsym(h_moe_, "dsv41_moe_grouped_launch", moe_grouped);
-    must_dlsym(h_moe_, "dsv41_moe_fused_ar_mhc_launch", moe_fused_ar_mhc);
     must_dlsym(h_moe_, "dsv41_layer_tail_persistent_launch", moe_layer_tail_persistent);
     must_dlsym(h_moe_, "dsv41_cross_tail_next_front_launch", moe_cross_tail_next_front);
 
     must_dlsym(h_sparse_attn_, "dsv41_sparse_attn_launch", sparse_attn);
 
-    must_dlsym(h_xgpu_, "dsv41_xgpu_o_mhc_inv_rope_wo_a_fp8_launch", xgpu_inv_rope_wo_a_fp8);
-    must_dlsym(h_xgpu_, "dsv41_xgpu_o_mhc_wob_mhc_norm_launch", xgpu_wob_mhc_norm);
-    must_dlsym(h_xgpu_, "dsv41_xgpu_o_mhc_ar_mhc_launch", xgpu_ar_mhc);
-
-    must_dlsym(h_compress_, "dsv41_c1_compress_launch", c1_compress);
     must_dlsym(h_compress_, "dsv41_c1_compress_1launch", c1_compress_1launch);
-    must_dlsym(h_compress_, "dsv41_c2_compress_launch", c2_compress);
     must_dlsym(h_compress_, "dsv41_c2_compress_1launch", c2_compress_1launch);
-    must_dlsym(h_compress_, "dsv41_idx_qw_launch", idx_qw);
     must_dlsym(h_compress_, "rad_idx_wqb_qw_launch", rad_idx_wqb_qw);
     must_dlsym(h_compress_, "rad_idx_logits_launch", rad_idx_logits);
     must_dlsym(h_compress_, "rad_idx_topk_launch", rad_idx_topk);
@@ -162,7 +139,6 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     size_t (*get_sz)() = nullptr;
     int (*get_i)() = nullptr;
     must_dlsym(h_moe_, "dsv41_moe_ar_ipc_bytes", get_sz); moe_ar_ipc_bytes_ = get_sz();
-    must_dlsym(h_xgpu_, "dsv41_xgpu_o_mhc_ipc_bytes", get_sz); xgpu_ipc_bytes_ = get_sz();
     must_dlsym(h_aux_, "dsv41_aux_ipc_bytes", get_sz); aux_ipc_bytes_ = get_sz();
     must_dlsym(h_aux_, "dsv41_aux_commit_kv_partial_f32", get_sz); commit_kv_partial_f32_ = get_sz();
     must_dlsym(h_aux_, "dsv41_aux_commit_kv_bank_u32", get_i); commit_kv_bank_u32_ = get_i();
@@ -177,7 +153,6 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     num_guard_fns_ = 0;
     must_dlsym(h_fp8_b32_, "dsv41_fp8_b32_set_guard", guard_fns_[num_guard_fns_++]);
     must_dlsym(h_moe_, "dsv41_moe_set_guard", guard_fns_[num_guard_fns_++]);
-    must_dlsym(h_xgpu_, "dsv41_xgpu_o_mhc_set_guard", guard_fns_[num_guard_fns_++]);
     must_dlsym(h_compress_, "dsv41_compress_index_set_guard", guard_fns_[num_guard_fns_++]);
     must_dlsym(h_tv_w8a16_, "dsv41_tv_w8a16_set_guard", guard_fns_[num_guard_fns_++]);
     must_dlsym(h_aux_, "dsv41_aux_set_guard", guard_fns_[num_guard_fns_++]);
@@ -211,8 +186,6 @@ bool DeepSeekV41Runtime::init_aql(const std::string& kernel_dir, void* pinned_gu
         must_dlsym(h_aql_, "dsv41_aql_prog_launch_async", aql_prog_launch_async);
         must_dlsym(h_aql_, "dsv41_aql_wait", aql_wait);
         must_dlsym(h_aql_, "dsv41_aql_prog_run", aql_prog_run);
-        must_dlsym(h_aql_, "dsv41_aql_is_done", aql_is_done);
-        must_dlsym(h_aql_, "dsv41_aql_prog_num_ops", aql_prog_num_ops);
     }
     auto elf = [&](const char* name) { return (dir / name).string(); };
     const std::string p_aux  = elf("dsv41_aux_fused.elf");

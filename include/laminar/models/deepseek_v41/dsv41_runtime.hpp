@@ -12,7 +12,7 @@
 namespace laminar::dsv41 {
 
 // ============================================================================
-// Exact C ABI Parameter Structs matching the 8 Furnace DeepSeek-V4.1 HIP libs
+// Exact C ABI Parameter Structs matching the 7 Furnace DeepSeek-V4.1 HIP libs
 // Verified against each library's `*_params_size()` at `dlopen` time!
 // ============================================================================
 
@@ -58,35 +58,6 @@ struct Fp8B32AttnFrontFusedParams {
     float eps;
 };
 
-struct Fp8B32AttnFrontSaM1Params {
-    Fp8B32AttnFrontFusedParams af;
-    const void* swa_k_cache;
-    const void* swa_indices;
-    const void* swa_topk_len;
-    const void* extra_k_cache;
-    const void* extra_indices;
-    const void* extra_topk_len;
-    const void* attn_sink;
-    void* out;
-    void* part_o;
-    void* part_lse;
-    void* sa_bank;
-    int K1, K2, page_size1, page_stride_u32_1, page_size2, page_stride_u32_2, splits1, splits2;
-    float sm_scale;
-};
-
-struct Fp8B32SharedMlpParams {
-    const void* x;
-    const void* w13_pack;
-    const void* s13_pack;
-    const void* w2_pack;
-    const void* s2_pack;
-    void* inter;
-    void* out;
-    void* partial;
-    float swiglu_limit;
-    int M, add_to_out;
-};
 
 struct Fp8B32Bf16LmHeadParams {
     const void* x;
@@ -226,73 +197,6 @@ struct MoeNextAttnFrontParams {
     int sim_ar_cycles;
 };
 
-struct XgpuInvRopeWoAFp8Params {
-    const void* o;
-    const void* positions;
-    const void* freqs_real;
-    const void* wo_a_pack;
-    const void* wo_a_scale;
-    void* z_out;
-    void* sk_part;
-    void* sk_done;
-    int M, pos_i64;
-};
-
-struct XgpuWoBMhcNormParams4 {
-    void* ipc[4];
-    const void* z;
-    const void* wo_b_pack;
-    const void* wo_b_scale;
-    const void* residual;
-    const void* post;
-    const void* comb;
-    const void* pre_next;
-    const void* norm_weight;
-    void* res_out;
-    void* norm_out;
-    void* xq_eo;
-    void* xs_eo;
-    void* ctl;
-    const void* hc_fn_bf16;
-    const void* hc_scale;
-    const void* hc_base;
-    void* part_mix;
-    void* part_sq;
-    void* mix_done_cnt;
-    void* pre_out;
-    void* post_out;
-    void* comb_out;
-    void* ss_buf;
-    void* ss_tag;
-    int rank, tp, M, skip_ar, do_quant_eo, sinkhorn_iters;
-    float eps, rms_eps, hc_eps;
-};
-
-struct XgpuArMhcParams4 {
-    void* ipc[4];
-    const void* x_partial;
-    const void* residual;
-    const void* post;
-    const void* comb;
-    const void* pre_next;
-    const void* norm_weight;
-    void* res_out;
-    void* norm_out;
-    void* ctl;
-    const void* hc_fn_bf16;
-    const void* hc_scale;
-    const void* hc_base;
-    void* part_mix;
-    void* part_sq;
-    void* mix_done_cnt;
-    void* pre_out;
-    void* post_out;
-    void* comb_out;
-    void* ss_buf;
-    void* ss_tag;
-    int rank, tp, M, skip_ar, do_combine_norm, sinkhorn_iters;
-    float eps, rms_eps, hc_eps;
-};
 
 struct C1Params {
     const void* x;
@@ -338,19 +242,6 @@ struct C2Params {
 struct C1FusedParams { C1Params base; void* ctl; void* pflags; };
 struct C2FusedParams { C2Params base; void* ctl; void* pflags; };
 
-struct IdxQWParams {
-    const void* q_raw;
-    const void* x;
-    const void* weights_proj_w;
-    const void* freqs_real;
-    const void* pos;
-    void* q_out;
-    void* w_out;
-    void* w_partial;
-    void* w_done_cnt;
-    int M, max_pos, pos_i64;
-    float head_weight_scale;
-};
 
 struct RadIdxWqbQwParams {
     const void* q_lora;
@@ -623,7 +514,6 @@ public:
 
     // IPC byte requirements (per GPU)
     size_t moe_ar_ipc_bytes() const { return moe_ar_ipc_bytes_; }
-    size_t xgpu_ipc_bytes() const { return xgpu_ipc_bytes_; }
     size_t aux_ipc_bytes() const { return aux_ipc_bytes_; }
     size_t tv_w8a16_ipc_bytes() const { return tv_w8a16_ipc_bytes_; }
     size_t markov_ipc_bytes() const { return markov_ipc_bytes_; }
@@ -641,39 +531,27 @@ public:
     using Launch4Fn = int (*)(const void*, const void*, const void*, const void*, void*);
     using PreshuffleMoeFn = int (*)(const void*, const void*, void*, const void*, const void*, void*, int, void*);
     using PackLmK128Fn = int (*)(const void*, void*, int, int, void*);
-    using DequantFp8B32Fn = int (*)(const void*, const void*, void*, int, int, void*);
 
     // 1. dsv41_fp8_block32
     Launch1Fn fp8_b32_linear = nullptr;
     Launch1Fn fp8_b32_wqb_rope = nullptr;
     Launch1Fn fp8_b32_attn_front_fused = nullptr;
-    Launch1Fn fp8_b32_attn_front_sa_m1 = nullptr;
-    Launch1Fn fp8_b32_shared_mlp = nullptr;
     Launch1Fn bf16_lm_head = nullptr;
     PackLmK128Fn bf16_lm_head_pack_k128n = nullptr;
-    DequantFp8B32Fn fp8_b32_dequant_bf16 = nullptr;
 
     // 2. dsv41_mxfp4_moe
     PreshuffleMoeFn moe_preshuffle_grouped = nullptr;
     Launch1Fn moe_grouped = nullptr;
-    Launch2Fn moe_fused_ar_mhc = nullptr;
     Launch3Fn moe_layer_tail_persistent = nullptr;
     Launch4Fn moe_cross_tail_next_front = nullptr;
 
     // 3. dsv41_sparse_attn
     Launch1Fn sparse_attn = nullptr;
 
-    // 4. dsv41_xgpu_o_mhc
-    Launch1Fn xgpu_inv_rope_wo_a_fp8 = nullptr;
-    Launch1Fn xgpu_wob_mhc_norm = nullptr;
-    Launch1Fn xgpu_ar_mhc = nullptr;
 
     // 5. dsv41_compress_index
-    Launch1Fn c1_compress = nullptr;
     Launch1Fn c1_compress_1launch = nullptr;
-    Launch1Fn c2_compress = nullptr;
     Launch1Fn c2_compress_1launch = nullptr;
-    Launch1Fn idx_qw = nullptr;
     Launch1Fn rad_idx_wqb_qw = nullptr;
     Launch1Fn rad_idx_logits = nullptr;
     Launch1Fn rad_idx_topk = nullptr;
@@ -703,8 +581,6 @@ public:
     using AqlProgLaunchAsyncFn = int (*)(int, int);
     using AqlWaitFn = int (*)();
     using AqlProgRunFn = int (*)(int, int, double*);
-    using AqlIsDoneFn = int (*)();
-    using AqlProgNumOpsFn = int (*)(int);
 
     AqlInitFn aql_init_fn = nullptr;
     AqlShutdownFn aql_shutdown_fn = nullptr;
@@ -715,8 +591,6 @@ public:
     AqlProgLaunchAsyncFn aql_prog_launch_async = nullptr;
     AqlWaitFn aql_wait = nullptr;
     AqlProgRunFn aql_prog_run = nullptr;
-    AqlIsDoneFn aql_is_done = nullptr;
-    AqlProgNumOpsFn aql_prog_num_ops = nullptr;
 
     /// Helper: compute optimal Split-KV parameters matching Furnace `dsv41_sparse_attn._choose_splits`.
     static void choose_sparse_attn_splits(
@@ -729,7 +603,6 @@ private:
     void* h_fp8_b32_ = nullptr;
     void* h_moe_ = nullptr;
     void* h_sparse_attn_ = nullptr;
-    void* h_xgpu_ = nullptr;
     void* h_compress_ = nullptr;
     void* h_tv_w8a16_ = nullptr;
     void* h_aux_ = nullptr;
@@ -738,11 +611,10 @@ private:
     bool aql_initialized_ = false;
 
     using SetGuardFn = int (*)(void*);
-    SetGuardFn guard_fns_[7] = {};
+    SetGuardFn guard_fns_[6] = {};
     int num_guard_fns_ = 0;
 
     size_t moe_ar_ipc_bytes_ = 0;
-    size_t xgpu_ipc_bytes_ = 0;
     size_t aux_ipc_bytes_ = 0;
     size_t tv_w8a16_ipc_bytes_ = 0;
     size_t markov_ipc_bytes_ = 0;

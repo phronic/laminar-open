@@ -10,11 +10,6 @@ namespace laminar::mimo::ops {
 /// MiMo-V2.6 + DFlash-5L model-specific GPU kernels (weight packing, sigmoid+bias MoE router,
 /// 5-layer DFlash context KV scatter/QKV/RoPE, auxiliary hidden capture, and MiMo IPC flag reset).
 
-// Exact MiMo MoE router top-K selection (sigmoid + e_score_correction_bias + normalized topk probs)
-void mimo_router_topk(
-    const float* logits_f32, const float* bias_f32,
-    int32_t* out_ids, float* out_tw,
-    int M, int E, int topk, hipStream_t stream);
 
 // 5-layer DFlash context KV scatter (K-RMSNorm + rotary_dim=64 RoPE + V * v_scale across 5 layers)
 void dflash_ctx_kv_scatter(

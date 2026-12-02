@@ -163,21 +163,6 @@ __global__ void pack_ocp_fp8_to_fnuz_b32_kernel(
     }
 }
 
-__global__ void dequant_ocp_fp8_b32_to_bf16_kernel(
-    const uint8_t* __restrict__ w_ocp,
-    const uint8_t* __restrict__ s_ue8m0,
-    uint16_t* __restrict__ out,
-    int N, int K) {
-    const int row = blockIdx.y * 8 + (threadIdx.x >> 5);
-    const int k_blk = blockIdx.x;
-    const int lane = threadIdx.x & 31;
-    if (row >= N) return;
-    const int col = k_blk * 32 + lane;
-    if (col >= K) return;
-    float sc = ue8m0_to_f32(s_ue8m0[static_cast<size_t>(row >> 5) * (K >> 5) + k_blk]);
-    float val = ocp_e4m3fn_to_f32(w_ocp[static_cast<size_t>(row) * K + col]) * sc;
-    out[static_cast<size_t>(row) * K + col] = f32_to_bf16(val);
-}
 
 using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
 using BF16x8 = uint16_t __attribute__((ext_vector_type(8)));
@@ -215,60 +200,6 @@ __global__ void dequant_fnuz_b32_pack_to_bf16_kernel(
     *reinterpret_cast<BF16x8*>(out + static_cast<size_t>(row) * K + col) = result;
 }
 
-__global__ void quantize_bf16_to_fnuz_b32_pack_kernel(
-    const uint16_t* __restrict__ w_bf16,
-    uint8_t* __restrict__ w_pack,
-    float* __restrict__ s_pack,
-    int N, int K, int K_pad) {
-    // One WG per (n32, k32) 32x32 block -> compute amax, write scale, quantize & scatter into packed layout!
-    const int n32 = blockIdx.x;
-    const int k32 = blockIdx.y;
-    const int tid = threadIdx.x;  // 0..255 (4 elements/thread across 32x32 = 1024)
-    const int ks_pad = K_pad >> 5;
-    const int n_k128 = K_pad >> 7;
-
-    float local_max = 0.0f;
-    float vals[4];
-    int rows[4], cols[4];
-    for (int i = 0; i < 4; ++i) {
-        int idx = tid * 4 + i;
-        int r = n32 * 32 + (idx >> 5);
-        int c = k32 * 32 + (idx & 31);
-        rows[i] = r;
-        cols[i] = c;
-        float v = (r < N && c < K) ? bf16_to_f32(w_bf16[static_cast<size_t>(r) * K + c]) : 0.0f;
-        vals[i] = v;
-        local_max = fmaxf(local_max, fabsf(v));
-    }
-    __shared__ float sm[4];
-    float wm = wave_max(local_max);
-    if ((tid & 63) == 0) sm[tid >> 6] = wm;
-    __syncthreads();
-    float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
-    float sc = fmaxf(amax, 1e-12f) / 224.0f;
-    float inv_sc = 1.0f / sc;
-    if (tid == 0) {
-        s_pack[static_cast<size_t>(n32) * ks_pad + k32] = sc;
-    }
-
-    int k128 = k32 >> 2;
-    int k64 = (k32 >> 1) & 1;
-    int k32_sub = k32 & 1;
-    for (int i = 0; i < 4; ++i) {
-        int r = rows[i];
-        int c = cols[i];
-        int n16 = r >> 4;
-        int n_in = r & 15;
-        int c_in = c & 31;
-        int kg = c_in >> 3;
-        int k8 = (c_in >> 2) & 1;
-        int k4 = c_in & 3;
-        size_t off = (static_cast<size_t>(n16) * n_k128 + k128) * 2048ULL
-                   + (((((k64 * 4 + kg) * 16 + n_in) * 2 + k32_sub) * 2 + k8) * 4 + k4);
-        uint8_t q = (r < N && c < K) ? f32_to_fnuz_byte(vals[i] * inv_sc) : 0u;
-        w_pack[off] = q;
-    }
-}
 
 __global__ void pack_bf16_mfma_kernel(
     const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int N, int K) {
@@ -564,45 +495,6 @@ __global__ void store_index_k_fp4_bf16_kernel(
     if (l16 == 0) {
         page_ptr[static_cast<size_t>(idx_page_size) * 64ULL + static_cast<size_t>(off) * 4ULL + g] = static_cast<uint8_t>(e2);
     }
-}
-
-__global__ void fake_quant_fp4_ue8m0_inplace_kernel(uint16_t* __restrict__ x, int n_groups) {
-    const int g = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (g >= n_groups) return;
-    const int l32 = threadIdx.x & 31;
-    uint16_t* p = x + static_cast<size_t>(g) * 32ULL;
-    float v = bf16_to_f32(p[l32]);
-    float lm = fabsf(v);
-    lm = fmaxf(lm, __shfl_xor(lm, 16, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 8, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 4, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 2, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 1, 64));
-    int32_t e = max(1, min(254, ceil_ue8m0_exp(fmaxf(lm, 6.0f * ldexpf(1.0f, -126)) * (1.0f / 6.0f))));
-    float sc = __uint_as_float(static_cast<uint32_t>(e) << 23);
-    p[l32] = f32_to_bf16(round_fp4_e2m1_val(v / sc) * sc);
-}
-
-__global__ void fake_quant_fp8_b32_bf16_kernel(
-    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int n_groups) {
-    const int g = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (g >= n_groups) return;
-    const int l32 = threadIdx.x & 31;
-    const uint16_t* sp = src + static_cast<size_t>(g) * 32ULL;
-    uint16_t* dp = dst + static_cast<size_t>(g) * 32ULL;
-    float v = bf16_to_f32(sp[l32]);
-    float lm = fabsf(v);
-    lm = fmaxf(lm, __shfl_xor(lm, 16, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 8, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 4, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 2, 64));
-    lm = fmaxf(lm, __shfl_xor(lm, 1, 64));
-    int32_t e = max(1, min(254, ceil_ue8m0_exp(fmaxf(lm, 448.0f * ldexpf(1.0f, -126)) * (1.0f / 448.0f))));
-    float sc = __uint_as_float(static_cast<uint32_t>(e) << 23);
-    float scaled = fminf(fmaxf(v / (2.0f * sc), -224.0f), 224.0f);
-    uint8_t q = f32_to_fnuz_byte(scaled);
-    float dq = ocp_e4m3fn_to_f32(q) * sc;
-    dp[l32] = f32_to_bf16(dq);
 }
 
 __global__ void mhc_scale_mixes_by_rsqrt_kernel(
@@ -1272,48 +1164,6 @@ __global__ void build_dspark_draft_swa_indices_i32_kernel(
     }
 }
 
-__global__ void dspark_greedy_verify_bridge_kernel(
-    const int32_t* __restrict__ verify_ids,
-    const int32_t* __restrict__ verify_pos,
-    const int32_t* __restrict__ verify_loc,
-    const int32_t* __restrict__ verify_req,
-    const int64_t* __restrict__ target_argmax,
-    int32_t* __restrict__ commit_loc_out,
-    int32_t* __restrict__ draft_ids_out,
-    int32_t* __restrict__ draft_pos_out,
-    int32_t* __restrict__ draft_loc_out,
-    int32_t* __restrict__ draft_req_slots_out,
-    int32_t* __restrict__ draft_anchor_pos_out,
-    int64_t* __restrict__ markov_anchors_out,
-    int B, int W, int draft_block, int noise_tok, int draft_tmp_base) {
-    const int b = threadIdx.x;
-    if (b >= B) return;
-    const int base = b * W;
-    int acc = W;
-    for (int j = 0; j < W - 1; ++j) {
-        if (static_cast<int32_t>(target_argmax[base + j]) != verify_ids[base + j + 1]) {
-            acc = j + 1;
-            break;
-        }
-    }
-    // Mask rejected slots to -1 so dsv41_dspark_commit_kv_3stage skips storing them into draft KV!
-    for (int j = 0; j < W; ++j) {
-        commit_loc_out[base + j] = (j < acc) ? verify_loc[base + j] : -1;
-    }
-    const int64_t anchor_tok = target_argmax[base + acc - 1];
-    const int32_t anchor_pos = verify_pos[base] + acc - 1;
-    const int32_t rslot = verify_req[base];
-    draft_req_slots_out[b] = rslot;
-    draft_anchor_pos_out[b] = anchor_pos;
-    markov_anchors_out[b] = anchor_tok;
-    const int dbase = b * draft_block;
-    for (int j = 0; j < draft_block; ++j) {
-        draft_ids_out[dbase + j] = (j == 0) ? static_cast<int32_t>(anchor_tok) : noise_tok;
-        draft_pos_out[dbase + j] = anchor_pos + 1 + j;
-        draft_loc_out[dbase + j] = draft_tmp_base + dbase + j;
-    }
-}
-
 __global__ void residual_add_bf16_kernel(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
     const int i8 = blockIdx.x * blockDim.x + threadIdx.x;
     const int n8 = n >> 3;
@@ -1333,10 +1183,6 @@ __global__ void fp32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __r
     if (i < n) dst[i] = f32_to_bf16(src[i]);
 }
 
-__global__ void bf16_to_fp32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = bf16_to_f32(src[i]);
-}
 
 __global__ void embed_lookup_shard_bf16_kernel(
     const int32_t* __restrict__ ids, const uint16_t* __restrict__ w_shard,
@@ -1374,36 +1220,6 @@ __global__ void p2p_allreduce_bf16_tp4_kernel(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         for (int i = n8 << 3; i < n; ++i) {
             out[i] = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]) + bf16_to_f32(p2[i]) + bf16_to_f32(p3[i]));
-        }
-    }
-}
-
-__global__ void p2p_allreduce_rs_push_bf16_tp4_kernel(
-    const uint16_t* __restrict__ p0, const uint16_t* __restrict__ p1,
-    const uint16_t* __restrict__ p2, const uint16_t* __restrict__ p3,
-    uint16_t* __restrict__ o0, uint16_t* __restrict__ o1,
-    uint16_t* __restrict__ o2, uint16_t* __restrict__ o3,
-    int slice_elems) {
-    const int n8 = slice_elems >> 3;
-    for (int i8 = blockIdx.x * blockDim.x + threadIdx.x; i8 < n8; i8 += gridDim.x * blockDim.x) {
-        const BF16x8 a = reinterpret_cast<const BF16x8*>(p0)[i8];
-        const BF16x8 b = reinterpret_cast<const BF16x8*>(p1)[i8];
-        const BF16x8 c = reinterpret_cast<const BF16x8*>(p2)[i8];
-        const BF16x8 d = reinterpret_cast<const BF16x8*>(p3)[i8];
-        BF16x8 y;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            y[k] = f32_to_bf16(bf16_to_f32(a[k]) + bf16_to_f32(b[k]) + bf16_to_f32(c[k]) + bf16_to_f32(d[k]));
-        }
-        reinterpret_cast<BF16x8*>(o0)[i8] = y;
-        reinterpret_cast<BF16x8*>(o1)[i8] = y;
-        reinterpret_cast<BF16x8*>(o2)[i8] = y;
-        reinterpret_cast<BF16x8*>(o3)[i8] = y;
-    }
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        for (int i = n8 << 3; i < slice_elems; ++i) {
-            uint16_t v = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]) + bf16_to_f32(p2[i]) + bf16_to_f32(p3[i]));
-            o0[i] = v; o1[i] = v; o2[i] = v; o3[i] = v;
         }
     }
 }
@@ -1530,10 +1346,6 @@ __global__ void copy_strided_rows_bf16_kernel(
     for (int i = threadIdx.x; i < width; i += blockDim.x) dp[i] = sp[i];
 }
 
-__global__ void scale_bf16_to_bf16_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, float sc, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * sc);
-}
 
 __global__ void dspark_cat3_copy_bf16_kernel(
     const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int slot_idx, int M, int H) {
@@ -1549,20 +1361,6 @@ __global__ void fill_i32_kernel(int32_t* __restrict__ dst, int32_t val, int n) {
     if (i < n) dst[i] = val;
 }
 
-__global__ void build_prefill_c2_pos_slots_kernel(
-    const int32_t* __restrict__ positions, const int32_t* __restrict__ raw_slots,
-    const int32_t* __restrict__ valid_mask, int32_t* __restrict__ out_pos_c2,
-    int32_t* __restrict__ out_c2_slots, int M) {
-    int m = blockIdx.x * blockDim.x + threadIdx.x;
-    if (m >= M) return;
-    if (valid_mask[m]) {
-        out_pos_c2[m] = max(0, positions[m] - 1);
-        out_c2_slots[m] = raw_slots[m];
-    } else {
-        out_pos_c2[m] = 0;
-        out_c2_slots[m] = -1;
-    }
-}
 
 __global__ void build_prefill_comp_indices_short_kernel(
     const int32_t* __restrict__ req_slots, const int32_t* __restrict__ positions,
@@ -1601,12 +1399,6 @@ void pack_ocp_wo_a_to_fnuz_b32(
     pack_ocp_fp8_to_fnuz_b32(w_ocp, s_ue8m0, w_pack_out, s_pack_out, 2048, 4096, 4096, stream);
 }
 
-void dequant_ocp_fp8_b32_to_bf16(
-    const uint8_t* w_ocp, const uint8_t* s_ue8m0, uint16_t* out_bf16, int N, int K, hipStream_t stream) {
-    hipLaunchKernelGGL(
-        dequant_ocp_fp8_b32_to_bf16_kernel, dim3(K / 32, (N + 7) / 8), dim3(256), 0, stream,
-        w_ocp, s_ue8m0, out_bf16, N, K);
-}
 
 void dequant_fnuz_b32_pack_to_bf16(
     const uint8_t* w_pack, const float* s_pack, uint16_t* out_bf16,
@@ -1615,13 +1407,6 @@ void dequant_fnuz_b32_pack_to_bf16(
                        dim3(256), 0, stream, w_pack, s_pack, out_bf16, N, K, K_pad);
 }
 
-void quantize_bf16_to_fnuz_b32_pack(
-    const uint16_t* w_bf16, uint8_t* w_pack_out, float* s_pack_out,
-    int N, int K, int K_pad, hipStream_t stream) {
-    hipLaunchKernelGGL(
-        quantize_bf16_to_fnuz_b32_pack_kernel, dim3(N / 32, K_pad / 32), dim3(256), 0, stream,
-        w_bf16, w_pack_out, s_pack_out, N, K, K_pad);
-}
 
 void pack_bf16_mfma(const uint16_t* w_bf16, uint16_t* w_pack_out, int N, int K, hipStream_t stream) {
     hipLaunchKernelGGL(pack_bf16_mfma_kernel, dim3(N / 16, K / 64), dim3(256), 0, stream, w_bf16, w_pack_out, N, K);
@@ -1675,12 +1460,6 @@ void store_index_k_fp4_bf16(
         k_bf16, slots, index_k_cache, M, idx_page_size, idx_page_stride);
 }
 
-void fake_quant_fp4_ue8m0_inplace_bf16(uint16_t* x, int total_elems, hipStream_t stream) {
-    int n_groups = total_elems / 32;
-    if (n_groups <= 0) return;
-    hipLaunchKernelGGL(
-        fake_quant_fp4_ue8m0_inplace_kernel, dim3((n_groups + 3) / 4), dim3(128), 0, stream, x, n_groups);
-}
 
 void mhc_scale_mixes_by_rsqrt(
     const uint16_t* x_hc, float* mixes_raw, int M, int hc_dim, float norm_eps, hipStream_t stream) {
@@ -1883,22 +1662,6 @@ void build_dspark_draft_swa_indices_i32(
                        B, block_size, K1, window_size, req_stride);
 }
 
-void dspark_greedy_verify_bridge(
-    const int32_t* verify_ids, const int32_t* verify_pos, const int32_t* verify_loc,
-    const int32_t* verify_req, const int64_t* target_argmax,
-    int32_t* commit_loc_out, int32_t* draft_ids_out, int32_t* draft_pos_out,
-    int32_t* draft_loc_out, int32_t* draft_req_slots_out,
-    int32_t* draft_anchor_pos_out, int64_t* markov_anchors_out,
-    int B, int W, int draft_block, int noise_tok, int draft_tmp_base,
-    hipStream_t stream) {
-    if (B <= 0) return;
-    hipLaunchKernelGGL(
-        dspark_greedy_verify_bridge_kernel, dim3(1), dim3(64), 0, stream,
-        verify_ids, verify_pos, verify_loc, verify_req, target_argmax,
-        commit_loc_out, draft_ids_out, draft_pos_out, draft_loc_out,
-        draft_req_slots_out, draft_anchor_pos_out, markov_anchors_out,
-        B, W, draft_block, noise_tok, draft_tmp_base);
-}
 
 void residual_add_bf16(uint16_t* dst, const uint16_t* src, int n, hipStream_t stream) {
     if (n <= 0) return;
@@ -1911,10 +1674,6 @@ void fp32_to_bf16(const float* src, uint16_t* dst, int n, hipStream_t stream) {
     hipLaunchKernelGGL(fp32_to_bf16_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, src, dst, n);
 }
 
-void bf16_to_fp32(const uint16_t* src, float* dst, int n, hipStream_t stream) {
-    if (n <= 0) return;
-    hipLaunchKernelGGL(bf16_to_fp32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, src, dst, n);
-}
 
 void embed_lookup_shard_bf16(
     const int32_t* ids, const uint16_t* w_shard, uint16_t* out,
@@ -1934,20 +1693,6 @@ void p2p_allreduce_bf16_tp4(
         peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], out_local, total_elems);
 }
 
-void p2p_allreduce_rs_push_bf16_tp4(
-    uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4], int rank, int total_elems, hipStream_t stream) {
-    if (total_elems <= 0) return;
-    const int slice0 = (total_elems / 4) & ~7;
-    const int off = rank * slice0;
-    const int len = (rank == 3) ? (total_elems - 3 * slice0) : slice0;
-    if (len <= 0) return;
-    const int work = (len + 7) >> 3;
-    const int blocks = (work + 255) / 256;
-    hipLaunchKernelGGL(
-        p2p_allreduce_rs_push_bf16_tp4_kernel, dim3(blocks < 608 ? blocks : 608), dim3(256), 0, stream,
-        in_ptrs[0] + off, in_ptrs[1] + off, in_ptrs[2] + off, in_ptrs[3] + off,
-        out_ptrs[0] + off, out_ptrs[1] + off, out_ptrs[2] + off, out_ptrs[3] + off, len);
-}
 
 void xgmi_allreduce_bf16_tp4_prefill(
     uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
@@ -1986,11 +1731,6 @@ void copy_strided_rows_bf16(
         src, src_stride, dst, dst_stride, rows, width);
 }
 
-void scale_bf16_to_bf16(
-    const uint16_t* src, uint16_t* dst, float scale, int n, hipStream_t stream) {
-    if (n <= 0) return;
-    hipLaunchKernelGGL(scale_bf16_to_bf16_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, src, dst, scale, n);
-}
 
 void dspark_cat3_copy_bf16(
     const uint16_t* src_row_mean, uint16_t* dst_3x, int slot_idx, int M, int H, hipStream_t stream) {
@@ -2003,14 +1743,6 @@ void fill_i32(int32_t* dst, int32_t val, int n, hipStream_t stream) {
     hipLaunchKernelGGL(fill_i32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, dst, val, n);
 }
 
-void build_prefill_c2_pos_slots(
-    const int32_t* positions, const int32_t* raw_slots, const int32_t* valid_mask,
-    int32_t* out_pos_c2, int32_t* out_c2_slots, int M, hipStream_t stream) {
-    if (M <= 0) return;
-    hipLaunchKernelGGL(
-        build_prefill_c2_pos_slots_kernel, dim3((M + 255) / 256), dim3(256), 0, stream,
-        positions, raw_slots, valid_mask, out_pos_c2, out_c2_slots, M);
-}
 
 void build_prefill_comp_indices_short(
     const int32_t* req_slots, const int32_t* positions, const int32_t* req_to_token,
@@ -2021,10 +1753,5 @@ void build_prefill_comp_indices_short(
         req_slots, positions, req_to_token, out_indices, M, topk, ratio, req_stride);
 }
 
-void fake_quant_fp8_b32_bf16(const uint16_t* src, uint16_t* dst, int total_elems, hipStream_t stream) {
-    int ng = total_elems / 32;
-    if (ng <= 0) return;
-    hipLaunchKernelGGL(fake_quant_fp8_b32_bf16_kernel, dim3((ng + 3) / 4), dim3(128), 0, stream, src, dst, ng);
-}
 
 }  // namespace laminar::dsv41::ops

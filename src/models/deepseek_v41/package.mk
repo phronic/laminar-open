@@ -4,7 +4,7 @@
 # Builds:
 #   - $(MDIR)/liblaminar_model_deepseek_v41.so      (standalone dynamic plugin implementing ModelPackage ABI v1)
 #   - $(MDIR)/deepseek_v41.manifest.json            (lazy architecture manifest)
-#   - $(KDIR)/deepseek_v41/libdsv41_*.so            (8 optimized Furnace CDNA3/gfx942 HIP megakernel libraries)
+#   - $(KDIR)/deepseek_v41/libdsv41_*.so/.elf       (7 Furnace CDNA3/gfx942 HIP megakernel libraries + AQL switch)
 
 DSV41_DIR      := src/models/deepseek_v41
 DSV41_KSRC     := $(DSV41_DIR)/kernels
@@ -27,7 +27,7 @@ DSV41_MANIFEST := $(MDIR)/deepseek_v41.manifest.json
 DSV41_HIPFLAGS := -O3 -shared -fPIC -std=c++17 --offload-arch=$(ARCH) \
                   -D__HIP_PLATFORM_AMD__=1 -DUSE_ROCM=1 -DHIP_ENABLE_WARP_SYNC_BUILTINS=1 -fno-gpu-rdc
 
-DSV41_ATTN_KERNELS := aux_fused compress_index markov_draft sparse_attn tv_w8a16 xgpu_o_mhc
+DSV41_ATTN_KERNELS := aux_fused compress_index markov_draft sparse_attn tv_w8a16
 DSV41_MOE_KERNELS  := fp8_block32 mxfp4_moe
 DSV41_TP8_KERNELS  := aux_fused markov_draft tv_w8a16 fp8_block32
 DSV41_AQL_ELFS     := aux_fused compress_index fp8_block32 mxfp4_moe sparse_attn tv_w8a16 markov_draft aql_switch
@@ -81,9 +81,6 @@ $(DSV41_KOUT)/libdsv41_sparse_attn.so: $(DSV41_KSRC)/attention/dsv41_sparse_attn
 	$(HIPCC) $(DSV41_HIPFLAGS) -I$(DSV41_KSRC)/attention $< -o $@
 
 $(DSV41_KOUT)/libdsv41_tv_w8a16.so: $(DSV41_KSRC)/attention/dsv41_tv_w8a16.hip $(DSV41_HDR_DEPS) | $(DSV41_KOUT)
-	$(HIPCC) $(DSV41_HIPFLAGS) -I$(DSV41_KSRC)/attention $< -o $@
-
-$(DSV41_KOUT)/libdsv41_xgpu_o_mhc.so: $(DSV41_KSRC)/attention/dsv41_xgpu_o_mhc.hip $(DSV41_HDR_DEPS) | $(DSV41_KOUT)
 	$(HIPCC) $(DSV41_HIPFLAGS) -I$(DSV41_KSRC)/attention $< -o $@
 
 # Furnace DeepSeek-V4.1 moe-dir HIP megakernels (TP4)

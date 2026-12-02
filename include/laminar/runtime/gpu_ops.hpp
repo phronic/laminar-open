@@ -102,10 +102,6 @@ void build_rope_cache_bf16(
 // 1. E4M3FN -> E4M3FNUZ + scale
 void convert_e4m3fn_to_fnuz(const uint8_t* src, uint8_t* dst, size_t n, hipStream_t stream);
 void scale_f32(const float* src, float* dst, float mult, size_t n, hipStream_t stream);
-// 2. Dequant block-128 FP8 E4M3FNUZ [N, K] + scale [ceil(N/128), ceil(K/128)] -> BF16 [N, K]
-void dequant_fp8_blk128_to_bf16(
-    const uint8_t* w_fnuz, const float* s_2x, uint16_t* out_bf16,
-    int N, int K, hipStream_t stream);
 void quant_per_token_fp8_fnuz(
     const uint16_t* x_bf16, uint8_t* x_fp8, float* scale_f32,
     int M, int K, hipStream_t stream);
@@ -125,13 +121,6 @@ void silu_mul_to_fp8_fnuz(
 void requant_fp8_blk128_to_per_row(
     const uint8_t* w_blk, const float* s_blk, uint8_t* w_row, float* s_row,
     int N, int K, hipStream_t stream);
-// 14. Fast GPU-side greedy verify chain walk for batched DFlash (B requests x 8 slots)
-void batch_greedy_verify_advance_gpu(
-    const int64_t* pred_ids, const int32_t* draft_cands, const uint8_t* has_draft,
-    const int32_t* old_prefs, const int32_t* kv_slot_table, int slot_stride,
-    int32_t* out_acc_lens, int32_t* out_tokens, int32_t* out_bonus,
-    int32_t* out_new_prefs, int64_t* out_ctx_pos, int64_t* out_ctx_loc,
-    int B, hipStream_t stream);
 // 15. Fast GPU KV gather from fragmented paged slots into contiguous [total_kv, nkv, D] buffer
 //     (lets FMHA v3 ASM & banded SWA-128 MFMA run at full 52K+ tok/s even after Radix LRU eviction!)
 void gather_kv_contiguous_bf16(
@@ -262,39 +251,6 @@ void batch_build_verify_inputs_gpu(
     hipStream_t stream,
     int32_t* out_valid_rows = nullptr,  // optional [1] int32 active compacted row count M_active
     int64_t pad_token_id = 0);          // safe token ID for inactive padded rows
-// head_mode: 1 = greedy (if M_pad<=64 reads pre-reduced pred_ids_i64; else xGMI reduces shard_argmax_vals/ids),
-//            2 = stochastic (xGMI reduces shard top-64 + exact LSE + dtok_logit, runs Philox4x32 rejection sampling).
-void tp4_verify_reject_advance_gpu(
-    uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
-    uint32_t* ctl,                   // [64]: ctl[0]=epoch (init 1), ctl[1]=done_cnt
-    int rank,
-    int B_pad,
-    int block_size,                  // dynamic W in [2..8]
-    int head_mode,                   // 1=greedy, 2=stochastic
-    const int32_t* active_b_ptr,     // [1]
-    const int64_t* pred_ids_i64,     // [M_pad] (used when head_mode==1 && M_pad<=64)
-    const float* argmax_vals,        // [M_pad] (used when head_mode==1 && M_pad>64)
-    const int32_t* argmax_ids,       // [M_pad] (used when head_mode==1 && M_pad>64)
-    const float* stoch_top_vals,     // [M_pad * 64] (used when head_mode==2)
-    const int32_t* stoch_top_ids,    // [M_pad * 64] (used when head_mode==2)
-    const float* stoch_stats,        // [M_pad * 4]  (used when head_mode==2)
-    const int32_t* req_to_token,     // [64, max_pos_stride]
-    int max_pos_stride,
-    int32_t* prefix_lens,            // [64] in/out
-    int32_t* cand_tokens,            // [64, 8] in/out (cand_tokens[b*8+0] updated to bonus!)
-    GpuSamplingParam* sp,            // [64] in/out (rng_ctr incremented)
-    int64_t* out_ctx_pos,            // [B_pad * W] (written to dyn_pos for materialize_dflash_ctx_kv)
-    int64_t* out_ctx_loc,            // [B_pad * W] (written to dyn_loc; -1 for unaccepted!)
-    int64_t* out_df_pos,             // [B_pad * W]
-    int64_t* out_df_loc,             // [B_pad * W]
-    int32_t* out_df_loc_i32,         // [B_pad * W]
-    int32_t* out_df_sel_idx,         // [B_pad * (W-1)]
-    const int32_t* step_idx_ptr,     // [1] burst step index 0..MAX_BURST-1 (rank 0 output ring)
-    int32_t* out_ring_acc_lens,      // [MAX_BURST * 64] (non-null on rank 0)
-    int32_t* out_ring_tokens,        // [MAX_BURST * 64 * 8] (non-null on rank 0)
-    hipStream_t stream,
-    const int32_t* dyn_q_offsets = nullptr);  // optional [B_pad+1] ragged verify row offsets for Elastic-W
-
 // Generalized TP4/TP8 Zero-CPU Verify + Greedy/Stochastic Philox4x32 Rejection Sampling + Advance
 void tp_verify_reject_advance_gpu(
     uint8_t* const* ipc_ptrs,        // [tp] peer IPC buffers (tp = 4 or 8)
@@ -343,24 +299,6 @@ void batch_build_draft_inputs_gpu(
     int32_t* dyn_q_offsets,          // [B_pad + 1]
     hipStream_t stream,
     int draft_sliding_window = 1024);  // nonpositive keeps the entire prefix
-
-// Cross-GPU TP4 Post-Draft argmax merge + update cand_tokens[b, 1..W-1] + advance burst step counter.
-void tp4_draft_post_advance_gpu(
-    uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
-    uint32_t* ctl,                   // [64]: ctl[0]=epoch (init 1), ctl[1]=done_cnt
-    int rank,
-    int B_pad,
-    int block_size,                  // dynamic W in [2..8]
-    bool use_pre_reduced_i64,        // true when B_pad*(W-1) <= 96 (uses draft_next_i64), false -> xGMI merge argmax_vals/ids
-    const int32_t* active_b_ptr,     // [1]
-    const int64_t* draft_next_i64,   // [B_pad * (W-1)]
-    const float* argmax_vals,        // [B_pad * W]
-    const int32_t* argmax_ids,       // [B_pad * W]
-    int32_t* cand_tokens,            // [64, 8] in/out (updates slots 1..W-1!)
-    GpuSamplingParam* sp,            // [64] in/out (sets has_draft bit)
-    int32_t* step_idx_ptr,           // [1] incremented on all ranks (or rank 0)
-    int32_t* out_final_drafts,       // [64 * 7] (non-null on rank 0)
-    hipStream_t stream);
 
 // Generalized TP4/TP8 Post-Draft argmax merge + update cand_tokens[b, 1..W-1] + advance burst step counter.
 void tp_draft_post_advance_gpu(
@@ -470,8 +408,6 @@ void rvq_encode_step(
 // Multi-GPU (TP4 or TP8) P2P BF16 All-Reduce (sums tp_size rank buffers on GPU0 and broadcasts back via xGMI P2P!)
 void tp_p2p_allreduce_bf16(
     uint16_t* const* ptrs, int tp_size, uint16_t* scratch_g0, size_t num_elems, const hipStream_t* streams);
-void tp4_p2p_allreduce_bf16(
-    uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]);
 
 // P2P xGMI KV head gather/scatter for seamless TP <-> DP hot-switching (runs on owning GPU!)
 // Generalized Gather: copies [count] slots from `num_peers` (4 or 8) TP KV slabs [kv_cap, nkv_per_peer, D]
@@ -481,20 +417,12 @@ void gather_kv_tp_to_dp_bf16(
     const uint16_t* const* src_peers, int num_peers, uint16_t* dst_dp,
     const int32_t* slots, int count, int nkv_per_peer, int head_dim, hipStream_t stream,
     const int32_t* src_slots = nullptr, bool src_is_fp8 = false);
-void gather_kv_tp4_to_dp4_bf16(
-    const uint16_t* const src_peers[4], uint16_t* dst_dp4,
-    const int32_t* slots, int count, int nkv_tp4, int head_dim, hipStream_t stream,
-    const int32_t* src_slots = nullptr, bool src_is_fp8 = false);
 // Generalized Scatter: copies head slice `src_slice_idx` (0..num_slices-1) from owner's DP KV slab
 // [kv_cap, num_slices*nkv_dst, D] into local TP slab [kv_cap, nkv_dst, D].
 // (For TP8 Full-Attn, pass num_slices=4, src_slice_idx=rank/2; for TP8 SWA/DFlash, pass num_slices=8, src_slice_idx=rank.)
 void scatter_kv_dp_to_tp_bf16(
     const uint16_t* src_dp, uint16_t* dst_tp,
     const int32_t* slots, int count, int num_slices, int src_slice_idx, int nkv_dst, int head_dim, hipStream_t stream,
-    const int32_t* dst_slots = nullptr, bool dst_is_fp8 = false);
-void scatter_kv_dp4_to_tp4_bf16(
-    const uint16_t* src_dp4, uint16_t* dst_tp4,
-    const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream,
     const int32_t* dst_slots = nullptr, bool dst_is_fp8 = false);
 //   - `decode_gate_set`: Express stream sets *flag=1 at step entry, 0 at exit (<0.5 us).
 //   - `bulk_phase_gate_wait`: SpatialBulk stream waits ONLY before BW/xGMI-heavy phases (MoE/AR)

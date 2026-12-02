@@ -523,7 +523,6 @@ private:
         uint16_t* bulk_qkv = nullptr;        // [MAX_PREFILL_CHUNK, n_qkv_swa_tp]
         uint16_t* bulk_o_tmp = nullptr;      // [MAX_PREFILL_CHUNK, 4096]
         uint16_t* bulk_dense_gu_tmp = nullptr;  // [MAX_MOE_V17_ROWS, 2*dense_inter_tp]
-        uint16_t* bulk_dense_act_tmp = nullptr; // [MAX_MOE_V17_ROWS, dense_inter_tp]
         // Batched DFlash & Piggyback buffers (supports up to bs=64x8=512 + piggyback up to 1024 total tokens!)
         int32_t* batch_df_sel_idx = nullptr;   // [512]
         int64_t* batch_df_next = nullptr;      // [512]
@@ -583,7 +582,6 @@ private:
         uint16_t* dp_attn_out = nullptr;       // [512, 64 * 128] BF16
         uint16_t* dp_o_out = nullptr;          // [512, 4096] BF16
         uint16_t* dp_dense_gu = nullptr;       // [512, 32768] BF16
-        uint16_t* dp_dense_act = nullptr;      // [512, 16384] BF16
         uint8_t* dp_x_fp8 = nullptr;           // [512, 16384] FP8 dynamic quant scratch (handles K up to 16384!)
         float* dp_x_fp8_s = nullptr;           // [512]
         float* dp_va_part_o = nullptr;         // [608 * 16 * 64 * 128] FP32 (608 splits x 64 heads!)

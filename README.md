@@ -18,27 +18,49 @@
 
 ## Headline Performance (Measured on 4x AMD Instinct MI325X)
 
+> **Benchmark Provenance:** All numbers below and in head-to-head comparisons are measured on **realistic multi-file source-code, technical prose, and ShareGPT/coding workloads** with distinct per-request prompts and cold prefix caches (`POST /flush_cache` / `--disable-prefix-cache`), never synthetic repeated-token loops. Speculative decode benchmarks report true wall-clock step latency, effective TPOT, aggregate throughput, and **per-request SSE inter-event gap percentiles (`p50 / p95 / p99 / max`)** under mixed sequence lengths and concurrent prefill shocks.
+
 ### MiMo-V2.6-Flash (FP8 / MXFP4 MoE + 5-Layer DFlash Speculative Decoding)
 
 | Workload | Execution Mode | Step Latency | Effective TPOT | Aggregate Throughput |
 | :--- | :--- | ---: | ---: | ---: |
-| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16-3.92 ms/step** | **0.52-0.63 ms/tok** | **1,575-1,910 tok/s** |
+| Solo `B=1` | Zero-CPU 4-GPU HSA/AQL Packet Switch | **3.16–3.92 ms/step** | **0.52–0.63 ms/tok** | **1,575–1,910 tok/s** |
 | Batched `B=4` | TP4 Persistent Megakernel (`W=4` Pareto) | **5.61 ms/step** | **2.01 ms/tok** | **1,995 tok/s** |
 | Batched `B=8` | TP4 Persistent Megakernel | **8.91 ms/step** | **2.97 ms/tok** | **2,696 tok/s** |
 | Batched `B=16` | TP4 Persistent Megakernel | **11.22 ms/step** | **3.79 ms/tok** | **4,220 tok/s** |
 | High-batch `B=256` | Live Hot-Switched DP4+EP4 Mega-Graph | **28.37 ms/step** | **11.36 ms/tok** | **22,532 tok/s** |
+| Cold Prefill (`8K`) | FMHA v3 ASM + V17 MXFP4 MoE + AID AR | — | — | **54.9–55.3K tok/s** |
 
-*Mixed Fast + Penalty `B=96`: **4,558 tok/s** (96/96, 0 stalls) via Anti-Poisoning Partitioning + DP4+EP4. Auto-sized KV pool: ~2.13M tokens on 4x MI325X / ~2.54M tokens on 8x MI325X (up to 512 concurrent sequences on TP8/DP8+EP8).*
+*Mixed Fast + Penalty `B=96`: **4,558 tok/s** (96/96, 0 stalls) via Anti-Poisoning Partitioning + DP4+EP4. 18K Mode 2 concurrent prefill caps max decode ITL at **15.2 ms** (4.1x lower than baseline). Auto-sized KV pool: ~2.13M tokens on 4x MI325X / ~2.54M tokens on 8x MI325X (up to 512 concurrent sequences on TP8/DP8+EP8).*
 
 ### DeepSeek-V4.1-Flash (40L Sparse Attn + MXFP4 MoE + Engram + 3-Stage DSpark)
 
 | Workload | Execution Mode | Step Latency | Effective TPOT | Aggregate Throughput |
 | :--- | :--- | ---: | ---: | ---: |
-| Solo `B=1` (`<=512` ctx, code / prose) | Zero-Graph 4-GPU HSA/AQL Multi-Step Burst | **4.62-4.64 ms/step** | **0.89-1.87 ms/tok** | **536-1,122 tok/s** |
+| Solo `B=1` (`<=512` ctx, code / prose) | Zero-Graph 4-GPU HSA/AQL Multi-Step Burst | **4.62–4.64 ms/step** | **0.89–1.87 ms/tok** | **536–1,122 tok/s** |
 | Solo `B=1` (1K code/long) | Zero-Graph 4-GPU HSA/AQL Multi-Step Burst | **4.86 ms/step** | **1.56 ms/tok** | **640 tok/s** |
-| Batched `B=4` (prose / code) | Zero-Graph 4-GPU HSA/AQL + Shadow Streaming | **7.18-7.59 ms/step** | **1.41-2.47 ms/tok** | **1,620-2,828 tok/s** |
-| Batched `B=8` (prose / code) | Zero-Graph 4-GPU HSA/AQL + Shadow Streaming | **10.46-10.50 ms/step** | **1.92-3.65 ms/tok** | **2,189-4,172 tok/s** |
-| Cold Prefill (`3.5K-7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | **244-502 ms/req** | - | **14.8K tok/s** (~66K tok/s MoE) |
+| Batched `B=4` (prose / code) | Zero-Graph 4-GPU HSA/AQL + Shadow Streaming | **7.18–7.59 ms/step** | **1.41–2.47 ms/tok** | **1,620–2,828 tok/s** |
+| Batched `B=8` (prose / code) | Zero-Graph 4-GPU HSA/AQL + Shadow Streaming | **10.46–10.50 ms/step** | **1.92–3.65 ms/tok** | **2,189–4,172 tok/s** |
+| Cold Prefill (`3.5K–7K`) | Single-Sweep BM=64 MXFP4 MoE + 1-Launch xGMI AR | **244–502 ms/req** | — | **14.8K tok/s** (~66K tok/s MoE) |
+
+### Mixed-Batch Sequence-Length Smoothness & Stuttering Under Load (4x MI325X)
+
+Real production batches almost never share identical context lengths, and long prompts arrive mid-stream while users are decoding. Below are live cold-cache measurements on **DeepSeek-V4.1 zero-graph AQL** using distinct multi-file C++20 prompts (`128` to `8,212` tokens, `512` output tokens, `--spec-burst-steps 4`, `--prefill-chunk-size 4096`) alongside **MiMo-V2.6** mixed-load bounds:
+
+| Scenario (Cold Cache, Realistic Multi-File Code Prompts) | Step Latency | Effective TPOT | Steady Agg. Throughput | SSE Gap `p50` | SSE Gap `p95` | SSE Gap `p99` | SSE Gap `max` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **DeepSeek-V4.1** Homogeneous `B=4` (`~532` tok each) | 8.63 ms | 2.40 ms | **1,666 tok/s** | 16.92 ms | 33.13 ms | 33.77 ms | **33.88 ms** |
+| **DeepSeek-V4.1** Mixed-Length `B=4` (`147 / 1K / 4K / 8K`, 56x skew) | 8.53 ms | 2.66 ms | **1,505 tok/s** (90.3%) | 17.26 ms | 26.54 ms | 34.83 ms | **35.31 ms** |
+| **DeepSeek-V4.1** Homogeneous `B=8` (`~532` tok each) | 12.16 ms | 3.75 ms | **2,131 tok/s** | 24.51 ms | 25.38 ms | 49.23 ms | **49.48 ms** |
+| **DeepSeek-V4.1** Mixed-Length `B=8` (`147..8,212` tok, 8 distinct lengths) | 12.62 ms | 3.96 ms | **2,020 tok/s** (94.8%) | 25.23 ms | 50.49 ms | 51.01 ms | **52.28 ms** |
+| **DeepSeek-V4.1** `B=4` Active Decoders Hit by Cold `4K` + `8K` Prefill Shocks | 14L slice | — | 4K TTFT `364 ms` / 8K `715 ms` | 16.72 ms | 107.08 ms | 116.56 ms | **147.24 ms** (`0` >150 ms) |
+| **DeepSeek-V4.1** Anti-Poisoning: Fast `B=4` During Penalty+Logprobs+XGrammar | partitioned | 2.96 ms | **1,255 tok/s** (fast lane) | 16.79 ms | 45.79 ms | 61.52 ms | **134.70 ms** |
+| **MiMo-V2.6** Mode 2 `B=1` Decode + Concurrent `18K` Cold Prefill | 4L slice | — | 4.1x lower ITL vs baseline | — | — | — | **15.2 ms** max ITL |
+| **MiMo-V2.6** High-Batch Mixed Arrivals + Backlog Prefill Storm | Piggyback + slice | — | 0 starvation | — | — | — | **0.3–0.4 s** (vs 18–28 s) |
+
+*Reading the SSE gaps honestly:*
+- **Mixed-length decode has near-zero stutter**: mixing `147`-token and `8,212`-token sequences in the same batch adds only `+0.46 ms/step` at `B=8` and retains **90–95%** of homogeneous throughput with steady-state `max` SSE gaps locked at `35 ms` (`B=4`) and `52 ms` (`B=8`). Because Laminar's 100 Hz adaptive SSE coalescer flushes multi-token speculative bursts every `10–25 ms` (3–7 tokens/event), steady delivery stays completely smooth.
+- **Prefill-shock stuttering is strictly bounded**: when cold `4K` and `8K` prompts arrive mid-stream on DeepSeek-V4.1, layer-sliced prefill interleaves 14-layer prefill slices (~92–117 ms each) between decode bursts, capping worst-case decoder pause at **147 ms** (`0` pauses `>150 ms`) instead of blocking all active streams for the full 715–1,168 ms prefill. On MiMo-V2.6, 4-layer cooperative slicing + 1,024-token fused piggybacking tightens that bound to **15.2 ms** even under an `18K` cold prompt.
 
 ---
 
@@ -48,12 +70,66 @@ Most LLM servers look fast in an empty benchmark and turn turbulent the moment r
 
 Laminar is engineered from the metal up for **flat, predictable, laminar token flow under chaotic mixed load**:
 
-- **Hardware CU-Mask Spatial Dual-Queue + Phase Gating**: At startup, Laminar auto-profiles your XCC/AID topology (`laminar_hw_autoprofile`) and carves each GPU with native AMD HSA CU masks (`SpatialExpress` for decode, `SpatialBulk` for chunked prefill) plus GPU-side phase gates (`decode_gate_set`). Long prefills and interactive decodes execute **physically concurrently on disjoint CUs of the same GPUs**, cutting worst-case mixed-context decode freezes from **18-28 s down to 0.3-0.4 s** (0 freezes under 128K shock and prefill storms).
-- **Zero-Graph, Zero-CPU Multi-Step GPU Execution**: On both MiMo-V2 and DeepSeek-V4.1, Laminar emits raw HSA AQL packets directly into hardware queues with **zero HIP graph capture or warmup stalls**, running multi-step speculative verify -> accept -> KV/Engram update -> draft bursts completely on-GPU (`4.62 ms/step` solo on DeepSeek-V4.1 40L+Engram+DSpark, `3.16 ms/step` on MiMo-V2) overlapped with 1-step-ahead CPU SSE shadow streaming.
-- **Live Dual-Topology TP ↔ DP+EP Hot-Switch**: Never choose between solo latency and batch throughput at deployment time. One live Laminar server runs TP4/TP8 at low concurrency for sub-5 ms steps and seamlessly hot-switches per-batch to DP4+EP4 / DP8+EP8 at high concurrency (`--dp-ep-min-bs`, default `65`) using P2P KV watermarks and online **MoE Expert-Affinity Weaving**.
-- **Anti-Poisoning Decode Partitioning**: One request with XGrammar structured outputs, penalties, `logit_bias`, `min_tokens`, or `logprobs` is automatically isolated from fast GPU-resident batches and interleaved fairly without starving, sustaining **96/96 mixed fast + penalty concurrency at 4,558 tok/s**.
-- **Zero-D2H Sharded GPU Logit Transforms**: Applies penalties, `logit_bias`, `min_tokens` suppression, XGrammar bitmasks, and exact full-vocab LSE directly on sharded logits in VRAM, eliminating 300 MB FP32 PCIe downloads (**5.3x faster `logprobs`**, **7.1x faster penalties**, **1.55x faster unique JSON schemas**).
-- **100 Hz Coalesced SSE Streaming**: Adaptive delta coalescing delivers crisp, jitter-free token streams (`<=100 events/s` ceiling, `0 events/s` idle, immediate first token and immediate flush on finish) with proper multi-token stop-string holdback so partial stop prefixes never leak.
+- **Startup Hardware Auto-Profiling & Spatial Dual-Queue**: At startup (~85 ms), Laminar probes physical XCCs, AID clusters, per-XCC xGMI latency/BW, and a real **3-axis contention matrix** (Compute, HBM+MALL, xGMI) to pick verified disjoint Uniform-XCC CU masks (`280+24` and `224+80` CUs on MI325X) and dynamically switch between spatial overlap, GPU phase-gating, and zero-save layer-sliced full-chip interleaving.
+- **Zero-Graph, Zero-CPU Multi-Step HSA/AQL Execution**: On both MiMo-V2 and DeepSeek-V4.1, Laminar dispatches raw AMDGPU HSACO kernels directly into hardware HSA AQL ring buffers with **zero HIP graph capture or warmup stalls**, running multi-step speculative verify → accept → KV/Engram update → draft bursts completely on-GPU overlapped with 1-step-ahead CPU SSE shadow streaming.
+- **Unified Dual-Tier KV, Decoupled SWA Rings & Tandem Hybrid State Cache**: Combines a GPU L1 + pinned Host L2 radix prefix tree (with selective write-through/write-back HiCache and zero-stall per-layer H2D overlap), O(1) circular SWA rings, and a Copy-on-Write tandem state manager for hybrid recurrent/SSM/linear-attention architectures.
+- **Live Dual-Topology TP ↔ DP+EP Hot-Switch**: One live server runs TP4/TP8 at low concurrency for sub-5 ms steps and seamlessly hot-switches per-batch to DP4+EP4 / DP8+EP8 at high concurrency (`--dp-ep-min-bs`, default `65`) using P2P KV watermarks and online **MoE Expert-Affinity Weaving**.
+- **Anti-Poisoning Decode Partitioning & Zero-D2H GPU Logit Transforms**: Isolates penalized/logprobs/XGrammar requests from fast GPU-resident batches and applies bitmasks, penalties, `logit_bias`, `min_tokens`, and exact full-vocab LSE directly on sharded VRAM logits (**5.3x faster `logprobs`**, **7.1x faster penalties**, **1.55x faster unique JSON schemas**).
+- **100 Hz Coalesced SSE Streaming**: Adaptive delta coalescing delivers jitter-free token streams (`<=100 events/s` ceiling, `0 events/s` idle, immediate first token and immediate flush on finish) with multi-token stop-string holdback so partial stop prefixes never leak.
+
+---
+
+## Deep Dive: Core Subsystems
+
+### 1. Zero-Graph 4-GPU HSA/AQL Packet Engine (MiMo-V2 & DeepSeek-V4.1)
+
+Instead of launching hundreds of HIP kernels per token through the host driver—or paying HIP graph capture, replay, and bucket-warmup overhead—Laminar compiles decode/verify/draft execution plans straight into hardware **HSA AQL dispatch packets**:
+
+- **DeepSeek-V4.1 Zero-Graph AQL Pipeline (`dsv41_aql_runtime.hpp`, `aql_dsv41_4gpu.hip`)**:
+  - **Zero `hipGraphCreate` / `hipGraphInstantiate` / `hipGraphLaunch`**: All TP4 decode, verify, 3-stage DSpark commit-KV, 3-stage DSpark draft, and Markov rank-256 draft paths execute purely via raw AQL packets across 4 GPUs.
+  - **8 Extracted HSACO `.elf` Modules (111 Kernel Descriptors)**: Build extracts raw `.hip_fatbin` code objects from 7 Furnace megakernel libraries (`aux_fused`, `compress_index`, `fp8_block32`, `mxfp4_moe`, `sparse_attn`, `tv_w8a16`, `markov_draft`) plus `dsv41_aql_switch.elf` containing **7 GPU-resident glue kernels** (`build_swa_idx`, `build_comp_idx_short`, `build_dspark_draft_swa_idx`, `mhc_stream_mean_cat3`, `greedy_verify_bridge_direct`, `burst_step_advance`, `compute_engram_hashes`).
+  - **Direct ELF Guard Binding & AMDGPU Cov5 Kernargs**: Resolves the host-pinned `tile_guard` record directly into each loaded HSA executable (`_ZN10tile_guard5g_recE`) so hardware watchdog timeouts stay active under raw AQL dispatch, and packs exact AMDGPU cov5 hidden kernarg headers (`Cov5HiddenArgs`) into pre-compiled HBM3e kernarg slabs (`<0.2 ms` per shape bucket).
+  - **Multi-Step GPU-Resident Bursts + Shadow Streaming**: A single host doorbell ring fires up to `8` full speculative verify → greedy/sharded accept → DSpark KV commit → GPU-resident Engram n-gram hash → 3-stage DSpark draft cycles with **zero host synchronization between steps**, while 1-step-ahead async AQL shadow streaming overlaps CPU detokenization & SSE emission with the next GPU burst.
+  - **Per-Packet Fence Elision & `barrier=0` Overlap**: Each AQL packet specifies exact `AGENT` vs `NONE` HSA L2 acquire/release scopes (avoiding redundant 32 MiB MALL flushes on XCD-local kernels) and sets `barrier=0` across independent glue/projection ops (`build_swa_idx` ∥ `compute_engram_hashes` ∥ `main_proj`), cutting solo 40-layer+Engram+DSpark latency to **4.62 ms/step** (faster than the previous HIP graph engine on every batch size).
+- **MiMo-V2.6 Zero-CPU HSA/AQL Packet Switch (`aql_full_mimo_4gpu.hip`)**:
+  - Drives all 48 layers + 5-layer DFlash draft + verify-advance directly on hardware AQL queues (`3.16–3.92 ms/step` solo), with GPU-side `decode_gate_set` / `bulk_phase_gate_wait` packets for spatial coexistence and live TP4 ↔ DP4+EP4 hot-switching (`ep4_xgmi_dispatch_fp8_eo` → V17 MXFP4 MoE → `ep4_xgmi_combine_f16_fp8`).
+
+### 2. Startup Hardware Auto-Profiling & Spatial Dual-Queue (`hw_profiler.hpp`, `execution_contract.hpp`)
+
+Hardcoding GPU masks or scheduling heuristics breaks the moment topology, XCD layout, or ROCm KFD bit numbering changes. On every launch (`~85 ms`), `laminar_hw_autoprofile()` measures the exact machine underneath it:
+
+- **Physical XCC / AID & xGMI Topology Discovery**: Uses `s_getreg_b32 hwreg(20, 0, 4)` and `s_memrealtime` probes across all GPUs to count physical XCCs (e.g., 8 XCDs / 304 CUs on MI325X), measure the full `[src_gpu][dst_gpu][xcc]` xGMI latency (`ns`) and bandwidth (`GB/s`) matrices, cluster XCCs into physical AIDs by latency-vector similarity, and populate `fast_lat_xcc`, `fast_bw_xcc`, and AID-localized `xcc_peer_map` tables for collectives.
+- **ROCm KFD Uniform-XCC CU-Mask Synthesis & Verification**: On ROCm 7.2 multi-XCD `gfx942`, KFD maps CU bit `k * num_xccs + xcc` to physical `xcc` and silently reverts any XCC with 0 enabled bits back to all 38 CUs. Laminar constructs **Uniform-XCC** per-GPU disjoint masks via `hipExtStreamCreateWithCUMask`:
+  - **Primary Split (`280 + 24` CUs = `35x8` Decode + `3x8` Bulk)**: Keeps `>=276` CUs on Decode for 1-wave `moear_qkv_swa` / `xgpu_o` co-residency and exact 2.00-wave fit (`0` 3rd-wave spill) on 560-WG persistent layers.
+  - **Wide Split (`224 + 80` CUs = `28x8` Decode + `10x8` Bulk)**: Used for batched `B=16..32` spatial overlap where `M>64` GEMMs benefit from wider bulk throughput.
+  - Every candidate split is verified empirically across all GPUs to confirm strictly disjoint active CU sets (`probe_spatial_cu_occupancy`).
+- **Empirical 3-Axis Contention Matrix & Closed-Loop `DualQueueController`**: Rather than benchmarking synthetic ALU kernels, startup probes three production interference axes on GPU 0/1:
+  1. **Compute (`compute_dec_ovh`)**: HBM-streaming Decode vs Compute-heavy Bulk (FMHA/GEMM).
+  2. **HBM + MALL (`hbm_dec_ovh`, `hbm_nt_dec_ovh`)**: 16 MiB MALL-hot + 32 MiB streaming Decode vs 128 MiB Cached and Non-Temporal (NT) Bulk MoE — empirically testing whether NT/MALL-bypass helps (`nt_bypass_helps_mall`).
+  3. **xGMI (`xgmi_dec_ovh`)**: 1-hop xGMI latency Decode vs 32 MiB Bulk xGMI push.
+  - The rolling `DualQueueController` consumes this matrix to pick `SpatialUngated`, `SpatialPhaseSplit` (compute-only Phase A async on Bulk CUs ∥ Decode, Phase B on FullChip), `SpatialPhaseGated` / `SpatialWidePhaseGated` (hardware `decode_gate_set` + `bulk_phase_gate_wait` before MoE/AR + NT-yield MoE), or zero-save `CooperativeFullChip` layer-slicing whenever hardware exhibits an HBM (`>1.15x`) or xGMI (`>1.80x`) contention cliff — with separate solo/batch EMAs, hysteresis, and periodic re-probing.
+  - Startup also warms and caches `hipBLASLt` GEMM algorithms per rank across key prefill/decode `M` buckets (`gpu_runtime.cpp`).
+
+### 3. KV Cache & Hybrid State Architecture (`kv_cache.hpp`, `kv_cache.cpp`)
+
+Laminar treats KV caching and recurrent/SSM state caching as first-class, model-agnostic engine primitives designed for zero-copy prefix reuse and multi-tier memory safety:
+
+- **Unified Dual-Tier Radix KV Tree (GPU L1 + Pinned Host L2 HiCache)**:
+  - Every `RadixNode` in `PagedKVCacheManager` tracks both GPU L1 `device_slots` and optional pinned Host L2 `host_slots`, with independent `device_lock_ref` / `host_lock_ref` refcounts, `hit_count`, and pending DMA IDs (`write_through_pending_id`, `load_back_pending_id`).
+  - **Zero duplicate host hash table**: GPU demotion frees `device_slots` while retaining `host_slots` (converting a D-leaf to an H-leaf in place), so future requests walk seamlessly from L1 into L2 and share promoted GPU slots immediately. Slot `0` is permanently reserved as zeroed padding; per-request `cache_salt` isolates tenants inside the same radix tree; `POST /flush_cache` evicts unlocked L1+L2 entries safely without disturbing active requests.
+- **HiCache Offload Policies (`--cpu-kv-cache-mb`, `--hicache-write-policy`)**:
+  - `write_through_selective` *(default)*: Tracks `hit_count` per radix node and triggers ancestor-first async D2H backup only once `hit_count >= 2` (`--hicache-write-through-threshold`), eliminating PCIe bandwidth waste on one-shot prompts.
+  - `write_through`: Immediately offloads every committed prefix node asynchronously on the dedicated D2H DMA stream.
+  - `write_back`: Defers D2H backup until GPU eviction pressure hits a D-leaf, demoting D-leaf → H-leaf, paired with two-pass duplicate host-copy reclamation before evicting host-only H-leaves.
+- **Event-Driven Zero-Stall Layer-Wise H2D Overlap (`LayerTransferHandle`)**:
+  - Non-blocking `check_hicache_events()` polls D2H/H2D completion fences once per scheduler step (zero background polling threads). On Host L2 hit, `submit_h2d_layerwise_async()` returns a 3-slot ring `LayerTransferHandle` so layer `L` attention waits only on layer `L`'s DMA event while layers `L+1..N-1` stream over PCIe in parallel with GPU compute.
+- **Decoupled SWA Circular Ring Pool (`--swa-ring-pool`, `--swa-ring-stride 256`)**:
+  - Sliding-window attention layers (e.g., MiMo-V2.6's 39 SWA-128 layers) allocate fixed O(1) per-request circular rings (`stride >= W + 32`) decoupled from the full-attention paged pool, with Copy-on-Write ring fork isolation on prefix hits and automatic out-of-window slot reclamation (`trim_expired_swa_slots()`) for pure-SWA models.
+- **Tandem Recurrent / Hybrid State Cache (`TandemStateCacheManager`)**:
+  - Runs in lockstep with `PagedKVCacheManager` for hybrid attention + recurrent/linear models (Mamba/SSM, DeltaNet/KDA, RWKV, Linear Attention): maintains non-truncatable Markov state checkpoints at page-aligned strides (`checkpoint_stride=64`) across GPU (`--state-pool-slots`) and pinned Host RAM (`--cpu-state-cache-mb`), performs GPU Copy-on-Write state forks on prefix hits, offloads checkpoints asynchronously via the same HiCache policies, and negotiates the exact deepest joint resumable prefix `P_joint <= min(P_kv_l1_l2, P_state)` at admission.
+- **Architecture-Specialized Physical KV Layouts**:
+  - **MiMo-V2.6**: Hybrid 9 Full-Attn + 39 SWA-128 (circular ring) + 5 DFlash draft KV slabs in FP8 E4M3FNUZ (`--kv-cache-dtype fp8`) or BF16, with `--kv-pool-tokens 0` auto-sizing from post-weight free VRAM (~2.13M tokens on 4x MI325X / ~2.54M on 8x MI325X) and P2P xGMI head gather/scatter for live TP ↔ DP+EP hot-switching.
+  - **DeepSeek-V4.1**: Dual-cache **`KVLayout.V4`** block-split pages (`64` tokens/page, `37,440 B/page`: 448 FP8 E4M3FNUZ dims + 64 BF16 RoPE dims + 7 UE8M0 scales per token) spanning 40 SWA-128 layers, 4 compressed ratio-1/ratio-2 KV source layers (`L2/L8/L14/L20`), FP4 E2M1 RAD index-K pages (`64B` E2M1 + `4B` UE8M0/token), 3-stage DSpark SWA KV caches, and per-request `C2` ring-buffered pooling state (`C2_RING_SIZE=16`), keying C2 pair slots by their closing odd token so diverging radix branches sharing an even token never collide.
 
 ---
 
@@ -63,7 +139,9 @@ Laminar is engineered from the metal up for **flat, predictable, laminar token f
 | :--- | :--- | :--- | :--- |
 | **Runtime Stack** | Single-process **C++20 + HIP + HSA** (zero Python, zero PyTorch, zero GIL, zero ZMQ IPC) | Multi-process Python + PyTorch + ZMQ + RCCL/NCCL | Multi-process Python + PyTorch + Ray/MP + RCCL/NCCL |
 | **Host Dispatch Tax** | **Near-zero**: zero-graph GPU-resident HSA AQL packet bursts across both MiMo-V2 and DeepSeek-V4.1 | Per-step Python scheduler + PyTorch/graph dispatch loop | Per-step Python scheduler + PyTorch/graph dispatch loop |
-| **Prefill / Decode Isolation on Same GPUs** | **Hardware CU-mask Spatial Dual-Queue** + GPU phase gating + layer-sliced prefill + piggyback | Time-sliced chunked prefill (or separate-GPU P/D disaggregation) | Time-sliced chunked prefill (or separate-GPU P/D disaggregation) |
+| **Hardware Auto-Profiling** | **~85 ms startup XCC/AID/xGMI + 3-axis contention profiler** (`hw_profiler.hpp`) + closed-loop `DualQueueController` | Static flags / manual tuning | Static flags / manual tuning |
+| **Prefill / Decode Isolation on Same GPUs** | **Hardware CU-mask Spatial Dual-Queue** + GPU phase gating + layer-sliced prefill + 1K piggyback | Time-sliced chunked prefill (or separate-GPU P/D disaggregation) | Time-sliced chunked prefill (or separate-GPU P/D disaggregation) |
+| **KV & Hybrid State Engine** | **Unified L1+L2 Radix HiCache** + layer-wise H2D overlap + O(1) SWA rings + **Tandem COW State Cache** | RadixAttention + HiCache | PagedAttention + APC |
 | **TP ↔ DP+EP Parallelism** | **Live per-batch hot-switch** in one server + online Expert-Affinity Weaving | Static at server launch | Static at server launch |
 | **Collectives** | Raw xGMI P2P push/reduce-scatter/all-gather kernels (1-launch, 0 RCCL launch overhead) | RCCL + custom all-reduce | RCCL + custom all-reduce |
 | **Logit Transforms & Sampling** | **Zero-D2H sharded GPU** penalties/bias/XGrammar/exact-LSE + anti-poisoning batch isolation | Full-vocab gather / Python-side processors | Full-vocab gather / Python-side processors |
@@ -96,7 +174,7 @@ Our background is game engines and inference engines. Both are the same problem 
 | :--- | :--- |
 | The frame budget is sacred, average FPS is vanity | Goodput at SLO and P99, not peak tokens per second |
 | Never allocate or lock in the hot loop | Zero-CPU HSA/AQL packet bursts, multi-step decode entirely on GPU |
-| Record command buffers, do not make a driver call per draw | Verify, accept, commit and draft as one GPU graph with one host sync |
+| Record command buffers, do not make a driver call per draw | Verify, accept, commit and draft as one pre-built AQL packet program with one doorbell ring |
 | Run async compute on disjoint queues | CU-mask spatial dual-queue: prefill and decode physically concurrent on the same GPUs |
 | Keep the pipeline resident | TP4/TP8 persistent megakernels instead of a launch per layer |
 | Specialize the shader, measure the variant | Architecture-keyed kernel and GEMM databases, chosen from profiles |

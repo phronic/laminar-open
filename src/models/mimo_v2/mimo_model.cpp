@@ -2026,7 +2026,6 @@ void MiMoV2ModelPackage::allocate_runtime_buffers_and_kv() {
         g.bulk_qkv = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * n_qkv_swa_tp_, g.allocs);
         g.bulk_o_tmp = g_alloc<uint16_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * H_DIM, g.allocs);
         g.bulk_dense_gu_tmp = g_alloc<uint16_t>(static_cast<size_t>(MAX_MOE_V17_ROWS) * 2 * dense_inter_tp_, g.allocs);
-        g.bulk_dense_act_tmp = g_alloc<uint16_t>(static_cast<size_t>(MAX_MOE_V17_ROWS) * dense_inter_tp_, g.allocs);
         // Batched DFlash & Piggyback staging buffers
         g.batch_df_sel_idx = g_alloc<int32_t>(512, g.allocs);
         g.batch_df_next = g_alloc<int64_t>(512, g.allocs);
@@ -3042,7 +3041,6 @@ void MiMoV2ModelPackage::init_dp4_ep4_runtime_buffers() {
         g.dp_attn_out = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * NQ_DP4 * V_HEAD_DIM, g.allocs);
         g.dp_o_out = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * H_DIM, g.allocs);
         g.dp_dense_gu = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 32768, g.allocs);
-        g.dp_dense_act = g_alloc<uint16_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 16384, g.allocs);
         g.dp_x_fp8 = g_alloc<uint8_t>(static_cast<size_t>(DP4_MAX_LOCAL_M) * 16384, g.allocs);
         g.dp_x_fp8_s = g_alloc<float>(DP4_MAX_LOCAL_M, g.allocs);
         g.dp_va_part_o = g_alloc<float>(static_cast<size_t>(MAX_BS_X_SPLITS) * 16 * NQ_DP4 * 128, g.allocs);

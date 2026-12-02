@@ -716,16 +716,6 @@ __device__ __forceinline__ float fp8_e4m3fnuz_to_f32(uint8_t b) {
     return sign ? -val : val;
 }
 
-__global__ void dequant_fp8_blk128_kernel(const uint8_t* w, const float* s, uint16_t* out, int N, int K) {
-    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t tot = static_cast<size_t>(N) * K;
-    if (idx >= tot) return;
-    int r = static_cast<int>(idx / K);
-    int c = static_cast<int>(idx % K);
-    int ks = (K + 127) >> 7;
-    float sc = s[(r >> 7) * ks + (c >> 7)];
-    out[idx] = f32_to_bf16(fp8_e4m3fnuz_to_f32(w[idx]) * sc);
-}
 
 // ---------------------------------------------------------------------------
 // Vision & Audio Multimodal Kernels
@@ -1211,10 +1201,6 @@ void scale_f32(const float* src, float* dst, float mult, size_t n, hipStream_t s
     hipLaunchKernelGGL(scale_f32_kernel, dim3(static_cast<uint32_t>((n + 255) / 256)), dim3(256), 0, stream, src, dst, mult, n);
 }
 
-void dequant_fp8_blk128_to_bf16(const uint8_t* w_fnuz, const float* s_2x, uint16_t* out_bf16, int N, int K, hipStream_t stream) {
-    size_t tot = static_cast<size_t>(N) * K;
-    hipLaunchKernelGGL(dequant_fp8_blk128_kernel, dim3(static_cast<uint32_t>((tot + 255) / 256)), dim3(256), 0, stream, w_fnuz, s_2x, out_bf16, N, K);
-}
 
 void vision_conv3d_patch_embed(
     const float* flat_patches, const uint16_t* weight, uint16_t* out,
@@ -1293,9 +1279,6 @@ void tp_p2p_allreduce_bf16(
     (void)hipStreamSynchronize(streams[0]);
 }
 
-void tp4_p2p_allreduce_bf16(uint16_t* ptrs[4], uint16_t* scratch_g0, size_t num_elems, hipStream_t streams[4]) {
-    tp_p2p_allreduce_bf16(ptrs, 4, scratch_g0, num_elems, streams);
-}
 
 void gather_kv_tp_to_dp_bf16(
     const uint16_t* const* src_peers, int num_peers, uint16_t* dst_dp,
@@ -1308,12 +1291,6 @@ void gather_kv_tp_to_dp_bf16(
                        p, num_peers, dst_dp, slots, src_slots, count, nkv_per_peer, head_dim, src_is_fp8 ? 1 : 0);
 }
 
-void gather_kv_tp4_to_dp4_bf16(
-    const uint16_t* const src_peers[4], uint16_t* dst_dp4,
-    const int32_t* slots, int count, int nkv_tp4, int head_dim, hipStream_t stream,
-    const int32_t* src_slots, bool src_is_fp8) {
-    gather_kv_tp_to_dp_bf16(src_peers, 4, dst_dp4, slots, count, nkv_tp4, head_dim, stream, src_slots, src_is_fp8);
-}
 
 void scatter_kv_dp_to_tp_bf16(
     const uint16_t* src_dp, uint16_t* dst_tp,
@@ -1324,12 +1301,6 @@ void scatter_kv_dp_to_tp_bf16(
                        src_dp, dst_tp, slots, dst_slots, count, num_slices, src_slice_idx, nkv_dst, head_dim, dst_is_fp8 ? 1 : 0);
 }
 
-void scatter_kv_dp4_to_tp4_bf16(
-    const uint16_t* src_dp4, uint16_t* dst_tp4,
-    const int32_t* slots, int count, int dst_rank, int nkv_tp4, int head_dim, hipStream_t stream,
-    const int32_t* dst_slots, bool dst_is_fp8) {
-    scatter_kv_dp_to_tp_bf16(src_dp4, dst_tp4, slots, count, 4, dst_rank, nkv_tp4, head_dim, stream, dst_slots, dst_is_fp8);
-}
 // ---------------------------------------------------------------------------
 // Fast FP8 E4M3FNUZ Dynamic Per-Token Quant & Block-128 -> Per-Row Requant
 // ---------------------------------------------------------------------------
@@ -1724,47 +1695,6 @@ __global__ void __launch_bounds__(256, 4) requant_fp8_blk128_to_per_row_kernel(
     }
 }
 
-__global__ void batch_greedy_verify_advance_kernel(
-    const int64_t* __restrict__ pred_ids,
-    const int32_t* __restrict__ draft_cands,
-    const uint8_t* __restrict__ has_draft,
-    const int32_t* __restrict__ old_prefs,
-    const int32_t* __restrict__ kv_slot_table,
-    int slot_stride,
-    int32_t* __restrict__ out_acc_lens,
-    int32_t* __restrict__ out_tokens,
-    int32_t* __restrict__ out_bonus,
-    int32_t* __restrict__ out_new_prefs,
-    int64_t* __restrict__ out_ctx_pos,
-    int64_t* __restrict__ out_ctx_loc,
-    int B) {
-    const int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= B) return;
-    const bool hd = (has_draft[b] != 0);
-    int al = 0;
-    for (int j = 0; j < 7; ++j) {
-        int32_t pred = static_cast<int32_t>(pred_ids[b * 8 + j]);
-        out_tokens[b * 8 + al++] = pred;
-        if (!hd || pred != draft_cands[b * 7 + j]) break;
-        if (j == 6) out_tokens[b * 8 + al++] = static_cast<int32_t>(pred_ids[b * 8 + 7]);
-    }
-    if (al < 1) al = 1;
-    if (al > 8) al = 8;
-    int pref = old_prefs[b];
-    out_acc_lens[b] = al;
-    out_bonus[b] = out_tokens[b * 8 + al - 1];
-    out_new_prefs[b] = pref + al;
-    const int32_t* slots = kv_slot_table + static_cast<size_t>(b) * slot_stride;
-    for (int j = 0; j < 8; ++j) {
-        if (j < al) {
-            out_ctx_pos[b * 8 + j] = pref + j;
-            out_ctx_loc[b * 8 + j] = slots[j];
-        } else {
-            out_ctx_pos[b * 8 + j] = 0;
-            out_ctx_loc[b * 8 + j] = -1;
-        }
-    }
-}
 
 __global__ void gather_kv_contiguous_bf16_kernel(
     const uint16_t* __restrict__ k_cache,
@@ -2354,18 +2284,6 @@ void requant_fp8_blk128_to_per_row(
     hipLaunchKernelGGL(requant_fp8_blk128_to_per_row_kernel, dim3(N), dim3(256), 0, stream, w_blk, s_blk, w_row, s_row, N, K);
 }
 
-void batch_greedy_verify_advance_gpu(
-    const int64_t* pred_ids, const int32_t* draft_cands, const uint8_t* has_draft,
-    const int32_t* old_prefs, const int32_t* kv_slot_table, int slot_stride,
-    int32_t* out_acc_lens, int32_t* out_tokens, int32_t* out_bonus,
-    int32_t* out_new_prefs, int64_t* out_ctx_pos, int64_t* out_ctx_loc,
-    int B, hipStream_t stream) {
-    if (B <= 0) return;
-    hipLaunchKernelGGL(
-        batch_greedy_verify_advance_kernel, dim3((B + 63) / 64), dim3(64), 0, stream,
-        pred_ids, draft_cands, has_draft, old_prefs, kv_slot_table, slot_stride,
-        out_acc_lens, out_tokens, out_bonus, out_new_prefs, out_ctx_pos, out_ctx_loc, B);
-}
 
 void gather_kv_contiguous_bf16(
     const uint16_t* k_cache, const uint16_t* v_cache,
@@ -3819,27 +3737,6 @@ void tp_verify_reject_advance_gpu(
     }
 }
 
-void tp4_verify_reject_advance_gpu(
-    uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
-    uint32_t* ctl, int rank, int B_pad, int block_size, int head_mode,
-    const int32_t* active_b_ptr,
-    const int64_t* pred_ids_i64, const float* argmax_vals, const int32_t* argmax_ids,
-    const float* stoch_top_vals, const int32_t* stoch_top_ids, const float* stoch_stats,
-    const int32_t* req_to_token, int max_pos_stride,
-    int32_t* prefix_lens, int32_t* cand_tokens, GpuSamplingParam* sp,
-    int64_t* out_ctx_pos, int64_t* out_ctx_loc,
-    int64_t* out_df_pos, int64_t* out_df_loc, int32_t* out_df_loc_i32,
-    int32_t* out_df_sel_idx,
-    const int32_t* step_idx_ptr, int32_t* out_ring_acc_lens, int32_t* out_ring_tokens,
-    hipStream_t stream, const int32_t* dyn_q_offsets) {
-    uint8_t* ptrs[4] = {ipc_0, ipc_1, ipc_2, ipc_3};
-    tp_verify_reject_advance_gpu(
-        ptrs, 4, ctl, rank, B_pad, block_size, head_mode, active_b_ptr,
-        pred_ids_i64, argmax_vals, argmax_ids, stoch_top_vals, stoch_top_ids, stoch_stats,
-        req_to_token, max_pos_stride, prefix_lens, cand_tokens, sp,
-        out_ctx_pos, out_ctx_loc, out_df_pos, out_df_loc, out_df_loc_i32, out_df_sel_idx,
-        step_idx_ptr, out_ring_acc_lens, out_ring_tokens, stream, dyn_q_offsets);
-}
 void batch_build_draft_inputs_gpu(
     const int32_t* req_to_token, int max_pos_stride,
     const int32_t* prefix_lens, const int32_t* cand_tokens,
@@ -3883,18 +3780,6 @@ void tp_draft_post_advance_gpu(
     }
 }
 
-void tp4_draft_post_advance_gpu(
-    uint8_t* ipc_0, uint8_t* ipc_1, uint8_t* ipc_2, uint8_t* ipc_3,
-    uint32_t* ctl, int rank, int B_pad, int block_size, bool use_pre_reduced_i64,
-    const int32_t* active_b_ptr,
-    const int64_t* draft_next_i64, const float* argmax_vals, const int32_t* argmax_ids,
-    int32_t* cand_tokens, GpuSamplingParam* sp,
-    int32_t* step_idx_ptr, int32_t* out_final_drafts, hipStream_t stream) {
-    uint8_t* ptrs[4] = {ipc_0, ipc_1, ipc_2, ipc_3};
-    tp_draft_post_advance_gpu(
-        ptrs, 4, ctl, rank, B_pad, block_size, use_pre_reduced_i64, active_b_ptr,
-        draft_next_i64, argmax_vals, argmax_ids, cand_tokens, sp, step_idx_ptr, out_final_drafts, stream);
-}
 void dp4_verify_reject_advance_gpu(
     int B_pad, int block_size, int head_mode,
     const int32_t* active_b_ptr,

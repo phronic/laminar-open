@@ -27,29 +27,11 @@ void pack_ocp_wo_a_to_fnuz_b32(
     float* s_pack_out,           // [2, 32, 128] FP32
     hipStream_t stream);
 
-/// Dequantize OCP FP8 E4M3FN `[N, K]` + UE8M0 `[N/32, K/32]` -> row-major BF16 `[N, K]`
-/// (for prefill hipBLASLt GEMM or `wo_a` BF16).
-void dequant_ocp_fp8_b32_to_bf16(
-    const uint8_t* w_ocp,
-    const uint8_t* s_ue8m0,
-    uint16_t* out_bf16,
-    int N, int K,
-    hipStream_t stream);
-
 /// Unpack block-32 FNUZ weights and their already-doubled FP32 scales to row-major
 /// BF16 `[N, K]`. K is a multiple of 32; K_pad is the packed stride rounded up to 128.
 void dequant_fnuz_b32_pack_to_bf16(
     const uint8_t* w_pack, const float* s_pack, uint16_t* out_bf16,
     int N, int K, int K_pad, hipStream_t stream);
-
-/// Quantize BF16 `[N, K]` to block-32 FP8 E4M3FNUZ + FP32 scales and pack into `dsv41_fp8_block32` layout
-/// (used for fast DSpark Draft FP8 LM head!).
-void quantize_bf16_to_fnuz_b32_pack(
-    const uint16_t* w_bf16,
-    uint8_t* w_pack_out,
-    float* s_pack_out,
-    int N, int K, int K_pad,
-    hipStream_t stream);
 
 /// Pack BF16 `[N, K]` (`N%16==0, K%64==0`) into `dsv41_compress_index` MFMA layout `[N/16, K/64, 2, 4, 16, 8]`.
 void pack_bf16_mfma(
@@ -105,14 +87,6 @@ void store_index_k_fp4_bf16(
     uint8_t* index_k_cache,      // [num_pages, idx_page_stride]
     int M, int idx_page_size, int idx_page_stride,
     hipStream_t stream);
-
-/// Quantize & dequantize (fake-quant) FP4 per-32 UE8M0 on `[M, 32, 128]` BF16 indexer Q in-place.
-void fake_quant_fp4_ue8m0_inplace_bf16(
-    uint16_t* x, int total_elems, hipStream_t stream);
-
-/// Fake-quantize `[M, K]` BF16 activations per-32 OCP E4M3FN + UE8M0 scale -> BF16 (matches HF `act_quant` block-32).
-void fake_quant_fp8_b32_bf16(
-    const uint16_t* src, uint16_t* dst, int total_elems, hipStream_t stream);
 
 /// Exact mHC `mix_stats + Sinkhorn(20)` for arbitrary M (prefill chunks of any size):
 /// `x_hc[M, 4, 5120]` BF16, `hc_fn[24, 20480]` FP32, `hc_scale[3]` FP32, `hc_base[24]` FP32 ->
@@ -272,38 +246,14 @@ void build_dspark_draft_swa_indices_i32(
     int32_t* out_indices,        // [B*5, K1]
     int B, int block_size, int K1, int window_size, int req_stride,
     hipStream_t stream);
-/// Fused 1-WG GPU bridge between Target Verify (tv_w8a16) and DSpark Commit-KV + 3-Stage Draft:
-/// Evaluates greedy speculative acceptance per request, masks rejected commit slots to -1 so
-/// dspark_commit_kv_3stage runs in-place without D2H/H2D or row compaction, and populates all
-/// draft inputs (`draft_ids`, `draft_pos`, `draft_loc`, `draft_req_slots`, `draft_anchor_pos`,
-/// `markov_anchors`) in a single ~2us kernel inside the unified 4-GPU HIP graph!
-void dspark_greedy_verify_bridge(
-    const int32_t* verify_ids,        // [B * W] (input token + W-1 draft proposals per req)
-    const int32_t* verify_pos,        // [B * W]
-    const int32_t* verify_loc,        // [B * W]
-    const int32_t* verify_req,        // [B * W]
-    const int64_t* target_argmax,     // [B * W] from tv_w8a16
-    int32_t* commit_loc_out,          // [B * W] (verify_loc[row] if accepted, else -1)
-    int32_t* draft_ids_out,           // [B * 5] (anchor at j=0, noise_tok at j=1..4)
-    int32_t* draft_pos_out,           // [B * 5] (anchor_pos + 1 + j)
-    int32_t* draft_loc_out,           // [B * 5] (draft_tmp_base + row)
-    int32_t* draft_req_slots_out,     // [B]
-    int32_t* draft_anchor_pos_out,    // [B]
-    int64_t* markov_anchors_out,      // [B]
-    int B, int W, int draft_block, int noise_tok, int draft_tmp_base,
-    hipStream_t stream);
-
 /// Simple row-copy / residual add / cast helpers.
 void residual_add_bf16(uint16_t* dst, const uint16_t* src, int n, hipStream_t stream);
 void fp32_to_bf16(const float* src, uint16_t* dst, int n, hipStream_t stream);
-void bf16_to_fp32(const uint16_t* src, float* dst, int n, hipStream_t stream);
 void embed_lookup_shard_bf16(
     const int32_t* ids, const uint16_t* w_shard, uint16_t* out,
     int M, int H, int vocab_start, int vocab_end, hipStream_t stream);
 void p2p_allreduce_bf16_tp4(
     uint16_t* const peer_ptrs[4], uint16_t* out_local, int total_elems, hipStream_t stream);
-void p2p_allreduce_rs_push_bf16_tp4(
-    uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4], int rank, int total_elems, hipStream_t stream);
 void xgmi_allreduce_bf16_tp4_prefill(
     uint16_t* const in_ptrs[4], uint16_t* const out_ptrs[4],
     uint32_t* const flg_ptrs[4], int rank, int total_elems, uint32_t epoch, hipStream_t stream);
@@ -313,14 +263,9 @@ void p2p_allreduce_bf16_tp8(
     uint16_t* const peer_ptrs[8], uint16_t* out_local, int total_elems, hipStream_t stream);
 void copy_strided_rows_bf16(
     const uint16_t* src, int src_stride, uint16_t* dst, int dst_stride, int rows, int width, hipStream_t stream);
-void scale_bf16_to_bf16(
-    const uint16_t* src, uint16_t* dst, float scale, int n, hipStream_t stream);
 void dspark_cat3_copy_bf16(
     const uint16_t* src_row_mean, uint16_t* dst_3x, int slot_idx, int M, int H, hipStream_t stream);
 void fill_i32(int32_t* dst, int32_t val, int n, hipStream_t stream);
-void build_prefill_c2_pos_slots(
-    const int32_t* positions, const int32_t* raw_slots, const int32_t* valid_mask,
-    int32_t* out_pos_c2, int32_t* out_c2_slots, int M, hipStream_t stream);
 void build_prefill_comp_indices_short(
     const int32_t* req_slots, const int32_t* positions, const int32_t* req_to_token,
     int32_t* out_indices, int M, int topk, int ratio, int req_stride, hipStream_t stream);

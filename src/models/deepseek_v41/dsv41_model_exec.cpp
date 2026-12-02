@@ -526,14 +526,6 @@ void DeepSeekV41ModelPackage::tp_allreduce_bf16(uint16_t* bufs[kMaxGpus],int ele
     }
 }
 
-void DeepSeekV41ModelPackage::run_fp8_b32_linear_prefill(int r,const uint16_t* x,const uint8_t* w,const uint8_t* sc,
-                                                       uint16_t* out,int m,int n,int k,Stream st) {
-    auto& g=gpus_[r];
-    // Scratch holds the largest matrix (the 3H-wide DSpark projection).
-    ops::dequant_ocp_fp8_b32_to_bf16(w,sc,g.dequant_scratch,n,k,st);
-    if(gpu_rt_.gemm_bf16_nt(r,m,n,k,x,g.dequant_scratch,out,st)!=0)
-        gemm(gpu_rt_.blas(r),x,k,g.dequant_scratch,out,n,m,n,k);
-}
 
 namespace {
 void fp8_packed_prefill(rt::GpuRuntime& rt,int r,uint16_t* scratch,const uint16_t* x,

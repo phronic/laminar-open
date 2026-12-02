@@ -199,28 +199,18 @@ private:
         float* attn_sink = nullptr;              // [16] FP32 (TP4 local)
         uint8_t* wqkv_a_pack = nullptr;          // packed FNUZ [1792, 5120] (wq_a 1280 + wkv 512)
         float* wqkv_a_scale = nullptr;           // FP32 [56, 160]
-        uint8_t* wqkv_a_ocp = nullptr;           // raw OCP [1792, 5120] for prefill dequant
-        uint8_t* wqkv_a_s8 = nullptr;            // raw UE8M0 [56, 160]
         uint8_t* wq_b_pack = nullptr;            // packed FNUZ [8192, 1280] (local heads)
         float* wq_b_scale = nullptr;             // FP32 [256, 40]
-        uint8_t* wq_b_ocp = nullptr;             // raw OCP [8192, 1280]
-        uint8_t* wq_b_s8 = nullptr;              // raw UE8M0 [256, 40]
         uint8_t* wo_a_pack = nullptr;            // packed FNUZ [2048, 4096]
         float* wo_a_scale = nullptr;             // FP32 [64, 128]
-        uint8_t* wo_a_ocp = nullptr;             // raw OCP [2048, 4096]
-        uint8_t* wo_a_s8 = nullptr;              // raw UE8M0 [64, 128]
         uint8_t* wo_b_pack = nullptr;            // packed FNUZ [5120, 2048]
         float* wo_b_scale = nullptr;             // FP32 [160, 64]
-        uint8_t* wo_b_ocp = nullptr;             // raw OCP [5120, 2048]
-        uint8_t* wo_b_s8 = nullptr;              // raw UE8M0 [160, 64]
 
         // mHC (attn & ffn)
-        float* hc_attn_fn_f32 = nullptr;         // [24, 20480] FP32
         uint16_t* hc_attn_fn_bf16 = nullptr;     // [24, 20480] BF16 (fast MFMA prefill)
         uint16_t* hc_attn_fn_pack = nullptr;     // packed BF16 MFMA (decode)
         float* hc_attn_base = nullptr;           // [24] FP32
         float* hc_attn_scale = nullptr;          // [3] FP32
-        float* hc_ffn_fn_f32 = nullptr;          // [24, 20480] FP32
         uint16_t* hc_ffn_fn_bf16 = nullptr;      // [24, 20480] BF16 (fast MFMA prefill)
         uint16_t* hc_ffn_fn_pack = nullptr;      // packed BF16 MFMA
         float* hc_ffn_base = nullptr;            // [24] FP32
@@ -239,12 +229,8 @@ private:
         uint8_t* w2_p = nullptr;                 // preshuffled MXFP4 grouped (decode)
         uint8_t* sh_w13_pack = nullptr;          // shared expert gate+up packed FNUZ [1152, 5120]
         float* sh_s13_pack = nullptr;            // FP32 [36, 160]
-        uint8_t* sh_w13_ocp = nullptr;           // raw OCP [1152, 5120]
-        uint8_t* sh_s13_s8 = nullptr;
         uint8_t* sh_w2_pack = nullptr;           // shared expert down packed FNUZ [5120, 576 -> K_pad=640]
         float* sh_s2_pack = nullptr;             // FP32 [160, 20]
-        uint8_t* sh_w2_ocp = nullptr;            // raw OCP [5120, 576]
-        uint8_t* sh_s2_s8 = nullptr;
 
         // Compressor (kv_source_layer_ids: 2, 8, 14, 20)
         int compress_ratio = 0;
@@ -258,20 +244,15 @@ private:
         // Indexer (index_source_layer_ids: 2, 8, 14, 20, 24, 28, 32, 36)
         uint8_t* idx_wqb_pack = nullptr;         // packed FNUZ [4096, 1280]
         float* idx_wqb_scale = nullptr;          // FP32 [128, 40]
-        uint8_t* idx_wqb_ocp = nullptr;          // raw OCP [4096, 1280]
-        uint8_t* idx_wqb_s8 = nullptr;
         uint16_t* idx_wk_raw = nullptr;          // [128, 512] BF16 (kv_source only)
         uint16_t* idx_wk_pack = nullptr;
         float* idx_k_norm = nullptr;             // [128] FP32 (required by dsv41_compress_index)
-        uint16_t* idx_weights_proj_raw = nullptr;// [32, 5120] BF16
         uint16_t* idx_weights_proj_pack = nullptr;
 
         // Engram (layers 1, 14): K-sharded wkv slice `[25600, 1536]` on GPU!
         int engram_idx = -1;                     // 0 for L1, 1 for L14
         uint8_t* eng_wkv_pack = nullptr;         // packed FNUZ [25600, 1536] (rank's 6-col K-slice!)
         float* eng_wkv_scale = nullptr;          // FP32 [800, 48]
-        uint8_t* eng_wkv_ocp = nullptr;          // raw OCP [25600, 1536]
-        uint8_t* eng_wkv_s8 = nullptr;
         uint16_t* eng_q_w = nullptr;             // [4, 5120] BF16
         uint16_t* eng_k_w = nullptr;             // [4, 5120] BF16
 
@@ -279,13 +260,8 @@ private:
         uint16_t* mtp_main_norm = nullptr;       // stage 0: [5120] BF16
         uint8_t* mtp_main_proj_pack = nullptr;   // stage 0: [5120, 15360] FNUZ packed
         float* mtp_main_proj_scale = nullptr;    // stage 0: [160, 480] FP32
-        uint8_t* mtp_main_proj_ocp = nullptr;    // stage 0: raw OCP [5120, 15360]
-        uint8_t* mtp_main_proj_s8 = nullptr;
         uint8_t* mtp_wkv_only_pack = nullptr;    // all 3 stages: [512, 5120] FNUZ packed (for commit_kv_3stage)
         float* mtp_wkv_only_scale = nullptr;     // [16, 160] FP32
-        // Prefill raw OCP for mtp_wkv_only (same as attn wkv, already in wqkv_a_ocp tail!)
-        uint8_t* wkv_only_ocp = nullptr;         // [512, 5120] raw OCP
-        uint8_t* wkv_only_s8 = nullptr;          // [16, 160] UE8M0
     };
 
     struct PerGpuState {
@@ -299,8 +275,6 @@ private:
         uint16_t* lm_head_k128n = nullptr;       // pre-swizzled BF16 LM head
         uint8_t* lm_head_i8_pack = nullptr;      // tv_w8a16 INT8 packed
         float* lm_head_meta = nullptr;           // tv_w8a16 VocabMeta8 [n_pad, 2]
-        uint8_t* draft_lm_fp8_pack = nullptr;    // Draft FP8 block-32 LM head
-        float* draft_lm_fp8_scale = nullptr;
 
         // DSpark stage 2 heads
         uint16_t* mtp_final_norm = nullptr;      // [5120] BF16
@@ -323,7 +297,6 @@ private:
 
         // xGMI IPC buffers (opened across peers via hipIpc/P2P pointers!)
         uint8_t* ipc_moe_ar = nullptr;
-        uint8_t* ipc_xgpu = nullptr;
         uint8_t* ipc_aux = nullptr;
         uint8_t* ipc_tv_w8a16 = nullptr;
         uint8_t* ipc_markov = nullptr;
@@ -331,12 +304,8 @@ private:
         // Megakernel control/scratch workspaces (decode/verify M <= 48 + prefill M <= 4096)
         uint32_t* ctl_af = nullptr;              // [64] ctl[0]=1
         uint32_t* bank_af = nullptr;             // [2 * 512]
-        uint32_t* ctl_af_sa = nullptr;           // [64] ctl[0]=1
-        uint32_t* bank_af_sa = nullptr;          // [2 * 512]
-        uint32_t* sa_bank_m1 = nullptr;          // [2 * 128]
         uint32_t* ctl_moe = nullptr;             // [64] ctl[0]=1
         uint32_t* pflags_moe = nullptr;          // [2 * 16384]
-        uint32_t* ctl_xgpu = nullptr;            // [64] ctl[0]=1
         uint32_t* ctl_aux_emb = nullptr;         // [64] ctl[0]=1
         uint32_t* ctl_aux_eng = nullptr;         // [64] ctl[0]=1
         uint32_t* ctl_aux_ckv = nullptr;         // [64] ctl[0]=1
@@ -396,14 +365,10 @@ private:
         uint32_t* lt_attn_ss_tag = nullptr;      // [2, MAX_VERIFY_ROWS, 160]
         uint16_t* lt_res_after_attn = nullptr;   // [MAX_VERIFY_ROWS, 4, 5120]
         uint16_t* lt_ffn_in = nullptr;           // [MAX_VERIFY_ROWS, 5120]
-        uint32_t* woa_sk_done = nullptr;         // [128]
         float* c2_kv_score = nullptr;            // [MAX_VERIFY_ROWS, 1024]
         float* idx_cand_scores = nullptr;        // [MAX_VERIFY_ROWS, 2048 * 8]
-        uint16_t* mtp_norm_out = nullptr;        // [MAX_VERIFY_ROWS, 5120]
         int32_t* dyn_dspark_swa_idx = nullptr;   // [16 * 5, 192]
         uint16_t* moe_out = nullptr;             // [MAX_VERIFY_ROWS, 5120]
-        int32_t* prefill_swa_len = nullptr;      // [MAX_PREFILL_CHUNK]
-        int32_t* prefill_extra_len = nullptr;    // [MAX_PREFILL_CHUNK]
         float* prefill_hc_mixes = nullptr;       // [MAX_PREFILL_CHUNK, 24]
         float* prefill_router_logits = nullptr;  // [MAX_PREFILL_CHUNK, 384]
         uint16_t* prefill_moe_inter = nullptr;   // [MAX_PREFILL_CHUNK, 2304]
@@ -414,7 +379,6 @@ private:
         int32_t* prefill_tok_idx = nullptr;      // [MAX_PREFILL_CHUNK]
         uint16_t* prefill_ar_peer = nullptr;     // [MAX_PREFILL_CHUNK, 25600]
         float* prefill_idx_scores = nullptr;     // [MAX_PREFILL_CHUNK, 512] (or dynamic)
-        uint16_t* prefill_o_g = nullptr;         // [MAX_PREFILL_CHUNK, 2, 4096]
 
         // MoE scratch
         int32_t* moe_ids = nullptr;              // [MAX_PREFILL_CHUNK, 6]
@@ -431,7 +395,6 @@ private:
         int32_t* moe_num_grps = nullptr;         // [4]
         uint16_t* sh_inter = nullptr;            // [MAX_VERIFY_ROWS, 640]
         uint16_t* sh_down = nullptr;             // [MAX_VERIFY_ROWS, 5120]
-        float* sh_partial = nullptr;             // [8, MAX_VERIFY_ROWS, 1152]
 
         // Compressor & RAD Indexer scratch
         float* comp_scratch = nullptr;           // [8, MAX_VERIFY_ROWS, 1024]
@@ -462,17 +425,14 @@ private:
         int32_t* tv_meta = nullptr;              // [MAX_VERIFY_ROWS, 4]
         int32_t* tv_part_blk = nullptr;          // [MAX_VERIFY_ROWS * 512, 4]
         int64_t* tv_argmax_out = nullptr;        // [MAX_VERIFY_ROWS]
-        int32_t* tv_dbg_surv = nullptr;          // [MAX_VERIFY_ROWS, 2]
         uint32_t* markov_part = nullptr;
         uint32_t* markov_flags = nullptr;
         int64_t* markov_draft_out = nullptr;     // [16, 8]
-        int64_t* markov_verify_out = nullptr;    // [16, 9]
         int64_t* markov_offset = nullptr;        // [1]
         float* markov_temps = nullptr;           // [16]
         int64_t* markov_anchors = nullptr;       // [16] anchor token IDs
         int32_t* draft_req_slots = nullptr;      // [16]
         int32_t* draft_anchor_pos = nullptr;     // [16]
-        int32_t* draft_tmp_slots = nullptr;      // [16 * 5] temporary KV slots for bidirectional draft block
         int64_t* tv_cand_ids = nullptr;          // [MAX_VERIFY_ROWS] optional draft candidates for tv_w8a16
         float* ckv_partial = nullptr;
         uint32_t* ckv_bank = nullptr;
@@ -504,15 +464,11 @@ private:
         int32_t* dyn_ids = nullptr;              // [MAX_PREFILL_CHUNK]
         int32_t* dyn_pos = nullptr;              // [MAX_PREFILL_CHUNK]
         int32_t* dyn_loc = nullptr;              // [MAX_PREFILL_CHUNK]
-        int32_t* dyn_c1_loc = nullptr;           // [MAX_PREFILL_CHUNK]
         int32_t* dyn_c2_loc = nullptr;           // [MAX_PREFILL_CHUNK]
         int32_t* dyn_req = nullptr;              // [MAX_PREFILL_CHUNK]
         int32_t* dyn_swa_idx = nullptr;          // [MAX_PREFILL_CHUNK, 192]
         int32_t* req_to_token = nullptr;         // [MAX_BATCH, max_req_stride] SWA KV slots
-        int32_t* req_to_c1 = nullptr;            // [MAX_BATCH, max_req_stride] ratio=1 compressed KV slots
         int32_t* req_to_c2 = nullptr;            // [MAX_BATCH, max_req_stride / 2 + 1] ratio=2 compressed KV slots
-        int32_t* dyn_extra_len = nullptr;        // [MAX_PREFILL_CHUNK] per-row visible compressed KV count
-        int32_t* dyn_swa_len = nullptr;          // [MAX_PREFILL_CHUNK] per-row visible SWA KV count
         int max_req_stride = 0;
         int32_t* dyn_valid_mask = nullptr;       // [MAX_PREFILL_CHUNK] C2 odd-position mask
         uint16_t* c2_latent_tmp = nullptr;       // [MAX_PREFILL_CHUNK, 512] C2 pooled latent scratch
@@ -536,10 +492,8 @@ private:
         uint16_t* img_start_dev = nullptr;       // [5120] BF16
         uint16_t* img_end_dev = nullptr;         // [5120] BF16
         uint16_t* img_nl_dev = nullptr;          // [5120] BF16
-        int8_t* dyn_tok_types = nullptr;         // [MAX_PREFILL_CHUNK]
         uint16_t* prefill_vis_emb = nullptr;     // [4096, 5120] BF16 temporary aligned image buffer
         int32_t* prefill_idx_k_slots = nullptr;  // [MAX_PREFILL_CHUNK]
-        int32_t* prefill_c1_pos = nullptr;       // [MAX_PREFILL_CHUNK]
         // Disjoint GPU-resident DSpark draft input buffers (eliminates D2D copies in AQL path!)
         int32_t* aql_draft_ids = nullptr;        // [16 * 5]
         int32_t* aql_draft_pos = nullptr;        // [16 * 5]
@@ -571,7 +525,6 @@ private:
             size_t scale_bytes = 0;
             void* scale_dev_ptr = nullptr;
             bool registered_w = false;
-            bool registered_s = false;
             void* anon_buf = nullptr;
             size_t anon_bytes = 0;
         };
@@ -653,9 +606,6 @@ private:
     // Core compute helpers (TP4/TP8 across all GPUs)
     void tp_allreduce_bf16(uint16_t* bufs[kMaxGpus], int elems);
     void tp_allreduce_bf16_stream(int r, uint16_t* const bufs[kMaxGpus], uint16_t* dst, int elems, hipStream_t st);
-    void run_fp8_b32_linear_prefill(
-        int r, const uint16_t* x, const uint8_t* w_ocp, const uint8_t* s_u8,
-        uint16_t* out, int M, int N, int K, hipStream_t st);
     void run_prefill_layer(
         int layer_id, int M, int start_pos, int req_slot,
         const int32_t* h_tokens, const int32_t* h_slots,
@@ -733,7 +683,6 @@ private:
     static constexpr int C2_RING_SIZE = 16;      // >= 6 (DSPARK_VERIFY_W), power-of-2 ring per request for C2 state
     int kv_src_layer_for_layer_[NUM_LAYERS] = {};// maps layer_id -> kv_src_idx (0..3) or -1
     int kv_src_layers_[4] = {2, 8, 14, 20};
-    int index_src_layer_for_layer_[NUM_LAYERS] = {}; // maps layer_id -> nearest index source layer_id or -1
     int dspark_target_layers_[3] = {37, 38, 39};
     int32_t pad_token_id_ = 2;
     Dsv41EngramConfig engram_cfg_;
