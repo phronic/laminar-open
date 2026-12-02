@@ -93,6 +93,8 @@ We started from the other end. Laminar is not a faster layer on the Python stack
 
 **We sell operations, not tokens.** We do not host inference and we do not mark up tokens. We make the GPUs you already own cheap to operate. Our revenue is tied to GPUs under management, not to your spend per token, so our incentive is your cost per token.
 
+**An engine is a snapshot. The pipeline is the asset.** Every hand-tuned number belongs to one GPU, one model revision and one compiler. Change any of them and the number is stale. A tuned engine without a pipeline to re-derive it is a demo with a support contract.
+
 ### The pipeline is not a wrapper
 
 | Layer | What we built | Why it matters |
@@ -104,6 +106,30 @@ We started from the other end. Laminar is not a faster layer on the Python stack
 | **Verification** | `.aio-verify` per component, golden outputs, A/B with noise floor | Claims come with a reproducible scorecard |
 | **Tuning** | Bayesian search and successive halving on real GPUs, spare capacity | Optimization happens on hardware, not slides |
 | **Repair** | Doctor findings, audit log, undo where possible | Drift gets an owner before it gets a customer |
+
+### The ecosystem exists because tuned code expires
+
+Hardware, model revisions and compilers move. Hand-written megakernels do not move with them. This is why we built a mostly automated ecosystem around the engine instead of treating the engine as the product.
+
+- Startup autoprofiling reads the actual XCC/AID topology and picks CU masks, partitioning and queue depth for the machine in front of it.
+- Kernel and GEMM databases are keyed by GPU architecture and model package, so a new target starts from measurements instead of a blank editor.
+- Bayesian search and successive halving tune chunk size, batch limits, speculative depth and instance layout on real GPUs, including spare production capacity.
+- Every package and engine version sits in a compatibility matrix, with `.aio-verify` gates and a reproducible scorecard before promotion.
+
+Honest bound: automation does not out-tune a specialist on day zero. What it removes is the months between new hardware arriving and new hardware being tuned, and it reports where the gap remains instead of hiding it. That is the difference between shipping a faster engine and operating one that stays fast.
+
+### Why most AI-built engines disappoint
+
+A generated engine usually compiles, loads a model and answers the first request. The trouble starts after that. The published work on agent-built serving stacks is consistent about where they fail, and it is not where the demo ends.
+
+- **One pass is not a system.** Memory accounting, batching, scheduling, parallelism, the API and the kernels all have to agree under memory pressure and mixed request lengths. A few percent of error in KV accounting is silent corruption or a crash at 2am, not a failing test.
+- **The agent grades its own homework.** An agent that implements, checks accuracy and benchmarks its own work skips its own gates and optimizes locally. The systems that work separate the builder from an independent checker and evaluator. Ours are separate agents with separate context, and the checker is in the repository.
+- **The benchmark is the deliverable.** Empty server tokens per second, no tail latency, no mixed workload, no noise floor, no commit pin. The number survives the slide deck and not the second request shape.
+- **Tuned once, then frozen.** Topology, CU masks and kernel choices fixed at launch. The next GPU, model revision or ROCm release makes the artifact stale, and there is no path back except another regeneration.
+
+We do the same AI-first build, with the parts that make it safe to ship. Every component declares its tests in `.aio-verify`; the C++ and GPU test harness is in this repository; scorecards pin the commit, model revision and topology and report goodput at SLO with target percentiles; autoprofiling, live topology hot-switching and architecture-keyed kernel databases mean retuning is a job, not a rewrite.
+
+The difference is not whether an agent wrote the code. Ours did. The difference is whether anything independent checked it, and whether the result can be re-derived when the target changes.
 
 ### AI first, human approved
 
