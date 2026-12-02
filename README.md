@@ -9,6 +9,8 @@
 
 > **Stop burning half your step time in Python, PyTorch, ZMQ, and RCCL.**  
 > Laminar is a single-process C++20/HIP/HSA inference engine that drives AMD MI300/MI325X hardware directly (hardware AQL packet queues, CU-masked spatial dual-queue concurrency, live TP ↔ DP+EP topology hot-switching, zero-D2H GPU sampling, and direct xGMI peer-to-peer megakernels) exposed through a drop-in OpenAI-compatible HTTP/SSE server.
+>
+> Built and optimized with **Phronic's all-in-one 3-component optimization platform**.
 
 ---
 
