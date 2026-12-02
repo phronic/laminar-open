@@ -11,6 +11,8 @@
 > Laminar is a single-process C++20/HIP/HSA inference engine that drives AMD MI300/MI325X hardware directly (hardware AQL packet queues, CU-masked spatial dual-queue concurrency, live TP ↔ DP+EP topology hot-switching, zero-D2H GPU sampling, and direct xGMI peer-to-peer megakernels) exposed through a drop-in OpenAI-compatible HTTP/SSE server.
 >
 > Built and optimized with **Phronic's all-in-one 3-component optimization platform**.
+>
+> **Different by construction:** an open engine and a managed control plane, built ground up AI first and human approved. We do not sell tokens. We remove the ops tax.
 
 ---
 
@@ -70,6 +72,48 @@ Laminar is engineered from the metal up for **flat, predictable, laminar token f
 | **Best Fit** | **Maximum speed & tail-latency smoothness** for flagship MoE/multimodal models on AMD Instinct | Broad PyTorch model support + structured workflows | Broadest HF model zoo, LoRA, multi-node clusters |
 
 *Honest tradeoff:* vLLM and SGLang win on model-zoo breadth (hundreds of HuggingFace architectures out of the box, LoRA hot-swapping, multi-node clusters). Laminar is built for operators running flagship models on AMD Instinct who want every last drop of HBM3e bandwidth, xGMI throughput, and silky-smooth P99 latency under real concurrent load.
+
+---
+
+## Not another inference optimization startup
+
+Most inference optimization companies are organized around one claim: a faster kernel. The claim can be true and still be a point solution. It leaves the expensive parts untouched. A runtime you cannot inspect. Deployments nobody can roll back. A fleet nobody can explain at 3am. A benchmark that does not survive real traffic.
+
+We started from the other end. Laminar is not a faster layer on the Python stack. It removes the stack. AIO is not a tuning wizard bolted onto someone else's server. It operates the fleet that produces the number. Engine, router, fleet control, releases, verification, tuning and repair are built here, first party, versioned together. That is what full pipeline means: no layer we cannot open, test, reproduce or roll back.
+
+### The philosophy
+
+**Cost is a property of the system, not a benchmark.** A kernel win that still needs a Python scheduler and a collective launch per step gives most of its gain back under load. We remove the host tax structurally, then earn the rest at the metal.
+
+**Smoothness is the product.** Peak tokens per second on an empty server is marketing. P99 under a 128K prompt, a prefill storm and a `json_schema` request at the same time is the service. Laminar is tuned for the second.
+
+**Open is a design constraint, not a license choice.** Apache-2.0 is not a community gesture. It is how a customer verifies that we are not the only people who can run their stack, and how they leave if we stop being worth the retainer.
+
+**Nothing consequential ships without a gate.** An optimization is a hypothesis until `.aio-verify` says otherwise. A baseline is promoted only after a reproducible scorecard, and every change can be rolled back in one click.
+
+**We sell operations, not tokens.** We do not host inference and we do not mark up tokens. We make the GPUs you already own cheap to operate. Our revenue is tied to GPUs under management, not to your spend per token, so our incentive is your cost per token.
+
+### The pipeline is not a wrapper
+
+| Layer | What we built | Why it matters |
+| :--- | :--- | :--- |
+| **Engine** | Laminar, C++20/HIP/HSA, zero Python runtime | You can read the thing that serves you |
+| **Router** | OpenAI compatible, prefix aware, priority classes, mid stream recovery | Drop in with a base URL, not a rewrite |
+| **Fleet** | One command enrollment, outbound only nodes, draining, preemption | No inbound ports on GPU hosts |
+| **Releases** | Content addressed artifacts, canary, blue/green, one click rollback | Shipping is not a gamble |
+| **Verification** | `.aio-verify` per component, golden outputs, A/B with noise floor | Claims come with a reproducible scorecard |
+| **Tuning** | Bayesian search and successive halving on real GPUs, spare capacity | Optimization happens on hardware, not slides |
+| **Repair** | Doctor findings, audit log, undo where possible | Drift gets an owner before it gets a customer |
+
+### AI first, human approved
+
+Every internal system starts with an agent, not a ticket. Components have owner agents, and individual tasks get helper agents. Work arrives as a branch and a candidate version, never as a deployment. Each component declares its own tests in `.aio-verify`, so an agent's work is only as good as the gates it passes. Agents run in scoped sandboxes with token, GPU hour and wall time budgets; credentials go into tmpfs and expire with the sandbox.
+
+Agents propose. Gates verify. A human approves the canary.
+
+That is how a small team builds a full pipeline without lowering the bar: the agents carry the surface area, and the gates carry the risk.
+
+> If you only need a faster kernel, there are good ones. If you need the whole stack to be cheap, inspectable and operable, it has to be built as one system.
 
 ---
 
