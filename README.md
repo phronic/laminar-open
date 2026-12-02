@@ -88,6 +88,22 @@ Most inference optimization companies are organized around one claim: a faster k
 
 Engine, router, fleet control, releases, verification, tuning and repair are built here, first party, versioned together. That is what full pipeline means: no layer we cannot open, test, reproduce or roll back.
 
+### Where we come from
+
+Our background is game engines and inference engines. Both are the same problem wearing different clothes: a fixed budget per step, a device that must never wait on the host, and a tail that decides whether the thing feels alive.
+
+| What a game engine taught us | Where it shows up in Laminar |
+| :--- | :--- |
+| The frame budget is sacred, average FPS is vanity | Goodput at SLO and P99, not peak tokens per second |
+| Never allocate or lock in the hot loop | Zero-CPU HSA/AQL packet bursts, multi-step decode entirely on GPU |
+| Record command buffers, do not make a driver call per draw | Verify, accept, commit and draft as one GPU graph with one host sync |
+| Run async compute on disjoint queues | CU-mask spatial dual-queue: prefill and decode physically concurrent on the same GPUs |
+| Keep the pipeline resident | TP4/TP8 persistent megakernels instead of a launch per layer |
+| Specialize the shader, measure the variant | Architecture-keyed kernel and GEMM databases, chosen from profiles |
+| Profile, do not guess | Startup autoprofiling, scorecards pinned to commit, model revision and topology |
+
+That is why the restrictions and goals in AIO are not generic SRE policy. They are written by people who have debugged GPU hangs at frame boundaries and know which simplifications are safe at 3am.
+
 ### The philosophy
 
 **Cost is a property of the system, not a benchmark.** A kernel win that still needs a Python scheduler and a collective launch per step gives most of its gain back under load. We remove the host tax structurally, then earn the rest at the metal.
@@ -178,6 +194,7 @@ Human approved is not a rubber stamp at the end. The parts that define correctne
 
 </details>
 
+The goals are human too. Agents cannot add an objective, widen a tolerance or relax a topology rule. They propose work inside the goals; changing a goal is a human review, not an agent edit.
 
 An agent may choose how to implement a kernel. It may not choose what correct means.
 
