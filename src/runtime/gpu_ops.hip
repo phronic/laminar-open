@@ -291,6 +291,18 @@ __global__ void add_bf16_kernel(uint16_t* dst, const uint16_t* src, size_t n) {
     if (i < n) dst[i] = f32_to_bf16(bf16_to_f32(dst[i]) + bf16_to_f32(src[i]));
 }
 
+__global__ void copy_bf16_vec8_kernel(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, size_t n_vec8) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_vec8) {
+        reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    }
+}
+
+__global__ void copy_bf16_kernel(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
 __global__ void add_bias_bf16_kernel(uint16_t* dst, const uint16_t* bias, int M, int D) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t tot = static_cast<size_t>(M) * D;
@@ -1121,6 +1133,16 @@ void layernorm_bf16(const uint16_t* x, const uint16_t* w, const uint16_t* b, uin
 
 void add_bf16_inplace(uint16_t* dst, const uint16_t* src, size_t n, hipStream_t stream) {
     hipLaunchKernelGGL(add_bf16_kernel, dim3(static_cast<uint32_t>((n + 255) / 256)), dim3(256), 0, stream, dst, src, n);
+}
+
+void copy_bf16(uint16_t* dst, const uint16_t* src, size_t n, hipStream_t stream) {
+    if (n == 0) return;
+    if ((n & 7u) == 0u) {
+        size_t nv = n >> 3;
+        hipLaunchKernelGGL(copy_bf16_vec8_kernel, dim3(static_cast<uint32_t>((nv + 255) / 256)), dim3(256), 0, stream, dst, src, nv);
+    } else {
+        hipLaunchKernelGGL(copy_bf16_kernel, dim3(static_cast<uint32_t>((n + 255) / 256)), dim3(256), 0, stream, dst, src, n);
+    }
 }
 
 void add_bias_bf16_inplace(uint16_t* dst, const uint16_t* bias, int M, int D, hipStream_t stream) {
@@ -3006,7 +3028,7 @@ __global__ void __launch_bounds__(256, 2) tp_verify_reject_advance_kernel(
             }
             for (int j = 0; j < K; ++j) out_df_sel_idx[b * K + j] = b * W + j + 1;
             if (out_ring_acc_lens && out_ring_tokens) {
-                const int s = *step_idx_ptr;
+                const int s = step_idx_ptr ? ((*step_idx_ptr) & 7) : 0;
                 out_ring_acc_lens[s * 64 + b] = al;
                 for (int j = 0; j < 8; ++j) {
                     out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? acc[j] : 0;
@@ -3114,7 +3136,7 @@ __global__ void __launch_bounds__(256, 2) tp_verify_reject_advance_kernel(
             }
             for (int j = 0; j < K; ++j) out_df_sel_idx[b * K + j] = b * W + j + 1;
             if (out_ring_acc_lens && out_ring_tokens) {
-                const int s = *step_idx_ptr;
+                const int s = step_idx_ptr ? ((*step_idx_ptr) & 7) : 0;
                 out_ring_acc_lens[s * 64 + b] = al;
                 for (int j = 0; j < 8; ++j) {
                     out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? sm_chain[j] : 0;
@@ -3297,11 +3319,11 @@ __global__ void tp_draft_post_advance_kernel(
                 bv_st1(0, r_ctl, 4, BV_A_SC1);
                 asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
                 bv_st1(static_cast<int>(ep + 1u), r_ctl, 0, BV_A_SC1);
-                if (step_idx_ptr) *step_idx_ptr += 1;
+                if (step_idx_ptr) *step_idx_ptr = ((*step_idx_ptr) + 1) & 7;
             }
         }
     } else if (b == 0 && tid == 0 && step_idx_ptr) {
-        *step_idx_ptr += 1;
+        *step_idx_ptr = ((*step_idx_ptr) + 1) & 7;
     }
 }
 
@@ -3494,7 +3516,7 @@ __global__ void __launch_bounds__(256, 2) dp4_verify_reject_advance_kernel(
             }
             for (int j = 0; j < K; ++j) out_df_sel_idx[b * K + j] = b * W + j + 1;
             if (out_ring_acc_lens && out_ring_tokens) {
-                const int s = *step_idx_ptr;
+                const int s = step_idx_ptr ? ((*step_idx_ptr) & 7) : 0;
                 out_ring_acc_lens[s * 64 + b] = al;
                 for (int j = 0; j < 8; ++j) {
                     out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? acc[j] : 0;
@@ -3590,7 +3612,7 @@ __global__ void __launch_bounds__(256, 2) dp4_verify_reject_advance_kernel(
         }
         for (int j = 0; j < K; ++j) out_df_sel_idx[b * K + j] = b * W + j + 1;
         if (out_ring_acc_lens && out_ring_tokens) {
-            const int s = *step_idx_ptr;
+            const int s = step_idx_ptr ? ((*step_idx_ptr) & 7) : 0;
             out_ring_acc_lens[s * 64 + b] = al;
             for (int j = 0; j < 8; ++j) {
                 out_ring_tokens[(s * 64 + b) * 8 + j] = (j < al) ? sm_chain[j] : 0;
@@ -3620,7 +3642,7 @@ __global__ void dp4_draft_post_advance_kernel(
         if (tid == 0) sp_arr[b].flags |= 2u;
     }
     if (b == 0 && tid == 0 && step_idx_ptr) {
-        *step_idx_ptr += 1;
+        *step_idx_ptr = ((*step_idx_ptr) + 1) & 7;
     }
 }
 
@@ -3635,6 +3657,7 @@ __global__ void accumulate_expert_affinity_kernel(
     int ep_size,
     float* __restrict__ out_ep_hist,
     uint64_t* __restrict__ out_hot_mask) {
+    if (!out_ep_hist || !out_hot_mask) return;
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;

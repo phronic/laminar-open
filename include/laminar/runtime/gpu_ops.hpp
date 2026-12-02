@@ -56,6 +56,7 @@ void layernorm_bf16(
 
 // Elementwise helpers
 void add_bf16_inplace(uint16_t* dst, const uint16_t* src, size_t n, hipStream_t stream);
+void copy_bf16(uint16_t* dst, const uint16_t* src, size_t n, hipStream_t stream);
 void add_bias_bf16_inplace(uint16_t* dst, const uint16_t* bias, int M, int D, hipStream_t stream);
 void silu_mul_bf16(const uint16_t* gate_up, uint16_t* out, int M, int inter, hipStream_t stream);
 void gelu_bf16_inplace(uint16_t* x, size_t n, hipStream_t stream);

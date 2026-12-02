@@ -846,6 +846,7 @@ public:
     void prog_add_op_tp(int prog_id, int gpu, int kid, const DraftHeadParams& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = 0, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
     void prog_add_op_tp(int prog_id, int gpu, int kid, const Ep4Params& p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, uint16_t wg = 256, int cov5_off = -1, bool barrier = true, int acq = HSA_FENCE_NONE, int rel = HSA_FENCE_AGENT);
     void prog_finalize(int prog_id);
+    void prog_lower_graph(int prog_id, int gpu, hipGraph_t graph, hipStream_t stream);
     void prog_launch_async(int prog_id, int n_steps, ExecutionLane lane = ExecutionLane::FullChip);
     void prog_wait();
     size_t moear_ipc_bytes() const;
@@ -930,6 +931,7 @@ private:
     int (*fn_full4g_prog_create_)() = nullptr;
     void (*fn_full4g_prog_destroy_)(int) = nullptr;
     int (*fn_full4g_prog_add_op_)(int, int, int, const void*, int, int, uint32_t, uint32_t, uint32_t, uint16_t, int, int, int) = nullptr;
+    int (*fn_full4g_prog_lower_graph_)(int, int, void*, void*) = nullptr;
     int (*fn_full4g_prog_finalize_)(int) = nullptr;
     int (*fn_full4g_prog_launch_async_)(int, int, int) = nullptr;
     int (*fn_full4g_prog_wait_)() = nullptr;

@@ -188,6 +188,7 @@ void MiMoRuntime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_aql_, "full4g_prog_create", fn_full4g_prog_create_);
     must_dlsym(h_aql_, "full4g_prog_destroy", fn_full4g_prog_destroy_);
     must_dlsym(h_aql_, "full4g_prog_add_op", fn_full4g_prog_add_op_);
+    must_dlsym(h_aql_, "full4g_prog_lower_graph", fn_full4g_prog_lower_graph_);
     must_dlsym(h_aql_, "full4g_prog_finalize", fn_full4g_prog_finalize_);
     must_dlsym(h_aql_, "full4g_prog_launch_async", fn_full4g_prog_launch_async_);
     must_dlsym(h_aql_, "full4g_prog_wait", fn_full4g_prog_wait_);
@@ -504,6 +505,14 @@ void MiMoRuntime::prog_add_op_tp(int prog_id, int gpu, int kid, const Ep4Params&
         auto p4 = pack_ep_tp4(p);
         int c5 = (cov5_off < 0) ? static_cast<int>(sizeof(p4)) : cov5_off;
         prog_add_op(prog_id, gpu, kid, &p4, static_cast<int>(sizeof(p4)), gx, gy, gz, wg, c5, barrier, acq, rel);
+    }
+}
+void MiMoRuntime::prog_lower_graph(int prog_id, int gpu, hipGraph_t graph, hipStream_t stream) {
+    int rc = fn_full4g_prog_lower_graph_(prog_id, gpu, static_cast<void*>(graph), static_cast<void*>(stream));
+    if (rc != 0) {
+        throw std::runtime_error(
+            "full4g_prog_lower_graph failed: prog=" + std::to_string(prog_id) +
+            " gpu=" + std::to_string(gpu) + " rc=" + std::to_string(rc));
     }
 }
 void MiMoRuntime::prog_finalize(int prog_id) {

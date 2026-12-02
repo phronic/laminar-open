@@ -54,6 +54,11 @@
 #include <hip/hip_runtime.h>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
+#include <hsa/hsa_ven_amd_loader.h>
+#include <elf.h>
+#include <dlfcn.h>
+#include <string>
+#include <unordered_set>
 #include <memory>
 #include <unordered_map>
 #include <cstdio>
@@ -1496,12 +1501,12 @@ struct alignas(16) AqlOpDesc {
     uint64_t kobj;
     uint64_t karg;
     uint32_t gx, gy, gz;
-    uint16_t wg_x, dims;
+    uint16_t wg_x, wg_y, wg_z, dims;
     uint32_t prv, grp;
     uint16_t barrier;       // 1 = barrier before dispatch
     uint16_t rel_scope;     // HSA_FENCE_SCOPE_NONE / AGENT / SYSTEM
     uint16_t acq_scope;     // HSA_FENCE_SCOPE_NONE / AGENT / SYSTEM
-    uint16_t flags;         // bit0 = wait-signal boundary (for preemption check!)
+    uint16_t flags;         // bit0 = wait-signal boundary
 };
 
 
@@ -1568,8 +1573,35 @@ struct FullMimoSwitchCtx {
         std::vector<AqlOpDesc> h_ops[NGPU];
         std::vector<KernArgSlot> h_ka[NGPU];
         KernArgSlot* d_ka[NGPU]{};
+        std::vector<uint8_t> h_ka_dyn[NGPU];  // Variable-stride 64B-aligned kernarg arena for lowered ops
+        uint8_t* d_ka_dyn[NGPU]{};
         bool finalized = false;
     };
+    // Universal Stream-to-AQL Lowering Cache (official hsa_ven_amd_loader + AMDGPU MsgPack .note metadata)
+    struct LowerKernelMeta {
+        struct Arg { uint32_t off, sz; };
+        uint32_t ksz = 0;
+        std::vector<Arg> args;
+        int bcx = -1, bcy = -1, bcz = -1;
+        int gsx = -1, gsy = -1, gsz = -1;
+        int remx = -1, remy = -1, remz = -1;
+        int gd = -1;
+    };
+    struct LowerKernelInfo {
+        uint64_t kobj = 0;
+        uint32_t grp = 0, prv = 0, ksz = 0;
+        LowerKernelMeta meta;
+        bool has_meta = false;
+    };
+    hsa_ven_amd_loader_1_03_pfn_t amd_loader{};
+    bool amd_loader_ok = false;
+    const char* (*fn_hip_kname_ref)(const hipFunction_t) = nullptr;
+    const char* (*fn_hip_kname_by_ptr)(const void*, hipStream_t) = nullptr;
+    std::unordered_set<uint64_t> parsed_lcos;
+    std::unordered_map<uint64_t, void*> exec_fbase;  // hsa_executable handle -> dladdr dli_fbase of its .so
+    std::unordered_map<uint64_t, std::unordered_map<std::string, LowerKernelMeta>> exec_metas;
+    std::unordered_map<std::string, LowerKernelMeta> lco_metas;
+    std::unordered_map<uint64_t, LowerKernelInfo> lower_kcache[NGPU];
     int next_prog_id = 1;
     std::unordered_map<int, std::unique_ptr<CompiledProg>> progs;
     int active_async_lane = 0;  // 0=FullChip, 1=SpatialExpress, 2=SpatialExpressWide
@@ -1790,6 +1822,14 @@ extern "C" int full4g_init(
     gf->plan = run_startup_hw_autoprofile(NGPU);
 
     hsa_init();
+    if (hsa_system_get_major_extension_table(HSA_EXTENSION_AMD_LOADER, 1, sizeof(gf->amd_loader), &gf->amd_loader) == HSA_STATUS_SUCCESS &&
+        gf->amd_loader.hsa_ven_amd_loader_iterate_executables != nullptr) {
+        gf->amd_loader_ok = true;
+    }
+    if (void* h_hip = dlopen("libamdhip64.so", RTLD_NOW | RTLD_NOLOAD)) {
+        gf->fn_hip_kname_ref = reinterpret_cast<const char* (*)(const hipFunction_t)>(dlsym(h_hip, "hipKernelNameRef"));
+        gf->fn_hip_kname_by_ptr = reinterpret_cast<const char* (*)(const void*, hipStream_t)>(dlsym(h_hip, "hipKernelNameRefByPtr"));
+    }
     HsaGpus gpus;
     hsa_iterate_agents(find_gpu_cb, &gpus);
     if ((int)gpus.devs.size() < NGPU) {
@@ -2110,7 +2150,7 @@ extern "C" int full4g_add_op(
     op.kobj = kd.obj;
     op.karg = reinterpret_cast<uint64_t>(gf->d_ka_pool[g] + slot);
     op.gx = gx; op.gy = gy; op.gz = gz;
-    op.wg_x = wg_x; op.dims = dims;
+    op.wg_x = wg_x; op.wg_y = 1u; op.wg_z = 1u; op.dims = dims;
     op.prv = kd.prv; op.grp = kd.grp;
     op.barrier = uint16_t(barrier ? 1 : 0);
     op.acq_scope = uint16_t(acq_scope);
@@ -2145,12 +2185,12 @@ static void host_emit_aql_program(
             hsa_kernel_dispatch_packet_t* pkt = &ring[idx & mask];
             pkt->setup = uint16_t(op.dims) << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
             pkt->workgroup_size_x = op.wg_x;
-            pkt->workgroup_size_y = 1;
-            pkt->workgroup_size_z = 1;
+            pkt->workgroup_size_y = op.wg_y;
+            pkt->workgroup_size_z = op.wg_z;
             pkt->reserved0 = 0;
             pkt->grid_size_x = op.gx * uint32_t(op.wg_x);
-            pkt->grid_size_y = op.gy;
-            pkt->grid_size_z = op.gz;
+            pkt->grid_size_y = op.gy * uint32_t(op.wg_y);
+            pkt->grid_size_z = op.gz * uint32_t(op.wg_z);
             pkt->private_segment_size = op.prv;
             pkt->group_segment_size = op.grp;
             pkt->kernel_object = op.kobj;
@@ -2259,6 +2299,11 @@ extern "C" void full4g_prog_destroy(int prog_id) {
             (void)hipFree(it->second->d_ka[g]);
             it->second->d_ka[g] = nullptr;
         }
+        if (it->second->d_ka_dyn[g]) {
+            (void)hipSetDevice(g);
+            (void)hipFree(it->second->d_ka_dyn[g]);
+            it->second->d_ka_dyn[g] = nullptr;
+        }
     }
     gf->progs.erase(it);
 }
@@ -2294,12 +2339,444 @@ extern "C" int full4g_prog_add_op(
     op.kobj = kd.obj;
     op.karg = slot_idx;  // patched to device address in full4g_prog_finalize()
     op.gx = gx; op.gy = gy; op.gz = gz;
-    op.wg_x = wg_x; op.dims = dims;
+    op.wg_x = wg_x; op.wg_y = 1u; op.wg_z = 1u; op.dims = dims;
     op.prv = kd.prv; op.grp = kd.grp;
     op.barrier = uint16_t(barrier ? 1 : 0);
     op.acq_scope = uint16_t(acq_scope);
     op.rel_scope = uint16_t(rel_scope);
     prog.h_ops[g].push_back(op);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Universal Stream-to-AQL Compiler:
+// Lowers ANY captured HIP stream graph (hipBLASLt FP8/BF16, rocBLAS, V17 MoE,
+// Verify Attn, EP4 xGMI, Prefill AR, custom HIP C++ kernels) directly into
+// raw HSA AQL dispatch packets + HBM3e kernargs via official ROCm
+// `hsa_ven_amd_loader` ELF `.note` metadata + `hsa_executable_get_symbol_by_name`.
+// Zero `hipGraphInstantiate` and zero `hipGraphLaunch`!
+// ---------------------------------------------------------------------------
+namespace {
+struct AqlMpReader {
+    const uint8_t* p;
+    const uint8_t* end;
+    uint8_t u8() { return p < end ? *p++ : 0; }
+    uint16_t u16() { uint16_t hi = u8(); return uint16_t((hi << 8) | u8()); }
+    uint32_t u32() { uint32_t hi = u16(); return (hi << 16) | u16(); }
+    uint64_t u64() { uint64_t hi = u32(); return (hi << 32) | u32(); }
+    bool read_uint(uint64_t& out) {
+        if (p >= end) return false;
+        uint8_t b = *p++;
+        if (b <= 0x7f) { out = b; return true; }
+        if (b == 0xcc) { out = u8(); return true; }
+        if (b == 0xcd) { out = u16(); return true; }
+        if (b == 0xce) { out = u32(); return true; }
+        if (b == 0xcf) { out = u64(); return true; }
+        if (b == 0xd0) { out = uint64_t(int64_t(int8_t(u8()))); return true; }
+        if (b == 0xd1) { out = uint64_t(int64_t(int16_t(u16()))); return true; }
+        if (b == 0xd2) { out = uint64_t(int64_t(int32_t(u32()))); return true; }
+        if (b == 0xd3) { out = uint64_t(int64_t(u64())); return true; }
+        if (b >= 0xe0) { out = uint64_t(int64_t(int8_t(b))); return true; }
+        return false;
+    }
+    bool read_str(std::string& out) {
+        if (p >= end) return false;
+        uint8_t b = *p++;
+        size_t len = 0;
+        if ((b & 0xe0) == 0xa0) len = b & 0x1f;
+        else if (b == 0xd9) len = u8();
+        else if (b == 0xda) len = u16();
+        else if (b == 0xdb) len = u32();
+        else return false;
+        if (p + len > end) return false;
+        out.assign(reinterpret_cast<const char*>(p), len);
+        p += len;
+        return true;
+    }
+    bool read_map_len(size_t& out) {
+        if (p >= end) return false;
+        uint8_t b = *p++;
+        if ((b & 0xf0) == 0x80) { out = b & 0x0f; return true; }
+        if (b == 0xde) { out = u16(); return true; }
+        if (b == 0xdf) { out = u32(); return true; }
+        return false;
+    }
+    bool read_arr_len(size_t& out) {
+        if (p >= end) return false;
+        uint8_t b = *p++;
+        if ((b & 0xf0) == 0x90) { out = b & 0x0f; return true; }
+        if (b == 0xdc) { out = u16(); return true; }
+        if (b == 0xdd) { out = u32(); return true; }
+        return false;
+    }
+    void skip() {
+        if (p >= end) return;
+        uint8_t b = *p++;
+        if (b <= 0x7f || b >= 0xe0) return;
+        if ((b & 0xe0) == 0xa0) { p += (b & 0x1f); return; }
+        if ((b & 0xf0) == 0x90) { size_t n = b & 0x0f; while (n--) skip(); return; }
+        if ((b & 0xf0) == 0x80) { size_t n = b & 0x0f; while (n--) { skip(); skip(); } return; }
+        switch (b) {
+            case 0xc0: case 0xc2: case 0xc3: return;
+            case 0xc4: p += u8(); return;
+            case 0xc5: p += u16(); return;
+            case 0xc6: p += u32(); return;
+            case 0xca: p += 4; return;
+            case 0xcb: p += 8; return;
+            case 0xcc: case 0xd0: p += 1; return;
+            case 0xcd: case 0xd1: p += 2; return;
+            case 0xce: case 0xd2: p += 4; return;
+            case 0xcf: case 0xd3: p += 8; return;
+            case 0xd4: p += 2; return;
+            case 0xd5: p += 3; return;
+            case 0xd6: p += 5; return;
+            case 0xd7: p += 9; return;
+            case 0xd8: p += 17; return;
+            case 0xd9: p += u8(); return;
+            case 0xda: p += u16(); return;
+            case 0xdb: p += u32(); return;
+            case 0xdc: { size_t n = u16(); while (n--) skip(); return; }
+            case 0xdd: { size_t n = u32(); while (n--) skip(); return; }
+            case 0xde: { size_t n = u16(); while (n--) { skip(); skip(); } return; }
+            case 0xdf: { size_t n = u32(); while (n--) { skip(); skip(); } return; }
+            case 0xc7: { size_t n = u8(); p += 1 + n; return; }
+            case 0xc8: { size_t n = u16(); p += 1 + n; return; }
+            case 0xc9: { size_t n = u32(); p += 1 + n; return; }
+        }
+    }
+};
+
+static void parse_amdgpu_elf_notes(
+    const uint8_t* elf, size_t sz,
+    std::unordered_map<std::string, FullMimoSwitchCtx::LowerKernelMeta>& out) {
+    if (!elf || sz < sizeof(Elf64_Ehdr) || memcmp(elf, ELFMAG, SELFMAG) != 0) return;
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(elf);
+    if (eh->e_phoff + size_t(eh->e_phnum) * eh->e_phentsize > sz) return;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        const auto* ph = reinterpret_cast<const Elf64_Phdr*>(elf + eh->e_phoff + size_t(i) * eh->e_phentsize);
+        if (ph->p_type != PT_NOTE || ph->p_offset + ph->p_filesz > sz) continue;
+        size_t pos = ph->p_offset, end = ph->p_offset + ph->p_filesz;
+        while (pos + sizeof(Elf64_Nhdr) <= end) {
+            const auto* nh = reinterpret_cast<const Elf64_Nhdr*>(elf + pos);
+            pos += sizeof(Elf64_Nhdr);
+            const char* nn = reinterpret_cast<const char*>(elf + pos);
+            pos += (nh->n_namesz + 3u) & ~3u;
+            const uint8_t* desc = elf + pos;
+            pos += (nh->n_descsz + 3u) & ~3u;
+            if (pos > end) break;
+            if (nh->n_type == 32 && nh->n_namesz >= 6 && memcmp(nn, "AMDGPU", 6) == 0) {
+                AqlMpReader r{desc, desc + nh->n_descsz};
+                size_t tn = 0;
+                if (!r.read_map_len(tn)) continue;
+                for (size_t ti = 0; ti < tn; ++ti) {
+                    std::string tk;
+                    if (!r.read_str(tk)) break;
+                    if (tk != "amdhsa.kernels") { r.skip(); continue; }
+                    size_t kn = 0;
+                    if (!r.read_arr_len(kn)) break;
+                    for (size_t ki = 0; ki < kn; ++ki) {
+                        size_t mn = 0;
+                        if (!r.read_map_len(mn)) break;
+                        std::string kname;
+                        FullMimoSwitchCtx::LowerKernelMeta km{};
+                        for (size_t mi = 0; mi < mn; ++mi) {
+                            std::string mk;
+                            if (!r.read_str(mk)) break;
+                            if (mk == ".name") r.read_str(kname);
+                            else if (mk == ".kernarg_segment_size") { uint64_t v = 0; r.read_uint(v); km.ksz = uint32_t(v); }
+                            else if (mk == ".args") {
+                                size_t an = 0;
+                                if (!r.read_arr_len(an)) break;
+                                for (size_t ai = 0; ai < an; ++ai) {
+                                    size_t am = 0;
+                                    if (!r.read_map_len(am)) break;
+                                    uint32_t off = 0, asz = 0;
+                                    std::string vk;
+                                    for (size_t aj = 0; aj < am; ++aj) {
+                                        std::string ak;
+                                        if (!r.read_str(ak)) break;
+                                        if (ak == ".offset") { uint64_t v = 0; r.read_uint(v); off = uint32_t(v); }
+                                        else if (ak == ".size") { uint64_t v = 0; r.read_uint(v); asz = uint32_t(v); }
+                                        else if (ak == ".value_kind") r.read_str(vk);
+                                        else r.skip();
+                                    }
+                                    if (vk == "by_value" || vk == "global_buffer") km.args.push_back({off, asz});
+                                    else if (vk == "hidden_block_count_x") km.bcx = int(off);
+                                    else if (vk == "hidden_block_count_y") km.bcy = int(off);
+                                    else if (vk == "hidden_block_count_z") km.bcz = int(off);
+                                    else if (vk == "hidden_group_size_x") km.gsx = int(off);
+                                    else if (vk == "hidden_group_size_y") km.gsy = int(off);
+                                    else if (vk == "hidden_group_size_z") km.gsz = int(off);
+                                    else if (vk == "hidden_remainder_x") km.remx = int(off);
+                                    else if (vk == "hidden_remainder_y") km.remy = int(off);
+                                    else if (vk == "hidden_remainder_z") km.remz = int(off);
+                                    else if (vk == "hidden_grid_dims") km.gd = int(off);
+                                }
+                            } else {
+                                r.skip();
+                            }
+                        }
+                        if (!kname.empty()) out[kname] = std::move(km);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void refresh_lco_metadata(FullMimoSwitchCtx* ctx) {
+    if (!ctx->amd_loader_ok) return;
+    ctx->amd_loader.hsa_ven_amd_loader_iterate_executables(
+        [](hsa_executable_t ex, void* d) -> hsa_status_t {
+            auto* c = reinterpret_cast<FullMimoSwitchCtx*>(d);
+            c->amd_loader.hsa_ven_amd_loader_executable_iterate_loaded_code_objects(
+                ex,
+                [](hsa_executable_t e, hsa_loaded_code_object_t lco, void* d2) -> hsa_status_t {
+                    auto* c2 = reinterpret_cast<FullMimoSwitchCtx*>(d2);
+                    if (c2->parsed_lcos.count(lco.handle)) return HSA_STATUS_SUCCESS;
+                    c2->parsed_lcos.insert(lco.handle);
+                    uint32_t stype = 0;
+                    c2->amd_loader.hsa_ven_amd_loader_loaded_code_object_get_info(
+                        lco, HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_TYPE, &stype);
+                    if (stype == HSA_VEN_AMD_LOADER_CODE_OBJECT_STORAGE_TYPE_MEMORY) {
+                        uint64_t base = 0, sz = 0;
+                        c2->amd_loader.hsa_ven_amd_loader_loaded_code_object_get_info(
+                            lco, HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_MEMORY_BASE, &base);
+                        c2->amd_loader.hsa_ven_amd_loader_loaded_code_object_get_info(
+                            lco, HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_MEMORY_SIZE, &sz);
+                        if (base && sz) {
+                            Dl_info mdi{};
+                            if (dladdr(reinterpret_cast<void*>(base), &mdi) && mdi.dli_fbase) {
+                                c2->exec_fbase[e.handle] = mdi.dli_fbase;
+                            }
+                            auto& em = c2->exec_metas[e.handle];
+                            parse_amdgpu_elf_notes(reinterpret_cast<const uint8_t*>(base), size_t(sz), em);
+                            for (const auto& [k, v] : em) {
+                                c2->lco_metas.try_emplace(k, v);
+                            }
+                        }
+                    }
+                    return HSA_STATUS_SUCCESS;
+                },
+                c);
+            return HSA_STATUS_SUCCESS;
+        },
+        ctx);
+}
+
+static bool resolve_lowered_kernel(
+    FullMimoSwitchCtx* ctx, int g, const void* func_ptr, bool is_extra, hipStream_t stream,
+    FullMimoSwitchCtx::LowerKernelInfo& out) {
+    const uint64_t fkey = (reinterpret_cast<uint64_t>(func_ptr) << 1) | (is_extra ? 1ull : 0ull);
+    if (auto it = ctx->lower_kcache[g].find(fkey); it != ctx->lower_kcache[g].end()) {
+        out = it->second;
+        return true;
+    }
+    const char* kname = is_extra
+        ? (ctx->fn_hip_kname_ref ? ctx->fn_hip_kname_ref(reinterpret_cast<const hipFunction_t>(const_cast<void*>(func_ptr))) : nullptr)
+        : (ctx->fn_hip_kname_by_ptr ? ctx->fn_hip_kname_by_ptr(func_ptr, stream) : nullptr);
+    if (!kname || !kname[0]) return false;
+
+    void* want_fbase = nullptr;
+    if (!is_extra && func_ptr) {
+        Dl_info fdi{};
+        if (dladdr(func_ptr, &fdi)) want_fbase = fdi.dli_fbase;
+    }
+
+    auto find_in_execs = [&](bool require_fbase_match) -> std::pair<FullMimoSwitchCtx::LowerKernelInfo, uint64_t> {
+        struct FindSym {
+            FullMimoSwitchCtx* ctx;
+            hsa_agent_t gpu;
+            std::string kd;
+            void* want_fbase;
+            bool req_match;
+            FullMimoSwitchCtx::LowerKernelInfo info{};
+            uint64_t ex_handle = 0;
+        } fs{ctx, ctx->gpu[g], std::string(kname) + ".kd", want_fbase, require_fbase_match, {}, 0};
+        ctx->amd_loader.hsa_ven_amd_loader_iterate_executables(
+            [](hsa_executable_t ex, void* d) -> hsa_status_t {
+                auto* s = reinterpret_cast<FindSym*>(d);
+                if (s->info.kobj) return HSA_STATUS_SUCCESS;
+                if (s->req_match && s->want_fbase) {
+                    auto fit = s->ctx->exec_fbase.find(ex.handle);
+                    if (fit == s->ctx->exec_fbase.end() || fit->second != s->want_fbase) {
+                        return HSA_STATUS_SUCCESS;
+                    }
+                }
+                hsa_executable_symbol_t sym{};
+                if (hsa_executable_get_symbol_by_name(ex, s->kd.c_str(), &s->gpu, &sym) == HSA_STATUS_SUCCESS) {
+                    hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &s->info.kobj);
+                    hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &s->info.grp);
+                    hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE, &s->info.prv);
+                    hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE, &s->info.ksz);
+                    s->ex_handle = ex.handle;
+                }
+                return HSA_STATUS_SUCCESS;
+            },
+            &fs);
+        return {fs.info, fs.ex_handle};
+    };
+
+    if (!is_extra && want_fbase) {
+        // Ensure exec_fbase table includes any freshly loaded .so executables
+        bool has_fbase = false;
+        for (const auto& [eh, fb] : ctx->exec_fbase) {
+            if (fb == want_fbase) { has_fbase = true; break; }
+        }
+        if (!has_fbase) refresh_lco_metadata(ctx);
+    }
+
+    auto [info, ex_handle] = find_in_execs(/*require_fbase_match=*/(!is_extra && want_fbase != nullptr));
+    if (!info.kobj) {
+        refresh_lco_metadata(ctx);
+        std::tie(info, ex_handle) = find_in_execs(/*require_fbase_match=*/(!is_extra && want_fbase != nullptr));
+    }
+    if (!info.kobj && !is_extra && want_fbase != nullptr) {
+        // Fallback if executable was loaded from heap buffer instead of mapped .so
+        std::tie(info, ex_handle) = find_in_execs(/*require_fbase_match=*/false);
+    }
+    if (!info.kobj) return false;
+
+    if (!is_extra) {
+        const FullMimoSwitchCtx::LowerKernelMeta* mptr = nullptr;
+        if (auto eit = ctx->exec_metas.find(ex_handle); eit != ctx->exec_metas.end()) {
+            if (auto mit = eit->second.find(kname); mit != eit->second.end()) mptr = &mit->second;
+        }
+        if (!mptr) {
+            refresh_lco_metadata(ctx);
+            if (auto eit = ctx->exec_metas.find(ex_handle); eit != ctx->exec_metas.end()) {
+                if (auto mit = eit->second.find(kname); mit != eit->second.end()) mptr = &mit->second;
+            }
+        }
+        if (!mptr) {
+            if (auto mit = ctx->lco_metas.find(kname); mit != ctx->lco_metas.end()) mptr = &mit->second;
+        }
+        if (!mptr) return false;
+        info.meta = *mptr;
+        info.has_meta = true;
+    }
+    ctx->lower_kcache[g].emplace(fkey, info);
+    out = std::move(info);
+    return true;
+}
+}  // namespace
+
+extern "C" int full4g_prog_lower_graph(int prog_id, int g, void* hip_graph_ptr, void* hip_stream_ptr) {
+    if (!gf || g < 0 || g >= NGPU || !hip_graph_ptr || !gf->amd_loader_ok) return -1;
+    auto it = gf->progs.find(prog_id);
+    if (it == gf->progs.end() || it->second->finalized) return -2;
+    auto& prog = *it->second;
+    hipGraph_t graph = reinterpret_cast<hipGraph_t>(hip_graph_ptr);
+    hipStream_t stream = reinterpret_cast<hipStream_t>(hip_stream_ptr);
+
+    size_t nn = 0, ne = 0;
+    if (hipGraphGetNodes(graph, nullptr, &nn) != hipSuccess || nn == 0) return -3;
+    if (hipGraphGetEdges(graph, nullptr, nullptr, &ne) != hipSuccess) return -4;
+    std::vector<hipGraphNode_t> nodes(nn), ef(ne), et(ne);
+    if (hipGraphGetNodes(graph, nodes.data(), &nn) != hipSuccess) return -5;
+    if (ne > 0 && hipGraphGetEdges(graph, ef.data(), et.data(), &ne) != hipSuccess) return -6;
+
+    std::unordered_map<hipGraphNode_t, int> idx_of;
+    idx_of.reserve(nn * 2);
+    for (size_t i = 0; i < nn; ++i) idx_of[nodes[i]] = int(i);
+    std::vector<int> indeg(nn, 0);
+    std::vector<std::vector<int>> adj(nn);
+    for (size_t e = 0; e < ne; ++e) {
+        auto iu = idx_of.find(ef[e]);
+        auto iv = idx_of.find(et[e]);
+        if (iu != idx_of.end() && iv != idx_of.end()) {
+            adj[iu->second].push_back(iv->second);
+            indeg[iv->second]++;
+        }
+    }
+    std::vector<int> order;
+    order.reserve(nn);
+    for (size_t i = 0; i < nn; ++i) if (indeg[i] == 0) order.push_back(int(i));
+    for (size_t q = 0; q < order.size(); ++q) {
+        for (int v : adj[order[q]]) {
+            if (--indeg[v] == 0) order.push_back(v);
+        }
+    }
+    if (order.size() != nn) return -7;
+
+    auto& dyn = prog.h_ka_dyn[g];
+    const bool first_in_prog = prog.h_ops[g].empty();
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+        hipGraphNode_t node = nodes[order[oi]];
+        hipGraphNodeType nt{};
+        if (hipGraphNodeGetType(node, &nt) != hipSuccess) return -8;
+        if (nt == hipGraphNodeTypeEmpty) continue;
+        if (nt != hipGraphNodeTypeKernel) {
+            fprintf(stderr, "FATAL: full4g_prog_lower_graph unsupported non-kernel node type=%d at op %zu/%zu on GPU %d\n",
+                    int(nt), oi, order.size(), g);
+            return -9;
+        }
+        hipKernelNodeParams kp{};
+        if (hipGraphKernelNodeGetParams(node, &kp) != hipSuccess) return -10;
+        const bool is_extra = (kp.extra != nullptr);
+        FullMimoSwitchCtx::LowerKernelInfo ki{};
+        if (!resolve_lowered_kernel(gf, g, kp.func, is_extra, stream, ki)) {
+            fprintf(stderr, "FATAL: full4g_prog_lower_graph failed to resolve kernel at op %zu/%zu (extra=%d) on GPU %d\n",
+                    oi, order.size(), is_extra ? 1 : 0, g);
+            return -11;
+        }
+        size_t req_bytes = std::max<size_t>(ki.ksz, 256);
+        void* extra_src = nullptr;
+        size_t extra_sz = 0;
+        if (is_extra) {
+            for (int k = 0; kp.extra[k] != HIP_LAUNCH_PARAM_END; k += 2) {
+                if (kp.extra[k] == HIP_LAUNCH_PARAM_BUFFER_POINTER) extra_src = kp.extra[k + 1];
+                else if (kp.extra[k] == HIP_LAUNCH_PARAM_BUFFER_SIZE) extra_sz = *reinterpret_cast<size_t*>(kp.extra[k + 1]);
+            }
+            if (!extra_src || extra_sz == 0) return -12;
+            req_bytes = std::max(req_bytes, extra_sz);
+        } else {
+            req_bytes = std::max<size_t>(req_bytes, ki.meta.ksz);
+        }
+        const size_t aligned_bytes = (req_bytes + 63u) & ~size_t(63u);
+        const size_t dyn_off = dyn.size();
+        dyn.resize(dyn_off + aligned_bytes, 0);
+        uint8_t* dst = dyn.data() + dyn_off;
+
+        const uint16_t dims = (kp.gridDim.z > 1 || kp.blockDim.z > 1) ? 3u
+                            : ((kp.gridDim.y > 1 || kp.blockDim.y > 1) ? 2u : 1u);
+        if (is_extra) {
+            memcpy(dst, extra_src, extra_sz);
+        } else {
+            if (!kp.kernelParams && !ki.meta.args.empty()) return -13;
+            for (size_t a = 0; a < ki.meta.args.size(); ++a) {
+                const auto& ad = ki.meta.args[a];
+                if (size_t(ad.off) + ad.sz > aligned_bytes) return -14;
+                memcpy(dst + ad.off, kp.kernelParams[a], ad.sz);
+            }
+            if (ki.meta.bcx >= 0) memcpy(dst + ki.meta.bcx, &kp.gridDim.x, 4);
+            if (ki.meta.bcy >= 0) memcpy(dst + ki.meta.bcy, &kp.gridDim.y, 4);
+            if (ki.meta.bcz >= 0) memcpy(dst + ki.meta.bcz, &kp.gridDim.z, 4);
+            const uint16_t bdx = uint16_t(kp.blockDim.x), bdy = uint16_t(kp.blockDim.y), bdz = uint16_t(kp.blockDim.z);
+            if (ki.meta.gsx >= 0) memcpy(dst + ki.meta.gsx, &bdx, 2);
+            if (ki.meta.gsy >= 0) memcpy(dst + ki.meta.gsy, &bdy, 2);
+            if (ki.meta.gsz >= 0) memcpy(dst + ki.meta.gsz, &bdz, 2);
+            if (ki.meta.gd  >= 0) memcpy(dst + ki.meta.gd,  &dims, 2);
+        }
+
+        AqlOpDesc op{};
+        op.kobj = ki.kobj;
+        op.karg = dyn_off;
+        op.gx = kp.gridDim.x; op.gy = kp.gridDim.y; op.gz = kp.gridDim.z;
+        op.wg_x = uint16_t(kp.blockDim.x);
+        op.wg_y = uint16_t(kp.blockDim.y);
+        op.wg_z = uint16_t(kp.blockDim.z);
+        op.dims = dims;
+        op.prv = ki.prv;
+        op.grp = std::max(ki.grp, kp.sharedMemBytes);
+        op.barrier = 1u;
+        // First op acquires SYSTEM (sees host pinned writes / H2D state sync);
+        // subsequent ops use AGENT acquire + AGENT release (matches HIP graph L2 coherence across XCDs).
+        op.acq_scope = (first_in_prog && oi == 0) ? uint16_t(HSA_FENCE_SCOPE_SYSTEM) : uint16_t(HSA_FENCE_SCOPE_AGENT);
+        op.rel_scope = uint16_t(HSA_FENCE_SCOPE_AGENT);
+        op.flags = 2u;  // bit1 = karg is offset in d_ka_dyn[g]
+        prog.h_ops[g].push_back(op);
+    }
     return 0;
 }
 
@@ -2310,16 +2787,29 @@ extern "C" int full4g_prog_finalize(int prog_id) {
     auto& prog = *it->second;
     if (prog.finalized) return 0;
     for (int g = 0; g < NGPU; ++g) {
-        const size_t n = prog.h_ka[g].size();
-        if (n == 0) continue;
         (void)hipSetDevice(g);
-        if (hipMalloc(&prog.d_ka[g], n * sizeof(KernArgSlot)) != hipSuccess) return -3;
-        if (hipMemcpy(prog.d_ka[g], prog.h_ka[g].data(), n * sizeof(KernArgSlot), hipMemcpyHostToDevice) != hipSuccess) return -4;
+        const size_t n = prog.h_ka[g].size();
+        if (n > 0) {
+            if (hipMalloc(&prog.d_ka[g], n * sizeof(KernArgSlot)) != hipSuccess) return -3;
+            if (hipMemcpy(prog.d_ka[g], prog.h_ka[g].data(), n * sizeof(KernArgSlot), hipMemcpyHostToDevice) != hipSuccess) return -4;
+        }
+        const size_t dyn_b = prog.h_ka_dyn[g].size();
+        if (dyn_b > 0) {
+            if (hipMalloc(&prog.d_ka_dyn[g], dyn_b) != hipSuccess) return -5;
+            if (hipMemcpy(prog.d_ka_dyn[g], prog.h_ka_dyn[g].data(), dyn_b, hipMemcpyHostToDevice) != hipSuccess) return -6;
+        }
         for (auto& op : prog.h_ops[g]) {
-            op.karg = reinterpret_cast<uint64_t>(prog.d_ka[g] + op.karg);
+            if (op.flags & 2u) {
+                op.karg = reinterpret_cast<uint64_t>(prog.d_ka_dyn[g] + op.karg);
+                op.flags &= ~2u;
+            } else {
+                op.karg = reinterpret_cast<uint64_t>(prog.d_ka[g] + op.karg);
+            }
         }
         prog.h_ka[g].clear();
         prog.h_ka[g].shrink_to_fit();
+        prog.h_ka_dyn[g].clear();
+        prog.h_ka_dyn[g].shrink_to_fit();
     }
     prog.finalized = true;
     return 0;

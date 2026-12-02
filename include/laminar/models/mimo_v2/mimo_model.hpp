@@ -538,12 +538,6 @@ private:
         int32_t* br_step_idx = nullptr;          // [1] burst step index 0..MAX_BURST-1
         uint8_t* br_ipc_buf = nullptr;           // xGMI IPC buffer for tp4_verify_reject_advance + tp4_draft_post_advance
         uint32_t* br_ctl = nullptr;              // [64] epoch ctl for br_ipc_buf
-        int32_t* br_ring_acc_lens = nullptr;     // [8 * 64] GPU output ring (per DP rank)
-        int32_t* br_ring_tokens = nullptr;       // [8 * 64 * 8] GPU output ring (per DP rank)
-        int32_t* br_final_drafts = nullptr;      // [64 * 7] GPU final drafts (per DP rank)
-        float* br_ep_hist = nullptr;             // [64 * kMaxGpus] online MoE EP-rank affinity histogram
-        uint64_t* br_hot_mask = nullptr;         // [64 * 4] online MoE 256-bit hot-expert mask
-        hipEvent_t br_done_ev = nullptr;         // Completion event for async shadow streaming
         // GPU-side logit transform buffers (bitmask + sparse penalties + sparse logit_bias -> zero 300MB D2H!)
         gpu::GpuLogitRowTransform* lt_rows = nullptr;  // [1024]
         int32_t* lt_bitmasks = nullptr;                // dynamic [lt_bitmasks_cap]
@@ -650,12 +644,11 @@ private:
         bool resume_from_phase_b = false);
     void materialize_dflash_ctx_kv(int M, bool sync_after = true, bool from_bulk = false, int stream_sel = -1);
     int choose_batch_block_size(const std::vector<GenerationRequest*>& reqs) const;
-    void capture_or_launch_verify_graph(int B, int block_size, int head_mode);
-    void capture_or_launch_draft_graph(int B, int draft_block_size);
-    void capture_or_launch_mega_step_graph(int B_pad, int block_size, int head_mode, ExecutionLane lane = ExecutionLane::FullChip);
-    int get_or_build_batch_aql_prog(int B_pad, int W, ExecutionLane lane);
-    bool can_use_batch_aql(int B_pad, int W, int head_mode) const;
-    void sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan = nullptr, ExecutionLane lane = ExecutionLane::FullChip);
+    void launch_verify_aql(int B, int block_size, int head_mode);
+    void launch_draft_aql(int B, int draft_block_size);
+    int get_or_build_batch_aql_prog(int B_pad, int W, int head_mode, ExecutionLane lane);
+    int get_or_build_dp4_aql_prog(int B_local_pad, int W, int head_mode);
+    bool sync_gpu_resident_batch_state(const std::vector<GenerationRequest*>& reqs, const ElasticSpecPlan* elastic_plan = nullptr, ExecutionLane lane = ExecutionLane::FullChip);
     void invalidate_gpu_resident_batch_state();
     void run_dflash_draft_batch(
         const std::vector<GenerationRequest*>& reqs,
@@ -673,9 +666,8 @@ private:
     void ensure_kv_on_dp4(const std::vector<GenerationRequest*>& reqs);
     void ensure_kv_on_tp4(GenerationRequest& req);
     void ensure_kv_on_tp4_batch(const std::vector<GenerationRequest*>& reqs);
-    void capture_or_launch_dp4_verify_graph(int B_local_pad, int head_mode);
-    void capture_or_launch_dp4_draft_graph(int B_local_pad);
-    void capture_or_launch_dp4_mega_step_graph(int B_local_pad, int block_size, int head_mode);
+    void launch_dp4_verify_aql(int B_local_pad, int head_mode);
+    void launch_dp4_draft_aql(int B_local_pad);
     void materialize_dp4_dflash_ctx_kv(int M_local, bool sync_after = true);
     void run_dp4_dflash_draft_batch(
         const std::array<std::vector<GenerationRequest*>, kMaxGpus>& rank_reqs,
@@ -683,7 +675,7 @@ private:
         const std::array<std::vector<int>, kMaxGpus>& rank_new_prefs,
         int B_local_pad,
         std::array<std::vector<std::vector<int32_t>>, kMaxGpus>& out_drafts);
-    void sync_dp4_resident_batch_state(
+    bool sync_dp4_resident_batch_state(
         const std::array<std::vector<GenerationRequest*>, kMaxGpus>& rank_reqs,
         const ElasticSpecPlan* elastic_plan,
         const std::unordered_map<const GenerationRequest*, int>& req_to_idx);
@@ -785,19 +777,14 @@ private:
     uint8_t* pfar_ipc_ptrs_[kMaxGpus]{};
     uint8_t* br_ipc_ptrs_[kMaxGpus]{};
     uint8_t* bulk_pfar_ipc_ptrs_[kMaxGpus]{};
-    // Per-bucket HIP Graph cache for bs=2..64 target verify + 5L DFlash (zero CPU launch overhead!)
-    struct BatchGraphSlot {
-        bool captured = false;
-        hipGraphExec_t exec[kMaxGpus]{};
-        hipGraph_t graph[kMaxGpus]{};
-    };
-    std::unordered_map<int, BatchGraphSlot> verify_graphs_;
-    std::unordered_map<int, BatchGraphSlot> draft_graphs_;
-    std::unordered_map<int, BatchGraphSlot> mega_step_graphs_;
-    std::unordered_map<int, int> batch_aql_progs_;  // key=(B_pad,W,lane) -> zero-graph multi-program AQL id (M<=16 greedy)
-    std::unordered_map<int, BatchGraphSlot> dp4_verify_graphs_;
-    std::unordered_map<int, BatchGraphSlot> dp4_draft_graphs_;
-    std::unordered_map<int, BatchGraphSlot> dp4_mega_step_graphs_;
+    // Zero-Graph HSA/AQL Multi-Program Caches across ALL TP4 (B=1..64) & DP4+EP4 (B=65..256+) paths!
+    // Zero hipGraphInstantiate / hipGraphLaunch anywhere in Laminar!
+    std::unordered_map<int, int> verify_aql_progs_;     // key=(B,W,head_mode) -> AQL id (slow-path verify w/ grammar/penalties)
+    std::unordered_map<int, int> draft_aql_progs_;      // key=(B,W) -> AQL id (post-prefill / slow-path DFlash draft)
+    std::unordered_map<int, int> batch_aql_progs_;      // key=(B_pad,W,head_mode,lane) -> AQL id (ALL TP4 B=1..64!)
+    std::unordered_map<int, int> dp4_verify_aql_progs_; // key=(B_local_pad,head_mode) -> AQL id (DP4 slow-path verify)
+    std::unordered_map<int, int> dp4_draft_aql_progs_;  // key=B_local_pad -> AQL id (DP4 post-prefill / slow-path draft)
+    std::unordered_map<int, int> dp4_batch_aql_progs_;  // key=(B_local_pad,W,head_mode) -> AQL id (ALL DP4+EP4 B=65..256+!)
 
     // Pinned host staging & output buffers (zero pageable hipMemcpyAsync!)
     static constexpr int MAX_GPU_BURST = 8;
@@ -807,7 +794,7 @@ private:
         int32_t* cand_tokens = nullptr;      // [tp_size * 64 * 8]
         gpu::GpuSamplingParam* sp = nullptr; // [tp_size * 64]
         int32_t* active_b = nullptr;         // [tp_size]
-        int32_t* step_zero = nullptr;        // [1]
+        int32_t* step_zero = nullptr;        // [tp_size] per-rank mapped step counter for zero-copy AQL bursts
         int32_t* slot_stage = nullptr;       // [tp_size * max_pos_] pinned scratch for zero-sync batched KV slot uploads
         size_t slot_stage_cap = 0;
         int32_t* ring_acc_lens = nullptr;    // [tp_size * MAX_GPU_BURST * 64]
@@ -852,8 +839,6 @@ private:
     struct InflightBatch {
         bool active = false;
         bool is_dp4 = false;
-        bool is_aql = false;
-        bool last_is_aql = false;
         bool last_is_dp4 = false;
         ExecutionLane lane = ExecutionLane::FullChip;
         ExecutionLane last_lane = ExecutionLane::FullChip;
