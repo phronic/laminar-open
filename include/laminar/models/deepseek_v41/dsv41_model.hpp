@@ -75,7 +75,7 @@ public:
     static constexpr int KV_PAGE_STRIDE = 37440;     // KVLayout.V4 page_bytes(64) = ceil(64*584/576)*576
     static constexpr int IDX_PAGE_SIZE = 64;
     static constexpr int IDX_PAGE_STRIDE = 4352;     // 64 * 68 bytes
-    static constexpr int MAX_BATCH = 64;
+    static constexpr int MAX_BATCH = 256;
     static constexpr int MAX_VERIFY_ROWS = 48;       // up to B=8 * 6 = 48 for fused megakernel verify
     static constexpr int MAX_PREFILL_CHUNK = 4096;
     static constexpr int MAX_PREFILL_MOE_TILE = 4096; // matches dsv41_mxfp4_moe::MAX_ROWS (BM=64 single-sweep!)
@@ -205,6 +205,15 @@ private:
         float* wo_a_scale = nullptr;             // FP32 [64, 128]
         uint8_t* wo_b_pack = nullptr;            // packed FNUZ [5120, 2048]
         float* wo_b_scale = nullptr;             // FP32 [160, 64]
+        // Per-row E4M3FNUZ prefill weights (zero per-layer dequant, native MI325X FP8 hipBLASLt GEMMs!)
+        uint8_t* wqkv_a_fp8 = nullptr;           // [1792, 5120] E4M3FNUZ
+        float* wqkv_a_fp8_s = nullptr;           // [1792] FP32
+        uint8_t* wq_b_fp8 = nullptr;             // [8192, 1280] E4M3FNUZ
+        float* wq_b_fp8_s = nullptr;             // [8192] FP32
+        uint8_t* wo_a_fp8 = nullptr;             // [2048, 4096] E4M3FNUZ (2 x [1024, 4096])
+        float* wo_a_fp8_s = nullptr;             // [2048] FP32
+        uint8_t* wo_b_fp8 = nullptr;             // [5120, 2048] E4M3FNUZ
+        float* wo_b_fp8_s = nullptr;             // [5120] FP32
 
         // mHC (attn & ffn)
         uint16_t* hc_attn_fn_bf16 = nullptr;     // [24, 20480] BF16 (fast MFMA prefill)
@@ -231,6 +240,10 @@ private:
         float* sh_s13_pack = nullptr;            // FP32 [36, 160]
         uint8_t* sh_w2_pack = nullptr;           // shared expert down packed FNUZ [5120, 576 -> K_pad=640]
         float* sh_s2_pack = nullptr;             // FP32 [160, 20]
+        uint8_t* sh_w13_fp8 = nullptr;           // [1152, 5120] E4M3FNUZ
+        float* sh_s13_fp8 = nullptr;             // [1152] FP32
+        uint8_t* sh_w2_fp8 = nullptr;            // [5120, 576] E4M3FNUZ
+        float* sh_s2_fp8 = nullptr;              // [5120] FP32
 
         // Compressor (kv_source_layer_ids: 2, 8, 14, 20)
         int compress_ratio = 0;
@@ -244,15 +257,20 @@ private:
         // Indexer (index_source_layer_ids: 2, 8, 14, 20, 24, 28, 32, 36)
         uint8_t* idx_wqb_pack = nullptr;         // packed FNUZ [4096, 1280]
         float* idx_wqb_scale = nullptr;          // FP32 [128, 40]
+        uint8_t* idx_wqb_fp8 = nullptr;          // [4096, 1280] E4M3FNUZ
+        float* idx_wqb_fp8_s = nullptr;          // [4096] FP32
         uint16_t* idx_wk_raw = nullptr;          // [128, 512] BF16 (kv_source only)
         uint16_t* idx_wk_pack = nullptr;
         float* idx_k_norm = nullptr;             // [128] FP32 (required by dsv41_compress_index)
         uint16_t* idx_weights_proj_pack = nullptr;
+        uint16_t* idx_weights_proj_raw = nullptr; // [32, 5120] BF16 for fast BLAS prefill RAD weights_proj
 
         // Engram (layers 1, 14): K-sharded wkv slice `[25600, 1536]` on GPU!
         int engram_idx = -1;                     // 0 for L1, 1 for L14
         uint8_t* eng_wkv_pack = nullptr;         // packed FNUZ [25600, 1536] (rank's 6-col K-slice!)
         float* eng_wkv_scale = nullptr;          // FP32 [800, 48]
+        uint8_t* eng_wkv_fp8 = nullptr;          // [25600, 1536] E4M3FNUZ
+        float* eng_wkv_fp8_s = nullptr;          // [25600] FP32
         uint16_t* eng_q_w = nullptr;             // [4, 5120] BF16
         uint16_t* eng_k_w = nullptr;             // [4, 5120] BF16
 
@@ -260,8 +278,12 @@ private:
         uint16_t* mtp_main_norm = nullptr;       // stage 0: [5120] BF16
         uint8_t* mtp_main_proj_pack = nullptr;   // stage 0: [5120, 15360] FNUZ packed
         float* mtp_main_proj_scale = nullptr;    // stage 0: [160, 480] FP32
+        uint8_t* mtp_main_proj_fp8 = nullptr;    // stage 0: [5120, 15360] per-row E4M3FNUZ
+        float* mtp_main_proj_fp8_s = nullptr;    // stage 0: [5120] FP32
         uint8_t* mtp_wkv_only_pack = nullptr;    // all 3 stages: [512, 5120] FNUZ packed (for commit_kv_3stage)
         float* mtp_wkv_only_scale = nullptr;     // [16, 160] FP32
+        uint8_t* mtp_wkv_only_fp8 = nullptr;     // all 3 stages: [512, 5120] per-row E4M3FNUZ
+        float* mtp_wkv_only_fp8_s = nullptr;     // [512] FP32
     };
 
     struct PerGpuState {
@@ -300,6 +322,8 @@ private:
         uint8_t* ipc_aux = nullptr;
         uint8_t* ipc_tv_w8a16 = nullptr;
         uint8_t* ipc_markov = nullptr;
+        uint8_t* ipc_prefill_ar = nullptr;
+        uint32_t* ctl_prefill_ar = nullptr;      // [64] ctl[0]=1
 
         // Megakernel control/scratch workspaces (decode/verify M <= 48 + prefill M <= 4096)
         uint32_t* ctl_af = nullptr;              // [64] ctl[0]=1
@@ -334,8 +358,10 @@ private:
         uint16_t* dequant_scratch = nullptr;     // [48 MiB BF16] reusable prefill FP8/MXFP4 dequant scratch
         float* f32_scratch = nullptr;            // [MAX_PREFILL_CHUNK * 5120] FP32 scratch (mHC/MoE accum)
         float* lm_logits_f32 = nullptr;          // [MAX_VERIFY_ROWS, shard_rows] FP32
-        uint16_t* draft_logits_bf16 = nullptr;   // [MAX_VERIFY_ROWS, shard_rows] BF16
+        uint16_t* draft_logits_bf16 = nullptr;   // [MAX_BATCH * DSPARK_BLOCK, shard_rows] BF16 (high-batch DSpark!)
         float* draft_logits_f32 = nullptr;       // [MAX_VERIFY_ROWS, shard_rows] FP32
+        float* hb_argmax_val = nullptr;          // [MAX_BATCH * DSPARK_VERIFY_W] FP32 per-shard max logit
+        int32_t* hb_argmax_idx = nullptr;        // [MAX_BATCH * DSPARK_VERIFY_W] int32 per-shard winning global vocab id
 
         // mHC per-sublayer buffers
         float* pre_buf_a = nullptr;              // [MAX_PREFILL_CHUNK, 4]
@@ -377,6 +403,9 @@ private:
         uint16_t* prefill_comp_kv = nullptr;     // [MAX_PREFILL_CHUNK, 1024]
         int32_t* prefill_tok_idx = nullptr;      // [MAX_PREFILL_CHUNK]
         uint16_t* prefill_ar_peer = nullptr;     // [MAX_PREFILL_CHUNK, 25600]
+        uint8_t* pf_x_fp8 = nullptr;             // [MAX_PREFILL_CHUNK, 8192] E4M3FNUZ (reusable activation scratch)
+        float* pf_x_fp8_s = nullptr;             // [MAX_PREFILL_CHUNK * 2] FP32 per-row scales (g0 + g1)
+        float* prefill_res_rsqrt = nullptr;      // [MAX_PREFILL_CHUNK] cached rsqrt(mean(res_hc^2)+eps)
 
         // MoE scratch
         int32_t* moe_ids = nullptr;              // [MAX_PREFILL_CHUNK, 6]
@@ -504,9 +533,23 @@ private:
         int32_t* aql_engram_hist = nullptr;      // [DSV41_AQL_MAX_BATCH * 4]
         int32_t* aql_burst_step_idx = nullptr;   // [1]
         int32_t* aql_burst_acc_counts = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH]
-        int32_t* aql_burst_acc_tokens = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W]
+        int32_t* aql_burst_acc_tokens = nullptr; // [DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSV41_AQL_MAX_ACC_STRIDE]
+        float* aql_markov_margins = nullptr;     // [DSV41_AQL_MAX_BATCH * DSPARK_BLOCK] exact top1-top2 logit margins
+        int32_t* aql_valid_rows_mask = nullptr;  // [4] {M_active_or_-1, mask_lo, mask_hi, 0} GPU-resident MoE compaction/mask
+        int32_t* aql_active_w = nullptr;         // [DSV41_AQL_MAX_BATCH] active verified rows per request (1..12)
+        int32_t* aql_req_row_start = nullptr;    // [DSV41_AQL_MAX_BATCH] ragged row start offset per request
+        int32_t* aql_ngram_ring = nullptr;       // [DSV41_AQL_MAX_BATCH * DSV41_AQL_NGRAM_CAP] GPU token ring for N-gram suffix extension
+        int32_t* aql_ngram_len = nullptr;        // [DSV41_AQL_MAX_BATCH] valid token count in aql_ngram_ring
+        // GPU-resident Tree Speculative Verification buffers (B=1..2, W=8/12/16, 100% lossless!)
+        int32_t* aql_tree_out = nullptr;         // [2 * 3 * 16] {tok[W], parent[W], depth[W]} per req from Markov tree
+        int32_t* aql_tree_parent = nullptr;      // [2 * 16] active verify rows' local parent indices
+        float* c2_kv_score_tree[3]{};            // [3] x [32 * 1024] per-C2-source scratch for race-free tree state compaction
+        uint8_t** d_swa_kv_ptrs = nullptr;       // [40] device pointer table for parallel KV compaction
+        uint8_t** d_comp_kv_ptrs = nullptr;      // [4] device pointer table: comp_kv_cache[0..3]
+        uint8_t** d_idx_k_ptrs = nullptr;        // [4] device pointer table: idx_k_cache[0..3]
+        float** d_c2_state_ptrs = nullptr;       // [3] device pointer table: c2_state_pool[0..2]
+        const float** d_c2_scratch_ptrs = nullptr; // [3] device pointer table: c2_kv_score_tree[0..2]
     };
-
     // Host zero-copy Engram table (2 layers: L1 & L14, pinned host memory with HIP device pointer!)
     struct HostEngramTable {
         int layer_id = -1;
@@ -539,6 +582,7 @@ private:
 
     // Pinned host staging buffer for zero-overhead H2D/D2H on verify/draft/burst steps
     struct PinnedStepStaging {
+        static constexpr int kMaxHbRows = MAX_BATCH * DSPARK_VERIFY_W;  // 1536
         int32_t ids[MAX_VERIFY_ROWS];
         int32_t pos[MAX_VERIFY_ROWS];
         int32_t loc[MAX_VERIFY_ROWS];
@@ -547,10 +591,38 @@ private:
         int64_t tv_cand[MAX_VERIFY_ROWS];
         int32_t engram_hist[DSV41_AQL_MAX_BATCH * 4];
         int32_t burst_step_zero;
+        int32_t valid_rows_all[4];
+        int32_t active_w_all[DSV41_AQL_MAX_BATCH];
+        int32_t req_row_start_all[DSV41_AQL_MAX_BATCH];
+        int32_t tree_parent[MAX_VERIFY_ROWS];
+        int32_t ngram_ring[DSV41_AQL_MAX_BATCH * DSV41_AQL_NGRAM_CAP];
+        int32_t ngram_len[DSV41_AQL_MAX_BATCH];
         int32_t burst_acc_counts[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH];
-        int32_t burst_acc_tokens[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSPARK_VERIFY_W];
+        int32_t burst_acc_tokens[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSV41_AQL_MAX_ACC_STRIDE];
         int64_t argmax_out[MAX_VERIFY_ROWS];
         int64_t draft_out[16 * 8];
+        // Pinned staging for High-Batch TP4 (B=9..256, zero pageable H2D/D2H stalls!)
+        int32_t hb_ids[kMaxHbRows];
+        int32_t hb_pos[kMaxHbRows];
+        int32_t hb_loc[kMaxHbRows];
+        int32_t hb_req[kMaxHbRows];
+        int32_t hb_c2_loc[kMaxHbRows];
+        int32_t hb_kpos[kMaxHbRows];
+        int32_t hb_kslot[kMaxHbRows];
+        int32_t hb_engram_hist[MAX_BATCH * 4];
+        int32_t hb_keep[kMaxHbRows];
+        int32_t hb_cp[kMaxHbRows];
+        int32_t hb_cl[kMaxHbRows];
+        int32_t hb_draft_ids[MAX_BATCH * DSPARK_BLOCK];
+        int32_t hb_draft_pos[MAX_BATCH * DSPARK_BLOCK];
+        int32_t hb_draft_loc[MAX_BATCH * DSPARK_BLOCK];
+        int32_t hb_draft_rs[MAX_BATCH];
+        int32_t hb_draft_apos[MAX_BATCH];
+        int64_t hb_draft_anc[MAX_BATCH];
+        float   hb_draft_temps[MAX_BATCH];
+        int64_t hb_draft_out[MAX_BATCH * DSPARK_BLOCK];
+        float   hb_argmax_val[4][kMaxHbRows];
+        int32_t hb_argmax_idx[4][kMaxHbRows];
     };
     PinnedStepStaging* pinned_step_ = nullptr;
 
@@ -559,6 +631,11 @@ private:
         bool active = false;
         int prog_id = -1;
         int B = 0;
+        int verify_w = DSPARK_VERIFY_W;  // acc_tokens stride & max acc per step (6 for tree/ragged, else chain W)
+        int prog_w = DSPARK_VERIFY_W;    // average verify rows per req in AQL program (M = B * prog_w)
+        int tree_w = 0;                  // 0 = chain/ragged, 8/12/16 = GPU-resident K=2 Parallel-Beam Markov Tree!
+        int draft_block = DSPARK_BLOCK;  // causal DSpark draft rows/req (5 for B<=3, 4 for B=4..12, 3 for B=13..16!)
+        bool ragged_mode = false;        // true = Batch-Wide Best-First Ragged Allocation (max 6/req inside fixed M=B*prog_w!)
         int burst_steps = 0;
         int c1_bucket = 0;
         int c2_bucket = 0;
@@ -574,7 +651,7 @@ private:
         bool capture_dspark_feat, bool run_greedy_tv_head, bool run_sharded_accept,
         bool use_targeted_cand, bool gpu_engram_hash);
     int get_or_build_aql_draft_prog(int B, bool has_sampled, bool store_logits, bool use_disjoint_draft_bufs);
-    int get_or_build_aql_fused_spec_prog(int B, int W, int lmax_c2, int lmax_c1, bool with_burst_advance);
+    int get_or_build_aql_fused_spec_prog(int B, int W, int lmax_c2, int lmax_c1, bool with_burst_advance, bool tree_mode = false);
     bool can_run_aql_greedy_burst(const std::vector<GenerationRequest*>& reqs) const;
     int clamp_aql_burst_steps(
         const std::vector<GenerationRequest*>& reqs, int requested_steps, int& out_c1, int& out_c2) const;
@@ -602,6 +679,10 @@ private:
     // Core compute helpers (TP4/TP8 across all GPUs)
     void tp_allreduce_bf16(uint16_t* bufs[kMaxGpus], int elems);
     void tp_allreduce_bf16_stream(int r, uint16_t* const bufs[kMaxGpus], uint16_t* dst, int elems, hipStream_t st);
+    void run_prefill_layers_range(
+        int l_begin, int l_end, int M, int start_pos,
+        bool has_vl_tokens, const std::array<const int64_t*, 2>& engram_h,
+        bool capture_dspark_feat);
     void run_prefill_layer(
         int layer_id, int M, int start_pos, int req_slot,
         const int32_t* h_tokens, const int32_t* h_slots,
@@ -621,7 +702,8 @@ private:
         std::vector<int64_t>& out_sacc_bonus,
         std::vector<int32_t>& out_greedy_ids);
     void run_dspark_commit_kv(
-        int M, const int32_t* h_positions, const int32_t* h_slots, bool from_prefill_dspark_feat = false);
+        int M, const int32_t* h_positions, const int32_t* h_slots,
+        bool from_prefill_dspark_feat = false, bool use_gathered_peer_feat = false);
     void run_dspark_draft_batch(
         const std::vector<GenerationRequest*>& reqs,
         const std::vector<int32_t>& anchor_tokens,
@@ -696,6 +778,7 @@ private:
 
     std::mutex req_state_mu_;
     std::unordered_map<std::string, ReqRuntimeState> req_states_;
+    ReqRuntimeState* slot_to_state_[MAX_BATCH] = {};
     bool req_slot_used_[MAX_BATCH] = {};
     int32_t draft_tmp_slot_base_ = 0;            // reserved top slots of kv_pool for DSpark bidirectional draft block
     struct PrefillSliceState {

@@ -5031,7 +5031,7 @@ void test_deepseek_v41_components() {
                 assert(hipMemcpy(d_of[r], of.data(), of.size() * sizeof(int64_t), hipMemcpyHostToDevice) == hipSuccess);
                 Dsv41GlueComputeEngramHashesArgs eh{
                     d_ids[r], d_pos[r], d_hist[r], d_tm[r], d_ml[r], d_pr[r], d_of[r],
-                    d_h0[r], d_h1[r], B, W, static_cast<int>(tm.size()),
+                    d_h0[r], d_h1[r], nullptr, nullptr, B, W, static_cast<int>(tm.size()),
                     ecfg.pad_token_id, hasher.compressed_pad_id(), ecfg.image_token_id};
                 assert(rt.aql_prog_add_op(pid, r, DK_GLUE_COMPUTE_ENGRAM_HASHES, &eh, sizeof(eh),
                                           1, 1, 1, 64, 1, DSV41_FENCE_SYSTEM, DSV41_FENCE_SYSTEM) == 0);

@@ -123,18 +123,23 @@ public:
         const uint8_t* B_fp8, const float* scale_b,
         uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
 
-    /// BF16 row-major A[M,K] * B[N,K]^T, accumulated in FP32.
+    /// BF16 row-major A[M,K] * B[N,K]^T -> BF16 C[M,N], accumulated in FP32.
     int gemm_bf16_nt(
         int gpu, int M, int N, int K,
         const uint16_t* A_bf16, const uint16_t* B_bf16,
         uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws = false) const;
 
+    /// BF16 row-major A[M,K] * B[N,K]^T -> FP32 C[M,N] via hipBLASLt (~18x faster than rocBLAS on CDNA3).
+    int gemm_bf16_to_f32_nt(
+        int gpu, int M, int N, int K,
+        const uint16_t* A_bf16, const uint16_t* B_bf16,
+        float* C_f32, hipStream_t s, bool use_bulk_ws = false) const;
+
 protected:
     int gemm_lt_nt(
-        int gpu, int M, int N, int K, hipDataType dtype,
+        int gpu, int M, int N, int K, hipDataType dtype, hipDataType out_dtype,
         const void* A, const float* scale_a, const void* B, const float* scale_b,
-        uint16_t* C, hipStream_t s, bool use_bulk_ws) const;
-
+        void* C, hipStream_t s, bool use_bulk_ws) const;
     int num_gpus_ = 0;
     bool devices_initialized_ = false;
     SpatialPartitionPlan spatial_plan_{};

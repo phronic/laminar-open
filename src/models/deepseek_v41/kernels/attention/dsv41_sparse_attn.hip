@@ -2286,7 +2286,17 @@ dsv41_sparse_attn_asym_dual_kernel(Params p) {
   const auto r_po_m = rsrc(reinterpret_cast<__half*>(p.part_o) + row_m_base * D_TOTAL);
   const float sm_scale_log2e = p.sm_scale * LOG2E;
 
-  if (k_start < k_end) {
+  bool split_nonempty = (k_start < k_end);
+  if (split_nonempty) {
+    const int K_chk = is_extra ? p.K2 : p.K1;
+    const int32_t* idx_chk = is_extra ? p.extra_indices : p.swa_indices;
+    bool has_any = false;
+    for (int p_k = k_start + lane; p_k < k_end; p_k += 64) {
+      if (idx_chk[static_cast<int64_t>(m) * K_chk + p_k] >= 0) has_any = true;
+    }
+    split_nonempty = (__ballot(has_any) != 0ull);
+  }
+  if (split_nonempty) {
     const uint16_t* q_ptr = p.q + (static_cast<int64_t>(m) * H_LOCAL + lane16) * D_TOTAL + d_base + kg * 32;
     v4i q_v4[4];
     if ((!is_extra && S1 == 8) || (is_extra && (SINGLE_TILE_EXTRA || adapt_bk16))) {
@@ -3670,9 +3680,8 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
   float m_cur[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
   float l_cur[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   const float sm_scale_log2e = p.sm_scale * LOG2E;
-  // Two-pass single loop over SWA then Extra; direct-reg decode per tile without carrying a 20-VGPR
-  // `RawExtraTile` across the softmax+PV live range keeps VGPRs <= 128 (zero spills, 3 WGs/CU!).
-  // We prefetch the NEXT tile's `slot` index (only 1 VGPR!) across QK^T/PV to hide index latency.
+  const bool is_nope = (d_thr < D_NOPE);
+  const int blk64 = d_thr >> 6;
 #pragma unroll 1
   for (int pass = 0; pass < 2; pass++) {
     const int eff_len = (pass == 0) ? eff_len1 : eff_len2;
@@ -3686,39 +3695,41 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
     const int ps_shift = __ffs(ps) - 1;
     const int ps_mask = ps - 1;
     const int64_t idx_row = static_cast<int64_t>(m) * K_total;
-    int32_t cur_slot = (lane16 < eff_len) ? indices[idx_row + lane16] : -1;
-#pragma unroll 1
-    for (int k_pos = 0; k_pos < eff_len; k_pos += BK) {
-      const int next_k = k_pos + BK;
-      const int32_t slot = cur_slot;
-      const bool kv = (slot >= 0);
-      v4i raw0 = {0, 0, 0, 0}, raw1 = {0, 0, 0, 0}, raw2 = {0, 0, 0, 0}, raw3 = {0, 0, 0, 0};
-      uint32_t scw = 0u;
-      if (kv) {
+
+    auto load_tile = [&](int k_start, bool& kv_out, v4i& r0, v4i& r1, v4i& r2, v4i& r3, uint32_t& scw_out) {
+      const int pos = k_start + lane16;
+      const int32_t slot = (pos < eff_len) ? indices[idx_row + pos] : -1;
+      kv_out = (slot >= 0);
+      r0 = r1 = r2 = r3 = {0, 0, 0, 0};
+      scw_out = 0u;
+      if (kv_out) {
         const int blk = ps_pow2 ? (slot >> ps_shift) : (slot / ps);
         const int off = ps_pow2 ? (slot & ps_mask) : (slot - blk * ps);
         const int64_t page_off = static_cast<int64_t>(blk) * pstride_u32;
         const int64_t row_off = page_off + off * PACKED_U32;
-        if (d_thr < D_NOPE) {
-          const int blk64 = d_thr >> 6;
+        if (is_nope) {
           const int64_t sc_off = page_off + ps * PACKED_U32 + off * SCALE_U32;
-          raw0 = *reinterpret_cast<const v4i*>(k_cache + row_off + (d_thr >> 2));
-          raw1 = *reinterpret_cast<const v4i*>(k_cache + row_off + (d_thr >> 2) + 4);
-          scw = k_cache[sc_off + (blk64 >> 2)];
+          r0 = *reinterpret_cast<const v4i*>(k_cache + row_off + (d_thr >> 2));
+          r1 = *reinterpret_cast<const v4i*>(k_cache + row_off + (d_thr >> 2) + 4);
+          scw_out = k_cache[sc_off + (blk64 >> 2)];
         } else {
           const int rope_u32 = 112 + ((d_thr - D_NOPE) >> 1);
-          raw0 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 0);
-          raw1 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 4);
-          raw2 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 8);
-          raw3 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 12);
+          r0 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 0);
+          r1 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 4);
+          r2 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 8);
+          r3 = *reinterpret_cast<const v4i*>(k_cache + row_off + rope_u32 + 12);
         }
       }
-      if (next_k < eff_len) {
-        const int npos = next_k + lane16;
-        cur_slot = (npos < eff_len) ? indices[idx_row + npos] : -1;
-      }
-      const bool is_nope = (d_thr < D_NOPE);
-      const int blk64 = d_thr >> 6;
+    };
+
+    bool kv_cur;
+    v4i raw0, raw1, raw2, raw3;
+    uint32_t scw;
+    load_tile(0, kv_cur, raw0, raw1, raw2, raw3, scw);
+#pragma unroll 1
+    for (int k_pos = 0; k_pos < eff_len; k_pos += BK) {
+      const int next_k = k_pos + BK;
+      const bool kv = kv_cur;
       const uint32_t sc_u8 = (kv && is_nope) ? ((scw >> ((blk64 & 3) * 8)) & 0xFFu) : 0u;
       const float sc = (sc_u8 != 0u) ? __uint_as_float(sc_u8 << 23) : 0.0f;
       const v2f sc2 = {sc, sc};
@@ -3737,7 +3748,6 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
         const v4s* k0s = reinterpret_cast<const v4s*>(&k0);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[0], k0s[0], s_acc, 0, 0, 0);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[1], k0s[1], s_acc, 0, 0, 0);
-        __builtin_amdgcn_sched_barrier(0);
       }
       {
         v4i k1;
@@ -3752,7 +3762,6 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
         const v4s* k1s = reinterpret_cast<const v4s*>(&k1);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[2], k1s[0], s_acc, 0, 0, 0);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[3], k1s[1], s_acc, 0, 0, 0);
-        __builtin_amdgcn_sched_barrier(0);
       }
       {
         v4i k2;
@@ -3767,7 +3776,6 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
         const v4s* k2s = reinterpret_cast<const v4s*>(&k2);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[4], k2s[0], s_acc, 0, 0, 0);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[5], k2s[1], s_acc, 0, 0, 0);
-        __builtin_amdgcn_sched_barrier(0);
       }
       {
         v4i k3;
@@ -3783,27 +3791,45 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[6], k3s[0], s_acc, 0, 0, 0);
         s_acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(q_s[7], k3s[1], s_acc, 0, 0, 0);
       }
+      if (next_k < eff_len) load_tile(next_k, kv_cur, raw0, raw1, raw2, raw3, scw);
 #pragma unroll
       for (int r = 0; r < 4; r++) s_scores[wave][kg * 4 + r][lane16] = s_acc[r];
       bar();
 
-      uint16_t p_bf[4];
-#pragma unroll
-      for (int r = 0; r < 4; r++) {
-        const int h = kg * 4 + r;
-        const float st = (s_scores[0][h][lane16] + s_scores[1][h][lane16])
-                       + (s_scores[2][h][lane16] + s_scores[3][h][lane16]);
-        const float sv = kv ? (st * sm_scale_log2e) : -INFINITY;
-        const float mt = max16(sv);
-        const float m_new = fmaxf(m_cur[r], mt);
-        const float a_r = (m_cur[r] == -INFINITY) ? 0.0f : fast_exp2f(m_cur[r] - m_new);
-        const float pv = (kv && m_new != -INFINITY) ? fast_exp2f(sv - m_new) : 0.0f;
-        l_cur[r] = l_cur[r] * a_r + sum16(pv);
-        m_cur[r] = m_new;
-#pragma unroll
-        for (int t = 0; t < 8; t++) o_acc[t][r] *= a_r;
-        p_bf[r] = f2bf(pv);
+      float sv0, sv1, sv2, sv3;
+      {
+        const int h0 = kg * 4;
+        sv0 = kv ? (((s_scores[0][h0 + 0][lane16] + s_scores[1][h0 + 0][lane16])
+                   + (s_scores[2][h0 + 0][lane16] + s_scores[3][h0 + 0][lane16])) * sm_scale_log2e) : -INFINITY;
+        sv1 = kv ? (((s_scores[0][h0 + 1][lane16] + s_scores[1][h0 + 1][lane16])
+                   + (s_scores[2][h0 + 1][lane16] + s_scores[3][h0 + 1][lane16])) * sm_scale_log2e) : -INFINITY;
+        sv2 = kv ? (((s_scores[0][h0 + 2][lane16] + s_scores[1][h0 + 2][lane16])
+                   + (s_scores[2][h0 + 2][lane16] + s_scores[3][h0 + 2][lane16])) * sm_scale_log2e) : -INFINITY;
+        sv3 = kv ? (((s_scores[0][h0 + 3][lane16] + s_scores[1][h0 + 3][lane16])
+                   + (s_scores[2][h0 + 3][lane16] + s_scores[3][h0 + 3][lane16])) * sm_scale_log2e) : -INFINITY;
       }
+      float mt0 = sv0, mt1 = sv1, mt2 = sv2, mt3 = sv3;
+      max16_x4(mt0, mt1, mt2, mt3);
+      const float m0 = fmaxf(m_cur[0], mt0), m1 = fmaxf(m_cur[1], mt1), m2 = fmaxf(m_cur[2], mt2), m3 = fmaxf(m_cur[3], mt3);
+      const float a0 = (m_cur[0] == -INFINITY) ? 0.0f : fast_exp2f(m_cur[0] - m0);
+      const float a1 = (m_cur[1] == -INFINITY) ? 0.0f : fast_exp2f(m_cur[1] - m1);
+      const float a2 = (m_cur[2] == -INFINITY) ? 0.0f : fast_exp2f(m_cur[2] - m2);
+      const float a3 = (m_cur[3] == -INFINITY) ? 0.0f : fast_exp2f(m_cur[3] - m3);
+      const float pv0 = (kv && m0 != -INFINITY) ? fast_exp2f(sv0 - m0) : 0.0f;
+      const float pv1 = (kv && m1 != -INFINITY) ? fast_exp2f(sv1 - m1) : 0.0f;
+      const float pv2 = (kv && m2 != -INFINITY) ? fast_exp2f(sv2 - m2) : 0.0f;
+      const float pv3 = (kv && m3 != -INFINITY) ? fast_exp2f(sv3 - m3) : 0.0f;
+      float ps0 = pv0, ps1 = pv1, ps2 = pv2, ps3 = pv3;
+      sum16_x4(ps0, ps1, ps2, ps3);
+      l_cur[0] = l_cur[0] * a0 + ps0; m_cur[0] = m0;
+      l_cur[1] = l_cur[1] * a1 + ps1; m_cur[1] = m1;
+      l_cur[2] = l_cur[2] * a2 + ps2; m_cur[2] = m2;
+      l_cur[3] = l_cur[3] * a3 + ps3; m_cur[3] = m3;
+#pragma unroll
+      for (int t = 0; t < 8; t++) {
+        o_acc[t][0] *= a0; o_acc[t][1] *= a1; o_acc[t][2] *= a2; o_acc[t][3] *= a3;
+      }
+      uint16_t p_bf[4] = {f2bf(pv0), f2bf(pv1), f2bf(pv2), f2bf(pv3)};
 
       const v4s p_a = transpose_p16x16_wave_reg(p_bf, kg, lane16);
 #pragma unroll
@@ -3824,7 +3850,6 @@ dsv41_sparse_attn_dual_1pass_kernel(Params p) {
         };
         o_acc[t]     = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(p_a, v_b0, o_acc[t], 0, 0, 0);
         o_acc[t + 1] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(p_a, v_b1, o_acc[t + 1], 0, 0, 0);
-        __builtin_amdgcn_sched_barrier(0);
       }
       if (next_k < eff_len || (pass == 0 && eff_len2 > 0)) bar();
     }

@@ -15,13 +15,14 @@ namespace laminar::dsv41 {
 
 static constexpr int DSV41_AQL_MAX_GPUS = 4;
 static constexpr int DSV41_AQL_MAX_BURST_STEPS = 8;
-static constexpr int DSV41_AQL_MAX_BATCH = 8;        // max B for W=6 (M <= 48)
-static constexpr int DSV41_AQL_MAX_VERIFY_ROWS = 48; // B * 6 <= 48
+static constexpr int DSV41_AQL_MAX_BATCH = 16;       // up to B=16 (W=3 -> M=48), B=8 (W=3..6), B=4 (W=4..6), B=1 (W=8 Tree)
+static constexpr int DSV41_AQL_MAX_VERIFY_ROWS = 48; // B * W <= 48
 static constexpr int DSV41_AQL_DRAFT_BLOCK = 5;
 static constexpr int DSV41_AQL_VERIFY_W = 6;
+static constexpr int DSV41_AQL_MAX_ACC_STRIDE = 16;  // supports Tree + N-gram suffix extension up to depth 15!
+static constexpr int DSV41_AQL_NGRAM_CAP = 1024;     // per-request GPU token history ring for O(1) suffix match!
 static constexpr int DSV41_AQL_ENGRAM_COLS = 24;
 static constexpr int DSV41_AQL_ENGRAM_LAYERS = 2;
-
 // Exact kernel IDs loaded from the 8 HSACO .elf modules (7 Furnace kernels + self glue .elf).
 enum Dsv41AqlKernelId : int {
     // 1. dsv41_aux_fused.elf
@@ -131,6 +132,12 @@ enum Dsv41AqlKernelId : int {
     DK_TV_S1_M32_NONORM,
     DK_TV_S1_M48_NONORM,
     DK_TV_S2_NONORM,
+    DK_DRAFT_LMH_W8A16_N1,
+    DK_DRAFT_LMH_W8A16_N2,
+    DK_DRAFT_LMH_W8A16_N3,
+    DK_DRAFT_LMH_QUANT_I8,
+    DK_DRAFT_LMH_W8A8_N2,
+    DK_DRAFT_LMH_W8A8_N3,
 
     // 7. dsv41_markov_draft.elf
     DK_MARKOV_BF16_GREEDY_NOSTORE_S1,
@@ -141,7 +148,13 @@ enum Dsv41AqlKernelId : int {
     DK_MARKOV_BF16_GREEDY_STORE_SM,
     DK_MARKOV_BF16_SAMP_NOSTORE_SM,
     DK_MARKOV_BF16_SAMP_STORE_SM,
-
+    DK_MARKOV_TREE_K2_W6,
+    DK_MARKOV_TREE_K2_W8,
+    DK_MARKOV_TREE_K2_W12,
+    DK_MARKOV_TREE_K2_W16,
+    DK_MARKOV_TREE_K4_W8,
+    DK_MARKOV_TREE_K4_W12,
+    DK_MARKOV_TREE_K4_W16,
     // 8. dsv41_aql_switch.elf (GPU-resident glue kernels)
     DK_GLUE_BUILD_SWA_IDX,
     DK_GLUE_BUILD_COMP_IDX_SHORT,
@@ -150,16 +163,22 @@ enum Dsv41AqlKernelId : int {
     DK_GLUE_GREEDY_VERIFY_BRIDGE_DIRECT,
     DK_GLUE_BURST_STEP_ADVANCE,
     DK_GLUE_COMPUTE_ENGRAM_HASHES,
+    // Tree speculative verification glue kernels (100% lossless exact greedy tree!)
+    DK_GLUE_TREE_BUILD_SWA_IDX,
+    DK_GLUE_TREE_BUILD_COMP_IDX_SHORT,
+    DK_GLUE_TREE_VERIFY_BRIDGE_AND_COMPACT,
+    DK_GLUE_TREE_BURST_ADVANCE,
+    DK_GLUE_TREE_COMPUTE_ENGRAM_HASHES,
 
     DK_KERNEL_COUNT
 };
-
 // Glue kernel parameter structs (all passed by_value at offset 0 -> zero hidden args!).
 struct Dsv41GlueBuildSwaIdxArgs {
     const int32_t* req_slots;
     const int32_t* positions;
     const int32_t* req_to_token;
     int32_t* out_indices;
+    const int32_t* verify_loc;  // optional [M]: loc < 0 skips row (all -1 -> sparse_attn fast-skip!)
     int M, K1, window_size, req_stride;
 };
 
@@ -168,9 +187,9 @@ struct Dsv41GlueBuildCompIdxShortArgs {
     const int32_t* positions;
     const int32_t* req_to_token;
     int32_t* out_indices;
+    const int32_t* verify_loc;  // optional [M]: loc < 0 skips row (all -1 -> sparse_attn fast-skip!)
     int M, topk, ratio, req_stride;
 };
-
 struct Dsv41GlueBuildDraftSwaIdxArgs {
     const int32_t* req_slots;
     const int32_t* anchor_pos;
@@ -204,9 +223,12 @@ struct Dsv41GlueVerifyBridgeArgs {
     int32_t* burst_acc_counts;       // [MAX_BURST_STEPS * B]
     int32_t* burst_acc_tokens;       // [MAX_BURST_STEPS * B * W]
     int32_t* engram_hist_dev;        // [B * 4] oldest-first 3 preds + pad (updated in-place when non-null)
-    int B, W, draft_block, noise_tok, draft_tmp_base, _pad;
+    const int32_t* active_w_dev;     // optional [B] active verified rows (1..6) per req (nullptr -> W)
+    const int32_t* req_row_start_dev;// optional [B] ragged row start offset in [0..B*W-1] (nullptr -> b * W)
+    int32_t* ngram_ring;             // optional [B * NGRAM_CAP] recent committed token history per req
+    int32_t* ngram_len;              // optional [B] valid token count in ngram_ring
+    int B, W, draft_block, noise_tok, draft_tmp_base, acc_stride;
 };
-
 struct Dsv41GlueBurstAdvanceArgs {
     // Reads previous step's verify results (recorded by VerifyBridge) + markov_draft_out [B * 5],
     // builds NEXT step's verify_ids, verify_pos, verify_loc, verify_req, c2_loc, tv_cand,
@@ -231,10 +253,18 @@ struct Dsv41GlueBurstAdvanceArgs {
     const int64_t* eng_offsets;      // [2 * 24]
     int64_t* eng_h0_out;             // [B * W * 24]
     int64_t* eng_h1_out;             // [B * W * 24]
+    // Optional GPU-resident confidence-gated per-row MoE pruning (100% lossless!):
+    const float* markov_margins;     // [B * draft_block] exact top1-top2 logit margins from Markov draft
+    int32_t* valid_rows_mask_out;    // [4] int32: {-1, mask_lo, mask_hi, 0} read by MoE router/phase4
+    int32_t* active_w_out;           // [B] int32: active verified rows per request (1..max_w_per_req)
+    int32_t* req_row_start_out;      // optional [B] int32: ragged row start offset (non-null -> Batch-Wide Best-First Ragged!)
+    const int32_t* ngram_ring;       // optional [B * NGRAM_CAP] recent token history for lossless N-gram extension
+    const int32_t* ngram_len;        // optional [B] valid token count in ngram_ring
+    float conf_prune_thresh;         // cumulative calibrated acceptance threshold (<=0 disables pruning)
     int B, W, draft_block, req_stride;
     int vocab_size, pad_token_id, pad_comp_id, image_token_id;
+    int max_req_w, _pad_ba;          // max_req_w: 6 normally, up to 12 with N-gram suffix extension!
 };
-
 struct Dsv41GlueComputeEngramHashesArgs {
     const int32_t* verify_ids;       // [B * W]
     const int32_t* verify_pos;       // [B * W]
@@ -245,6 +275,106 @@ struct Dsv41GlueComputeEngramHashesArgs {
     const int64_t* eng_offsets;      // [2 * 24]
     int64_t* eng_h0_out;             // [B * W * 24]
     int64_t* eng_h1_out;             // [B * W * 24]
+    const int32_t* req_row_start_dev;// optional [B] ragged row start (nullptr -> b * W)
+    const int32_t* active_w_dev;     // optional [B] ragged row len   (nullptr -> W)
+    int B, W, vocab_size, pad_token_id, pad_comp_id, image_token_id;
+};
+// Tree speculative verification glue structs (node 0 = anchor at depth 0, nodes 1..W-1 = tree drafts).
+struct Dsv41GlueTreeBuildSwaIdxArgs {
+    const int32_t* req_slots;     // [M]
+    const int32_t* positions;     // [M]
+    const int32_t* verify_loc;    // [M] (scratch KV slots of all tree nodes)
+    const int32_t* tree_parent;   // [M] (-1 for root, 0..act_w-1 local parent index)
+    const int32_t* req_to_token;  // [MAX_BATCH, req_stride]
+    int32_t* out_indices;         // [M, K1]
+    const int32_t* req_row_start; // optional [B] ragged tree row start (nullptr -> uniform b * W)
+    const int32_t* active_w;      // optional [B] ragged tree row len   (nullptr -> uniform W)
+    int B, W, K1, window_size, req_stride, _pad;
+};
+
+struct Dsv41GlueTreeBuildCompIdxShortArgs {
+    const int32_t* req_slots;     // [M]
+    const int32_t* positions;     // [M]
+    const int32_t* verify_loc;    // [M] (for ratio==1 C1 tree ancestor slots!)
+    const int32_t* tree_parent;   // [M]
+    const int32_t* req_to_token;  // [MAX_BATCH, req_stride] (req_to_token for C1, req_to_c2 for C2)
+    int32_t* out_indices;         // [M, topk]
+    const int32_t* req_row_start; // optional [B] ragged tree row start (nullptr -> uniform b * W)
+    const int32_t* active_w;      // optional [B] ragged tree row len   (nullptr -> uniform W)
+    int B, W, topk, ratio, req_stride, _pad;
+};
+
+struct Dsv41GlueTreeVerifyBridgeArgs {
+    const int32_t* verify_ids;       // [B * W]
+    const int32_t* verify_pos;       // [B * W]
+    const int32_t* verify_loc;       // [B * W] (scratch KV slots written during target verify)
+    const int32_t* verify_req;       // [B * W]
+    const int32_t* tree_parent;      // [B * W] (-1 for root, 0..W-1 local parent)
+    const int64_t* target_argmax;    // [B * W]
+    const int32_t* req_to_token;     // [MAX_BATCH, req_stride] (canonical SWA/C1 slots!)
+    const int32_t* req_to_c2;        // [MAX_BATCH, req_stride] (canonical C2 slots!)
+    int32_t* commit_loc_out;         // [B * W] (canonical slots for winning path, -1 for rejected!)
+    int32_t* draft_ids_out;          // [B * draft_block]
+    int32_t* draft_pos_out;          // [B * draft_block]
+    int32_t* draft_loc_out;          // [B * draft_block]
+    int32_t* draft_req_slots_out;    // [B]
+    int32_t* draft_anchor_pos_out;   // [B]
+    int64_t* markov_anchors_out;     // [B]
+    int32_t* burst_step_idx;         // [1]
+    int32_t* burst_acc_counts;       // [MAX_BURST_STEPS * B]
+    int32_t* burst_acc_tokens;       // [MAX_BURST_STEPS * B * 6] (always stride 6!)
+    int32_t* engram_hist_dev;        // [B * 4]
+    // KV cache pools to compact directly (40 SWA + 4 comp_kv + 4 idx_k + 3 c2_state_pool)!
+    uint8_t* const* swa_kv_ptrs;     // [40] device pointer array of SWA KV pools
+    uint8_t* const* comp_kv_ptrs;    // [4] device pointer array: comp_kv_cache[0..2]=C2, [3]=C1
+    uint8_t* const* idx_k_ptrs;      // [4] device pointer array: idx_k_cache[0..2]=C2, [3]=C1
+    float* const* c2_state_ptrs;     // [3] device pointer array: c2_state_pool[0..2]
+    const float* const* c2_scratch_ptrs; // [3] device pointer array: c2_kv_score_tree[0..2] ([B*W, 1024])
+    int32_t* ngram_ring;             // optional [B * NGRAM_CAP] recent committed token history per req
+    int32_t* ngram_len;              // optional [B] valid token count in ngram_ring
+    const int32_t* req_row_start;    // optional [B] ragged tree row start (nullptr -> uniform b * W)
+    const int32_t* active_w;         // optional [B] ragged tree row len   (nullptr -> uniform W)
+    int64_t kv_page_stride;
+    int64_t idx_page_stride;
+    int B, W, draft_block, noise_tok, draft_tmp_base, req_stride;
+    int kv_page_size, idx_page_size, c2_ring_size, acc_stride;
+};
+
+struct Dsv41GlueTreeBurstAdvanceArgs {
+    const int32_t* tree_out;         // [B * 4 * pool_w]: per req {tok[pw], parent[pw], depth[pw], prob_bits[pw]}
+    const int32_t* draft_anchor_pos; // [B]
+    const int64_t* markov_anchors;   // [B]
+    const int32_t* draft_req_slots;  // [B]
+    int32_t* burst_step_idx;         // [1]
+    int32_t* verify_ids;             // [B * W]
+    int32_t* verify_pos;             // [B * W]
+    int32_t* verify_loc;             // [B * W] (disjoint tree scratch slots!)
+    int32_t* verify_req;             // [B * W]
+    int32_t* verify_c2_loc;          // [B * W] (packed ((global_par+1)<<24) | slot for odd pos, else 0!)
+    int32_t* tree_parent_out;        // [B * W] (-2 => pruned, never accepted!)
+    int64_t* tv_cand;                // [B * W] (first child of each node for tv_w8a16 fast path!)
+    int32_t* valid_rows_mask_out;    // [4] {M_active_or_-1, mask_lo, mask_hi, 0} GPU-resident MoE active row count/mask
+    const int32_t* ngram_ring;       // optional [B * NGRAM_CAP] recent token history for Zero-Cost N-Gram Tree Extension
+    const int32_t* ngram_len;        // optional [B] valid token count in ngram_ring
+    int32_t* req_row_start_out;      // optional [B] ragged tree global row start (nullptr -> uniform b * W)
+    int32_t* active_w_out;           // optional [B] ragged tree active len       (nullptr -> uniform W)
+    float prune_thr;                 // ragged tree global min prob threshold (0 => disabled)
+    int pool_w;                      // per-request candidate tree stride from markov_tree_k2/k4 (e.g. 8 or 12)
+    int B, W, tree_tmp_base, max_tree_acc;
+};
+struct Dsv41GlueTreeComputeEngramHashesArgs {
+    const int32_t* verify_ids;       // [B * W]
+    const int32_t* verify_pos;       // [B * W]
+    const int32_t* tree_parent;      // [B * W]
+    const int32_t* engram_hist_dev;  // [B * 4]
+    const int32_t* eng_token_map;    // [vocab_size]
+    const int64_t* eng_multipliers;  // [2 * 4]
+    const int64_t* eng_primes;       // [2 * 24]
+    const int64_t* eng_offsets;      // [2 * 24]
+    int64_t* eng_h0_out;             // [B * W * 24]
+    int64_t* eng_h1_out;             // [B * W * 24]
+    const int32_t* req_row_start;    // optional [B] ragged tree row start
+    const int32_t* active_w;         // optional [B] ragged tree row len
     int B, W, vocab_size, pad_token_id, pad_comp_id, image_token_id;
 };
 

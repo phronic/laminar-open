@@ -50,6 +50,7 @@ DeepSeekV41Runtime::~DeepSeekV41Runtime() {
     close(h_tv_w8a16_);
     close(h_aux_);
     close(h_markov_);
+    close(h_prefill_ar_);
 }
 
 void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
@@ -157,6 +158,20 @@ void DeepSeekV41Runtime::init(const std::string& kernel_dir, int tp_size) {
     must_dlsym(h_tv_w8a16_, "dsv41_tv_w8a16_set_guard", guard_fns_[num_guard_fns_++]);
     must_dlsym(h_aux_, "dsv41_aux_set_guard", guard_fns_[num_guard_fns_++]);
     must_dlsym(h_markov_, "dsv41_markov_set_guard", guard_fns_[num_guard_fns_++]);
+    // Optional compressed AID-routed xGMI Prefill All-Reduce (2x less xGMI traffic vs raw BF16!)
+    if (tp_size == 4) {
+        const std::string pfar_so = (fs::path(kernel_dir) / "mimo_v2" / "liblaminar_prefill_ar.so").string();
+        if (fs::is_regular_file(pfar_so)) {
+            h_prefill_ar_ = dlopen(pfar_so.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (h_prefill_ar_) {
+                check_abi(h_prefill_ar_, "mimo_prefill_ar_params_size", sizeof(PrefillArParams4), "PrefillArParams4");
+                must_dlsym(h_prefill_ar_, "mimo_prefill_ar_launch", prefill_ar);
+                must_dlsym(h_prefill_ar_, "mimo_prefill_ar_ipc_bytes", get_sz);
+                prefill_ar_ipc_bytes_ = get_sz();
+                must_dlsym(h_prefill_ar_, "mimo_prefill_ar_set_guard", guard_fns_[num_guard_fns_++]);
+            }
+        }
+    }
 
     initialized_ = true;
 }
@@ -239,9 +254,12 @@ void DeepSeekV41Runtime::choose_sparse_attn_splits(
         return;
     }
     if (has_extra && K1 == 128 && K2 > 0 && M <= 48) {
-        if (M <= 7)       { bk1 = 16; splits1 = 8; bk2 = 16; }
-        else if (M <= 12) { bk1 = 16; splits1 = 8; bk2 = 32; }
-        else if (M <= 24) { bk1 = 32; splits1 = 4; bk2 = 32; }
+        // Empirically optimal split shapes on MI325X gfx942:
+        //   M<=12: 8 SWA (bk1=16) + bk2=32 (12.5us vs 16.5us @ M=6, 11.8us vs 16.7us @ M=12!)
+        //   M<=36: 4 SWA (bk1=32) + bk2=32 (13.9us @ M=16, 14.2us @ M=24, 15.0us @ M=32 + empty-split fast-skip!)
+        //   M=37..48: 4 SWA (bk1=32) + bk2=48 (15 splits -> 48*15=720<=768, keeps M=48 in ASYM_DUAL vs 29us MAIN_FUSED!)
+        if (M <= 12)      { bk1 = 16; splits1 = 8; bk2 = 32; }
+        else if (M <= 36) { bk1 = 32; splits1 = 4; bk2 = 32; }
         else              { bk1 = 32; splits1 = 4; bk2 = 48; }
         splits2 = (K2 + bk2 - 1) / bk2;
         if (splits1 + splits2 <= 64 && M * (splits1 + splits2) <= 768) {

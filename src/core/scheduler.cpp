@@ -985,11 +985,17 @@ bool LaminarScheduler::step_once() {
         // 1) Solo greedy (no penalties/grammar/logprobs) + DFlash -> Zero-CU 4-GPU AQL Packet Switch Multi-Step Burst
         // 2) Solo non-greedy OR Batched bs=2..max_spec_batch ->
         //    Zero-CPU GPU-Resident Mega-Graph Multi-Step Burst + 1-Step-Ahead Async Shadow Streaming!
-        const bool solo_greedy_aql =
-            (reqs_raw.size() == 1 && reqs_raw[0]->sampling.is_greedy() &&
-             !reqs_raw[0]->needs_slow_sampling() && model_.supports_speculative());
         const int dec_n = static_cast<int>(reqs_raw.size());
         const int max_spec_batch = std::max(std::max(1, caps.max_batch_size), caps.dp_ep_max_bs);
+        // When the model supports GPU-resident async shadow-streaming bursts (e.g., DeepSeek-V4.1 AQL Tree/Ragged),
+        // route B=1 greedy through the same shadow-continue path so GPU-resident Tree/N-gram state persists across
+        // consecutive bursts with ZERO per-burst H2D resets and ZERO CPU detok/SSE bubbles!
+        const bool solo_gpu_stream =
+            (dec_n == 1 && !has_prefill && caps.gpu_resident_burst && !caps.spatial_dual_queue &&
+             model_.supports_speculative() && model_.supports_gpu_resident_batch(reqs_raw));
+        const bool solo_greedy_aql =
+            (!solo_gpu_stream && dec_n == 1 && reqs_raw[0]->sampling.is_greedy() &&
+             !reqs_raw[0]->needs_slow_sampling() && model_.supports_speculative());
         const bool gpu_batch = !solo_greedy_aql && model_.supports_speculative() && dec_n <= max_spec_batch &&
                                model_.supports_gpu_resident_batch(reqs_raw);
         ExecutionLane dec_lane = ExecutionLane::FullChip;
@@ -1220,7 +1226,7 @@ bool LaminarScheduler::step_once() {
                                 if (all_will_continue) {
                                     int max_b = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
                                     const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(reqs_raw.size()) >= caps.dp_ep_min_bs);
-                                    int tgt = (reqs_raw.size() == 1) ? max_b : std::min(max_b, is_dp4_b ? 2 : 2);
+                                    int tgt = (reqs_raw.size() <= 16 && !is_dp4_b) ? max_b : std::min(max_b, 2);
                                     int max_by_rem = std::max(1, min_rem_after / step_stride);
                                     next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
                                     can_shadow_continue = model_.spec_decode_batch_continue_async(next_burst);

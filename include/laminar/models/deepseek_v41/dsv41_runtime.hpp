@@ -487,6 +487,50 @@ struct MarkovDraftParams4 {
     int bs, gamma, vocab_start, width, padded_width, base_is_fp32, has_sampled_rows, inc_offset, rank, tp, skip_ar;
 };
 
+struct DraftLmhW8A16Params {
+    const void* x_in;
+    const void* w_i8_pack;
+    const void* w_meta;
+    void* logits_out;
+    int M, n16_total, nvalid, out_stride;
+};
+static_assert(sizeof(DraftLmhW8A16Params) == 48, "DraftLmhW8A16Params ABI mismatch");
+struct DraftLmhW8A8Params {
+    const void* x_in;
+    void* x_i8;
+    void* x_sc;
+    const void* w_i8_pack;
+    const void* w_meta;
+    void* logits_out;
+    int M, n16_total, nvalid, out_stride;
+};
+static_assert(sizeof(DraftLmhW8A8Params) == 64, "DraftLmhW8A8Params ABI mismatch");
+
+// Block-128 INT8/FP8 AID-routed xGMI Reduce-Scatter + All-Gather prefill All-Reduce (mimo_prefill_ar ABI, TP4)
+struct PrefillArParams4 {
+    uint8_t* ipc[4];
+    const uint16_t* x;
+    uint16_t* out;
+    const uint16_t* resid;
+    uint16_t* out_resid;
+    const uint16_t* gamma;
+    uint32_t* ctl;
+    int rank;
+    int tp;
+    int numel;
+    int mode;           // 0=INT8 blk128, 1=INT10, 2=FP8 E4M3FNUZ blk128
+    int grid_wgs;       // 0 -> 304 CUs
+    int hidden;
+    float eps;
+    int fused_op;       // 0 = plain AR
+    int in_is_f16_x4;
+    void* out_fp8;
+    float* out_fp8_s;
+    int routing_mode;   // 0=uniform, 1=AID-first RS
+    int xcc_peer_map[8];
+};
+static_assert(sizeof(PrefillArParams4) == 176, "PrefillArParams4 ABI mismatch");
+
 // ============================================================================
 // DeepSeekV41Runtime: dlopen loader + ABI verifier for all 8 Furnace HIP libs
 // ============================================================================
@@ -523,6 +567,7 @@ public:
     int commit_kv_bank_u32() const { return commit_kv_bank_u32_; }
     int sharded_accept_scratch_u32() const { return sharded_accept_scratch_u32_; }
     int sharded_accept_flags_u32() const { return sharded_accept_flags_u32_; }
+    size_t prefill_ar_ipc_bytes() const { return prefill_ar_ipc_bytes_; }
 
     // Function pointers (direct C calls, zero overhead)
     using Launch1Fn = int (*)(const void*, void*);
@@ -569,6 +614,8 @@ public:
 
     // 8. dsv41_markov_draft
     Launch1Fn markov_draft = nullptr;
+    // 8b. Compressed AID-routed xGMI Prefill All-Reduce (liblaminar_prefill_ar.so)
+    Launch1Fn prefill_ar = nullptr;
     // 9. Zero-Graph 4-GPU HSA/AQL packet engine (libdsv41_aql_switch.so)
     using AqlInitFn = int (*)(const char*, const char*, const char*, const char*,
                               const char*, const char*, const char*, const char*, void*);
@@ -607,12 +654,12 @@ private:
     void* h_aux_ = nullptr;
     void* h_markov_ = nullptr;
     void* h_aql_ = nullptr;
+    void* h_prefill_ar_ = nullptr;
     bool aql_initialized_ = false;
 
     using SetGuardFn = int (*)(void*);
-    SetGuardFn guard_fns_[6] = {};
+    SetGuardFn guard_fns_[7] = {};
     int num_guard_fns_ = 0;
-
     size_t moe_ar_ipc_bytes_ = 0;
     size_t aux_ipc_bytes_ = 0;
     size_t tv_w8a16_ipc_bytes_ = 0;
@@ -623,6 +670,7 @@ private:
     int commit_kv_bank_u32_ = 0;
     int sharded_accept_scratch_u32_ = 0;
     int sharded_accept_flags_u32_ = 0;
+    size_t prefill_ar_ipc_bytes_ = 0;
 };
 
 }  // namespace laminar::dsv41

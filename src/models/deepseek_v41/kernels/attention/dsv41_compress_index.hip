@@ -869,8 +869,7 @@ __global__ __launch_bounds__(512, 2) void c2_pair_pool_store_kernel(C2Params p) 
 
   const int64_t req_m = load_i64_or_i32(p.req, m, p.req_i64);
   const int64_t pos_m = load_i64_or_i32(p.pos, m, p.pos_i64);
-  const bool pad_m = (load_i64_or_i32(p.raw_out_loc, m, p.raw_loc_i64) == 0);
-
+  const bool pad_m = (load_i64_or_i32(p.raw_out_loc, m, p.raw_loc_i64) <= 0);
   // Fused Split-K=4 reduction of cur_row[m, 0..1023] across 512 threads (1 kv + 1 score per thread)!
   float cv = 0.f;
   float cs = 0.f;
@@ -900,7 +899,7 @@ __global__ __launch_bounds__(512, 2) void c2_pair_pool_store_kernel(C2Params p) 
   if (m > 0) {
     const int64_t req_prev = load_i64_or_i32(p.req, m - 1, p.req_i64);
     const int64_t pos_prev = load_i64_or_i32(p.pos, m - 1, p.pos_i64);
-    const bool pad_prev = (load_i64_or_i32(p.raw_out_loc, m - 1, p.raw_loc_i64) == 0);
+    const bool pad_prev = (load_i64_or_i32(p.raw_out_loc, m - 1, p.raw_loc_i64) <= 0);
     in_batch = (req_m == req_prev) && (pos_m == pos_prev + 1) && !pad_prev;
   }
 
@@ -951,13 +950,13 @@ __global__ __launch_bounds__(256, 4) void c2_state_write_kernel(C2Params p) {
   const int m = blockIdx.x;
   if (m >= p.M) return;
 
-  bool pad_m = (load_i64_or_i32(p.raw_out_loc, m, p.raw_loc_i64) == 0);
+  bool pad_m = (load_i64_or_i32(p.raw_out_loc, m, p.raw_loc_i64) <= 0);
   if (pad_m) return;
 
   int64_t req_m = load_i64_or_i32(p.req, m, p.req_i64);
   if (m + p.ring_size < p.M) {
     int64_t req_later = load_i64_or_i32(p.req, m + p.ring_size, p.req_i64);
-    bool pad_later = (load_i64_or_i32(p.raw_out_loc, m + p.ring_size, p.raw_loc_i64) == 0);
+    bool pad_later = (load_i64_or_i32(p.raw_out_loc, m + p.ring_size, p.raw_loc_i64) <= 0);
     if (req_m == req_later && !pad_later) return;
   }
 
@@ -2242,10 +2241,12 @@ __global__ __launch_bounds__(256, 4) void c2_compress_1launch_kernel(C2FusedPara
   const int m = is_idxk_wg ? (b - p.M) : b;
   const int64_t req_m = load_i64_or_i32(p.req, m, p.req_i64);
   const int64_t pos_m = load_i64_or_i32(p.pos, m, p.pos_i64);
-  const bool pad_m = (load_i64_or_i32(p.raw_out_loc, m, p.raw_loc_i64) == 0);
-  const int64_t loc_m = load_i64_or_i32(p.c2_out_loc, m, p.c2_loc_i64);
-  const bool do_pool = (!pad_m && ((pos_m & 1) != 0) && loc_m > 0);
-  const bool need_sr_sync = (p.M >= p.ring_size && p.M > 1);
+  const bool tree_mode = (p.c2_loc_i64 < 0);  // negative flag encodes tree mode: raw_loc_i64 == W (8..16)!
+  const bool pad_m = (load_i64_or_i32(p.raw_out_loc, m, tree_mode ? 0 : p.raw_loc_i64) <= 0);
+  const int64_t loc_m = load_i64_or_i32(p.c2_out_loc, m, tree_mode ? 0 : p.c2_loc_i64);
+  const int64_t actual_loc = tree_mode ? (loc_m & 0xFFFFFFLL) : loc_m;
+  const bool do_pool = (!pad_m && ((pos_m & 1) != 0) && actual_loc > 0);
+  const bool need_sr_sync = (!tree_mode && p.M >= p.ring_size && p.M > 1);
 
   if (is_idxk_wg && !do_pool) {
     if (need_sr_sync && tid == 0) {
@@ -2266,17 +2267,30 @@ __global__ __launch_bounds__(256, 4) void c2_compress_1launch_kernel(C2FusedPara
       cs += __builtin_bit_cast(v4f, BLD(rp, base_b + (uint32_t)((512 + tid * 4) * 4), A_SC1));
     }
     if (do_pool) {
-      bool in_batch = false;
-      if (m > 0) {
+      int par_batch_row = -1;
+      if (tree_mode) {
+        // In tree mode: `loc_m >> 24` encodes `par_idx + 1` (0 => root, read canonical c2_state_pool!).
+        // When `p.raw_loc_i64 > 0` (uniform tree W): `par_batch_row = (m / tree_w) * tree_w + par_loc`.
+        // When `p.raw_loc_i64 == 0` (Ragged Tree B>=2!): `par_loc` IS the exact global batch row `0..M-1`!
+        const int tree_w = p.raw_loc_i64;
+        const int par_loc = (int)(loc_m >> 24) - 1;
+        if (tree_w > 0) {
+          if (par_loc >= 0 && par_loc < tree_w) {
+            par_batch_row = (m / tree_w) * tree_w + par_loc;
+          }
+        } else if (par_loc >= 0 && par_loc < p.M) {
+          par_batch_row = par_loc;
+        }
+      } else if (m > 0) {
         const int64_t req_prev = load_i64_or_i32(p.req, m - 1, p.req_i64);
         const int64_t pos_prev = load_i64_or_i32(p.pos, m - 1, p.pos_i64);
-        const bool pad_prev = (load_i64_or_i32(p.raw_out_loc, m - 1, p.raw_loc_i64) == 0);
-        in_batch = (req_m == req_prev) && (pos_m == pos_prev + 1) && !pad_prev;
+        const bool pad_prev = (load_i64_or_i32(p.raw_out_loc, m - 1, p.raw_loc_i64) <= 0);
+        if ((req_m == req_prev) && (pos_m == pos_prev + 1) && !pad_prev) par_batch_row = m - 1;
       }
-      if (in_batch) {
+      if (par_batch_row >= 0) {
 #pragma unroll
         for (int sk = 0; sk < 4; sk++) {
-          const uint32_t pbase_b = (uint32_t)((((int64_t)sk * p.M + (m - 1)) * 1024) * 4);
+          const uint32_t pbase_b = (uint32_t)((((int64_t)sk * p.M + par_batch_row) * 1024) * 4);
           pv += __builtin_bit_cast(v4f, BLD(rp, pbase_b + (uint32_t)(tid * 16), A_SC1));
           ps += __builtin_bit_cast(v4f, BLD(rp, pbase_b + (uint32_t)((512 + tid * 4) * 4), A_SC1));
         }
@@ -2300,19 +2314,29 @@ __global__ __launch_bounds__(256, 4) void c2_compress_1launch_kernel(C2FusedPara
     }
   }
 
-  bool do_state_write = (!is_idxk_wg && !pad_m && pos_m >= 0);
-  if (do_state_write && m + p.ring_size < p.M) {
-    const int64_t req_later = load_i64_or_i32(p.req, m + p.ring_size, p.req_i64);
-    const bool pad_later = (load_i64_or_i32(p.raw_out_loc, m + p.ring_size, p.raw_loc_i64) == 0);
-    if (req_m == req_later && !pad_later) do_state_write = false;
+  if (tree_mode) {
+    // In tree mode: NEVER touch canonical state_kv_score here (siblings share pos%ring_size!).
+    // Instead save reduced [cv, cs] to p.kv_score_scratch[m, 0..1023] so VerifyBridge compacts
+    // ONLY the winning path's states into state_kv_score[req * ring_size + pos % ring_size]!
+    if (!is_idxk_wg && !pad_m && tid < 128 && p.kv_score_scratch != nullptr) {
+      float* dst = p.kv_score_scratch + (int64_t)m * 1024;
+      *reinterpret_cast<v4f*>(dst + tid * 4) = cv;
+      *reinterpret_cast<v4f*>(dst + 512 + tid * 4) = cs;
+    }
+  } else {
+    bool do_state_write = (!is_idxk_wg && !pad_m && pos_m >= 0);
+    if (do_state_write && m + p.ring_size < p.M) {
+      const int64_t req_later = load_i64_or_i32(p.req, m + p.ring_size, p.req_i64);
+      const bool pad_later = (load_i64_or_i32(p.raw_out_loc, m + p.ring_size, p.raw_loc_i64) == 0);
+      if (req_m == req_later && !pad_later) do_state_write = false;
+    }
+    if (do_state_write && !need_sr_sync && tid < 128) {
+      const int64_t state_loc = req_m * p.ring_size + (pos_m % p.ring_size);
+      float* dst = p.state_kv_score + state_loc * 1024;
+      *reinterpret_cast<v4f*>(dst + tid * 4) = cv;
+      *reinterpret_cast<v4f*>(dst + 512 + tid * 4) = cs;
+    }
   }
-  if (do_state_write && !need_sr_sync && tid < 128) {
-    const int64_t state_loc = req_m * p.ring_size + (pos_m % p.ring_size);
-    float* dst = p.state_kv_score + state_loc * 1024;
-    *reinterpret_cast<v4f*>(dst + tid * 4) = cv;
-    *reinterpret_cast<v4f*>(dst + 512 + tid * 4) = cs;
-  }
-
   if (do_pool) {
     if (tid < 128) {
       constexpr float LOG2E = 1.44269504088896340736f;
@@ -2343,16 +2367,16 @@ __global__ __launch_bounds__(256, 4) void c2_compress_1launch_kernel(C2FusedPara
     if (!is_idxk_wg) {
       store_latent_kv_only_256(
           sm.p2.latent, p.freqs_real + group_pos * KV_ROPE_DIM,
-          loc_m, p.kv_cache, p.kv_page_size, p.kv_page_stride);
+          actual_loc, p.kv_cache, p.kv_page_size, p.kv_page_stride);
     } else {
       store_latent_idxk_only_256(
           sm.p2.latent, p.wk_w, p.k_norm_w, p.freqs_real + group_pos * KV_ROPE_DIM,
-          loc_m, p.index_k_cache, p.idx_page_size, p.idx_page_stride,
+          actual_loc, p.index_k_cache, p.idx_page_size, p.idx_page_stride,
           p.rne, p.eps, sm.p2.tmp);
     }
   }
 
-  if (do_state_write && need_sr_sync) {
+  if (!tree_mode && !is_idxk_wg && !pad_m && pos_m >= 0 && need_sr_sync) {
     {
       const bool is_poll = (tid < n_p2_wgs);
       const int poff = (512 + (is_poll ? tid : 0)) * 4;
@@ -5190,8 +5214,10 @@ int rad_idx_logits_launch(const void* p_ptr, void* stream) {
   if (n_tiles <= 0) return 0;
   hipStream_t s = (hipStream_t)stream;
   if (!cand) {
-    // Adaptive shared-K query grouping (in-kernel same_req guard makes MAX_G=2/3/6 100% safe for all callers!)
-    if (p.q_group_size >= 6 && p.M >= 6 && (n_tiles * ((p.M + 5) / 6)) >= 128) {
+    // Adaptive shared-K query grouping: MAX_G=16 for large prefill chunks (cuts FP4 K decode & loads 2.67x vs G=6!)
+    if (p.q_group_size >= 16 && p.M >= 16 && (n_tiles * ((p.M + 15) / 16)) >= 128) {
+      hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<false, 16>), dim3(n_tiles, (p.M + 15) / 16), dim3(256), 0, s, p);
+    } else if (p.q_group_size >= 6 && p.M >= 6 && (n_tiles * ((p.M + 5) / 6)) >= 128) {
       hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<false, 6>), dim3(n_tiles, (p.M + 5) / 6), dim3(256), 0, s, p);
     } else if (p.q_group_size >= 3 && p.M >= 3 && (n_tiles * ((p.M + 2) / 3)) >= 64) {
       hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<false, 3>), dim3(n_tiles, (p.M + 2) / 3), dim3(256), 0, s, p);

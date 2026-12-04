@@ -342,7 +342,7 @@ int GpuRuntime::gemm_fp8_scaled_nt(
     const uint8_t* A_fp8, const float* scale_a,
     const uint8_t* B_fp8, const float* scale_b,
     uint16_t* C_bf16, hipStream_t s, bool use_bulk_ws) const {
-    return gemm_lt_nt(gpu, M, N, K, HIP_R_8F_E4M3_FNUZ, A_fp8, scale_a, B_fp8, scale_b,
+    return gemm_lt_nt(gpu, M, N, K, HIP_R_8F_E4M3_FNUZ, HIP_R_16BF, A_fp8, scale_a, B_fp8, scale_b,
                       C_bf16, s, use_bulk_ws);
 }
 
@@ -350,19 +350,29 @@ int GpuRuntime::gemm_bf16_nt(
     int gpu, int M, int N, int K,
     const uint16_t* A_bf16, const uint16_t* B_bf16, uint16_t* C_bf16,
     hipStream_t s, bool use_bulk_ws) const {
-    return gemm_lt_nt(gpu, M, N, K, HIP_R_16BF, A_bf16, nullptr, B_bf16, nullptr,
+    return gemm_lt_nt(gpu, M, N, K, HIP_R_16BF, HIP_R_16BF, A_bf16, nullptr, B_bf16, nullptr,
                       C_bf16, s, use_bulk_ws);
 }
 
+int GpuRuntime::gemm_bf16_to_f32_nt(
+    int gpu, int M, int N, int K,
+    const uint16_t* A_bf16, const uint16_t* B_bf16, float* C_f32,
+    hipStream_t s, bool use_bulk_ws) const {
+    return gemm_lt_nt(gpu, M, N, K, HIP_R_16BF, HIP_R_32F, A_bf16, nullptr, B_bf16, nullptr,
+                      C_f32, s, use_bulk_ws);
+}
+
 int GpuRuntime::gemm_lt_nt(
-    int gpu, int M, int N, int K, hipDataType dtype,
+    int gpu, int M, int N, int K, hipDataType dtype, hipDataType out_dtype,
     const void* A, const float* scale_a, const void* B, const float* scale_b,
-    uint16_t* C, hipStream_t s, bool use_bulk_ws) const {
-    constexpr int limit = 1 << 21;
+    void* C, hipStream_t s, bool use_bulk_ws) const {
+    constexpr int limit = 1 << 20;
     if (gpu < 0 || gpu >= num_gpus_ || !blaslt_[gpu] || M <= 0 || M >= limit ||
         N <= 0 || N >= limit || K <= 0 || K >= limit) return -1;
     const bool bf16 = dtype == HIP_R_16BF;
-    const uint64_t key = (uint64_t(bf16) << 63) | (uint64_t(M) << 42) | (uint64_t(N) << 21) | K;
+    const bool out_f32 = out_dtype == HIP_R_32F;
+    const uint64_t mode_tag = (uint64_t(out_f32) << 1) | uint64_t(bf16);
+    const uint64_t key = (mode_tag << 60) | (uint64_t(M) << 40) | (uint64_t(N) << 20) | uint64_t(K);
     const float alpha = 1.0f, beta = 0.0f;
     void* ws = use_bulk_ws ? bulk_lt_ws_[gpu] : lt_ws_[gpu];
     auto handle = blaslt_[gpu];
@@ -382,7 +392,7 @@ int GpuRuntime::gemm_lt_nt(
                     !attr(HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F))) ||
          hipblasLtMatrixLayoutCreate(&p.layA, dtype, K, N, K) != HIPBLAS_STATUS_SUCCESS ||
          hipblasLtMatrixLayoutCreate(&p.layB, dtype, K, M, K) != HIPBLAS_STATUS_SUCCESS ||
-         hipblasLtMatrixLayoutCreate(&p.layC, HIP_R_16BF, N, M, N) != HIPBLAS_STATUS_SUCCESS)) {
+         hipblasLtMatrixLayoutCreate(&p.layC, out_dtype, N, M, N) != HIPBLAS_STATUS_SUCCESS)) {
         plans.erase(it);
         return -2;
     }
@@ -392,7 +402,6 @@ int GpuRuntime::gemm_lt_nt(
         return hipblasLtMatmul(handle, p.desc, &alpha, B, p.layA, A, p.layB, &beta,
                                C, p.layC, C, p.layC, &algo, ws, lt_ws_bytes_, s);
     };
-
     if (!p.tuned) {
         std::lock_guard tune_lock(lt_tune_mu_);
         if (auto best = lt_best_algo_cache_.find(key); best != lt_best_algo_cache_.end()) {
@@ -442,6 +451,7 @@ int GpuRuntime::gemm_lt_nt(
                         if (!tune) {
                             p.algo = h.algo;
                             p.has_algo = true;
+                            p.tuned = true;
                             break;
                         }
                         if (run(h.algo) != HIPBLAS_STATUS_SUCCESS) continue;
