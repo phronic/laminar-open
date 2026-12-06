@@ -2192,7 +2192,7 @@ __attribute__((amdgpu_waves_per_eu(3, 8)))
 dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
   static_assert(TREE_W >= 8 && TREE_W <= 16, "TREE_W must be in 8..16");
   constexpr int K_BEAM = 4;
-  constexpr int MAX_POOL = 96;  // supports gamma <= 8 (1 + 4 + 7*12 = 89 <= 96 <= 128)
+  constexpr int MAX_POOL = 128; // supports gamma <= 10 (1 + 4 + 9*12 = 113 <= 128)
 
   __shared__ uint64_t s_wtop[NUM_WAVES][K_BEAM][4];  // 1024 B (Top-4 u64 per parent!)
   __shared__ float s_wm[NUM_WAVES][K_BEAM];          //  128 B (exact max logit per wave)
@@ -2206,7 +2206,7 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
   __shared__ int s_pool_par[MAX_POOL];
   __shared__ int s_pool_dep[MAX_POOL];
   __shared__ float s_pool_prob[MAX_POOL];
-  __shared__ int s_level_start[10];  // start of each expansion up to gamma=8
+  __shared__ int s_level_start[12];  // start of each expansion up to gamma=10
   __shared__ int s_front_id[K_BEAM];
   __shared__ int s_chosen_pool[TREE_W];
   __shared__ int s_pool_to_tree[MAX_POOL];
@@ -2289,11 +2289,13 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
       }
       if (col_active) {
         float loc_m = -1e30f, loc_z = 0.f;
+        const int inv_t_pct = (s_p.base_is_fp32 >> 8) & 0xfff;
+        const float inv_t = (inv_t_pct > 0) ? ((float)inv_t_pct * 0.01f) : 1.0f;
         if (fast_base) {
-          const float x0 = bf2f((uint32_t)bv_bf16.x & 0xffffu) + round_f32_to_bf16_f32(acc[0]);
-          const float x1 = bf2f((uint32_t)bv_bf16.x >> 16)     + round_f32_to_bf16_f32(acc[1]);
-          const float x2 = bf2f((uint32_t)bv_bf16.y & 0xffffu) + round_f32_to_bf16_f32(acc[2]);
-          const float x3 = bf2f((uint32_t)bv_bf16.y >> 16)     + round_f32_to_bf16_f32(acc[3]);
+          const float x0 = (bf2f((uint32_t)bv_bf16.x & 0xffffu) + round_f32_to_bf16_f32(acc[0])) * inv_t;
+          const float x1 = (bf2f((uint32_t)bv_bf16.x >> 16)     + round_f32_to_bf16_f32(acc[1])) * inv_t;
+          const float x2 = (bf2f((uint32_t)bv_bf16.y & 0xffffu) + round_f32_to_bf16_f32(acc[2])) * inv_t;
+          const float x3 = (bf2f((uint32_t)bv_bf16.y >> 16)     + round_f32_to_bf16_f32(acc[3])) * inv_t;
           loc_m = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
           loc_z = __expf(fmaxf(x0 - loc_m, -40.f)) + __expf(fmaxf(x1 - loc_m, -40.f))
                 + __expf(fmaxf(x2 - loc_m, -40.f)) + __expf(fmaxf(x3 - loc_m, -40.f));
@@ -2309,8 +2311,8 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
           for (int r = 0; r < 4; r++) {
             const int v = v0 + r;
             if (v < width) {
-              const float xv = bf2f(reinterpret_cast<const uint16_t*>(s_p.base_logits)[row_step_off + v])
-                  + round_f32_to_bf16_f32(acc[r]);
+              const float xv = (bf2f(reinterpret_cast<const uint16_t*>(s_p.base_logits)[row_step_off + v])
+                  + round_f32_to_bf16_f32(acc[r])) * inv_t;
               merge_mz(loc_m, loc_z, xv, 1.0f);
               top4_insert(loc, encode_cand(xv, v + vocab_start));
             }
@@ -2498,7 +2500,7 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
             s_prev[lane] = f_tok;
           }
           if (lane == 0) {
-            if (step < 8) {
+            if (step < 10) {
               s_level_start[step] = psz0;
               s_level_start[step + 1] = psz0 + n_add;
             }
@@ -2506,8 +2508,9 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
           }
           __builtin_amdgcn_wave_barrier();
           // Lossless early-exit: when max frontier prob < min_prob, no future step can add a kept node!
-          const bool early_stop = (step + 1 < gamma) && (step >= 1) && (s_p.base_is_fp32 > 0) &&
-                                  (s_pool_prob[s_front_id[0]] < (float)s_p.base_is_fp32 * 0.01f);
+          const int min_pct_u = s_p.base_is_fp32 & 0xff;
+          const bool early_stop = (step + 1 < gamma) && (step >= 1) && (min_pct_u > 0) &&
+                                  (s_pool_prob[s_front_id[0]] < (float)min_pct_u * 0.01f);
           const bool is_final = (step + 1 == gamma) || early_stop;
           if (is_final && s_p.verify_ids_out != nullptr) {
             if (early_stop) {
@@ -2515,13 +2518,13 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
                 for (int ks = step + 1; ks < gamma; ++ks) s_p.draft_tokens_out[ks] = (int64_t)s_prev[0];
               }
               finalize_tree_bestfirst_wave64<TREE_W, MAX_POOL>(
-                  0, psz0 + n_add, gamma, s_p.base_is_fp32,
+                  0, psz0 + n_add, gamma, min_pct_u,
                   s_pool_tok, s_pool_par, s_pool_dep, s_pool_prob,
                   s_chosen_pool, s_pool_to_tree,
                   reinterpret_cast<int32_t*>(s_p.verify_ids_out), s_p.draft_tokens_out, lane);
             } else {
               finalize_k4<TREE_W, MAX_POOL>(
-                  psz0 + n_add, gamma, s_p.base_is_fp32, s_level_start,
+                  psz0 + n_add, gamma, min_pct_u, s_level_start,
                   s_pool_tok, s_pool_par, s_pool_dep, s_pool_prob,
                   s_chosen_pool, s_pool_to_tree,
                   reinterpret_cast<int32_t*>(s_p.verify_ids_out), s_p.draft_tokens_out, lane);
@@ -2555,6 +2558,7 @@ dsv41_markov_tree_k4_kernel(MarkovDraftParams p) {
         uint64_t word = __hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         for (int spin = 0; uint32_t(word >> 32) != epoch; ++spin) {
           if (spin == (1 << 22)) { trip_ctl(s_p.ctl, __LINE__); break; }
+          if (spin >= 64) __builtin_amdgcn_s_sleep(2);
           word = __hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
         s_prev[lane] = int(uint32_t(word));

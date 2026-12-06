@@ -5059,23 +5059,17 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
     }
   }
 
-  // Race-free epoch hygiene: ALL 144 WGs sync via ctl[16] atomic; last-arriving WG waits for OB_RDY,
-  // resets ctl[16] = 0, then advances ctl[0] = ep + 1!
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  bar();
-  if (tid == 0) {
-    if (atomic_add_l2(p.ctl + 16, 1u) + 1u == (uint32_t)R1L_GRID_WGS) {
-      unsigned obr = (unsigned)BLD1(r_bank, R1L_OB_RDY * 4, A_SC1);
-      for (int spin = 0; obr != tag; spin++) {
-        if (spin > (1 << 22)) { dsv41_compress_index::trip_ci(p.ctl, __LINE__); break; }
-        asm volatile("" ::: "memory");
-        if (spin >= 512) __builtin_amdgcn_s_sleep(1);
-        obr = (unsigned)BLD1(r_bank, R1L_OB_RDY * 4, A_SC1);
-      }
-      BST1(0, rsrc(p.ctl), 16 * 4, A_SC1);
-      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-      BST1((int)tag, rsrc(p.ctl), 0, A_SC1);
+  // Race-free epoch advance without 144-WG exit atomic: WG 0 already waited on all 144 Phase-1 flags
+  // and Phase-2 completion before Step 3, so every WG has read ctl[0] before WG 0 reaches here.
+  if (b == 0 && tid == 0) {
+    unsigned obr = (unsigned)BLD1(r_bank, R1L_OB_RDY * 4, A_SC1);
+    for (int spin = 0; obr != tag; spin++) {
+      if (spin > (1 << 22)) { dsv41_compress_index::trip_ci(p.ctl, __LINE__); break; }
+      asm volatile("" ::: "memory");
+      if (spin >= 512) __builtin_amdgcn_s_sleep(1);
+      obr = (unsigned)BLD1(r_bank, R1L_OB_RDY * 4, A_SC1);
     }
+    BST1((int)tag, rsrc(p.ctl), 0, A_SC1);
   }
 }
 

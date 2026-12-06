@@ -390,16 +390,16 @@ void aql_emit_sparse_attn(const AqlProgBuilder& ab, const SparseAttnParams& p,
 }
 
 void aql_emit_tv_w8a16(const AqlProgBuilder& ab, const TvW8A16Params& p,
-                       int acq = DSV41_FENCE_AGENT, int rel = DSV41_FENCE_SYSTEM) {
+                       int acq = DSV41_FENCE_AGENT, int rel = DSV41_FENCE_SYSTEM, int bar = 1) {
     const uint32_t n_prod = uint32_t(p.n16_total >> 2);
     if (p.M <= 8) {
-        ab.emit(DK_TV_FUSED_M8_NONORM, p, n_prod + uint32_t(p.M), 1, 1, 512, acq, rel);
+        ab.emit(DK_TV_FUSED_M8_NONORM, p, n_prod + uint32_t(p.M), 1, 1, 512, acq, rel, bar);
     } else if (p.M <= 16) {
-        ab.emit(DK_TV_FUSED_M16_NONORM, p, n_prod + uint32_t(p.M), 1, 1, 512, acq, rel);
+        ab.emit(DK_TV_FUSED_M16_NONORM, p, n_prod + uint32_t(p.M), 1, 1, 512, acq, rel, bar);
     } else {
         const int s1_kid = (p.M <= 24) ? DK_TV_S1_M24_NONORM : (p.M <= 32 ? DK_TV_S1_M32_NONORM : DK_TV_S1_M48_NONORM);
-        ab.emit(s1_kid, p, n_prod, 1, 1, 512, acq, DSV41_FENCE_AGENT);
-        ab.emit(DK_TV_S2_NONORM, p, uint32_t(p.M), 1, 1, 512, DSV41_FENCE_AGENT, rel);
+        ab.emit(s1_kid, p, n_prod, 1, 1, 512, acq, DSV41_FENCE_AGENT, bar);
+        ab.emit(DK_TV_S2_NONORM, p, uint32_t(p.M), 1, 1, 512, DSV41_FENCE_AGENT, rel, 1);
     }
 }
 
@@ -1808,7 +1808,9 @@ void aql_emit_target_body(
                 const int32_t* t_par = tree_mode ? g.aql_tree_parent : nullptr;
                 const int32_t* t_rb  = (tree_mode && ragged_tree) ? g.hb_row_base : nullptr;
                 const int32_t  t_w   = tree_mode ? w : 0;
-                const bool use_tp8_sharded_rad = (tp == 8 && m >= 8 &&
+                // At lmax <= 4096, DK_RAD_1LAUNCH_M1 reads the same 5.2MB idx_wqb_pack for my_m=12 as my_m=2;
+                // running locally eliminates 8x XGMI allgather (~103us) + 8x DSV41_FENCE_SYSTEM (~40us) bit-identically!
+                const bool use_tp8_sharded_rad = (tp == 8 && m >= 8 && lmax > 4096 &&
                                                   std::getenv("LAMINAR_DISABLE_AQL_RAD_TP8") == nullptr);
                 const int r_beg = use_tp8_sharded_rad ? (r * (m / 8) + std::min(r, m % 8)) : 0;
                 const int my_m  = use_tp8_sharded_rad ? ((m / 8) + (r < (m % 8) ? 1 : 0)) : m;
@@ -1911,8 +1913,9 @@ void aql_emit_target_body(
             if (capture_slot >= 0) {
                 // Overlaps 100% with sparse_attn (reads res_hc_a, writes dspark_feat; cross_tail barrier waits on both!)
                 Dsv41GlueMhcStreamMeanCat3Args mc{g.res_hc_a, g.dspark_feat, capture_slot, m, H, 0};
+                const int mc_rel = (capture_slot == 2) ? DSV41_FENCE_AGENT : DSV41_FENCE_NONE;
                 ab.emit(DK_GLUE_MHC_STREAM_MEAN_CAT3, mc, uint32_t(m), 1, 1, 256,
-                        DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 0);
+                        DSV41_FENCE_NONE, mc_rel, 0);
                 capture_slot = -1;
             }
             if (lid + 1 < num_layers && g.layers[lid + 1].engram_idx >= 0) {
@@ -2121,7 +2124,10 @@ void aql_emit_draft_body_chunk(
                 nullptr, nullptr, nullptr, l.attn_sink, g.attn_out,
                 g.sa_part_o, g.sa_part_lse, g.sa_split_done,
                 m, 1, 192, 0, PS, PB / 4, PS, PB / 4, s1, s2, b1, b2, f, 1.f / std::sqrt(float(D))};
-            aql_emit_sparse_attn(ab, sp, DSV41_FENCE_AGENT, DSV41_FENCE_AGENT);
+            const bool mtp_sc1 = (f == 1 && b1 == 16 && s2 == 0 && (s1 == 8 || s1 == 12));
+            const int mtp_sa_acq = (mtp_sc1 && s > 0 && m <= 16) ? DSV41_FENCE_NONE : DSV41_FENCE_AGENT;
+            const int mtp_sa_rel = (mtp_sc1 && m <= 16) ? DSV41_FENCE_NONE : DSV41_FENCE_AGENT;
+            aql_emit_sparse_attn(ab, sp, mtp_sa_acq, mtp_sa_rel);
         }
         {
             const bool can_cross = (s + 1 < Model::NUM_MTP);
@@ -2162,13 +2168,14 @@ void aql_emit_draft_body_chunk(
                 af.q_lora_rank = QR; af.page_size = PS; af.page_stride = PB; af.pos_i64 = 0; af.eps = norm_eps;
                 af.enable_next_front = 1; af.enable_stage6 = 0;
                 const int kid = (m <= 16) ? DK_MOE_CROSS_TAIL_N1 : (m <= 32 ? DK_MOE_CROSS_TAIL_N2 : DK_MOE_CROSS_TAIL_N3);
+                const int tail_acq = (m <= 16) ? DSV41_FENCE_NONE : DSV41_FENCE_AGENT;
                 const int tail_rel = (m <= 16) ? DSV41_FENCE_NONE : DSV41_FENCE_AGENT;
                 if (tp == 4) {
                     TailCrossNextFrontKarg ka{lt, gp, ap4, af};
-                    ab.emit(kid, ka, gx, 1, 1, 512, DSV41_FENCE_AGENT, tail_rel, 1);
+                    ab.emit(kid, ka, gx, 1, 1, 512, tail_acq, tail_rel, 1);
                 } else {
                     TailCrossNextFrontKarg8 ka{lt, gp, ap8, af};
-                    ab.emit(kid, ka, gx, 1, 1, 512, DSV41_FENCE_AGENT, tail_rel, 1);
+                    ab.emit(kid, ka, gx, 1, 1, 512, tail_acq, tail_rel, 1);
                 }
                 next_front_precomputed = true;
             } else {
@@ -2211,8 +2218,11 @@ void aql_emit_draft_body_chunk(
             const int n_tiles = (g.shard_rows + 15) >> 4;
             const int active_wgs = std::clamp((n_tiles + 7) / 8, 1, 304);
             const char* env_mp = std::getenv("LAMINAR_TREE_MIN_PROB");
-            int mp_val = env_mp ? std::atoi(env_mp) : 10;
-            const int min_pct = (b_cnt == 1 && write_margins) ? mp_val : 0;
+            const char* env_it = std::getenv("LAMINAR_DRAFT_INV_T");
+            const int mp_val = env_mp ? std::atoi(env_mp) : 9;
+            const int it_val = env_it ? std::atoi(env_it) : 85;
+            const int min_pct_k2 = (b_cnt == 1 && write_margins) ? (mp_val & 0xff) : 0;
+            const int min_pct = min_pct_k2 | ((it_val & 0xfff) << 8);
             if (use_tree_k4 && b_cnt == 1 && tree_w >= 8) {
                 MarkovDraftParams4 mk{{}, g.draft_logits_bf16, g.markov_anchors + b_off, g.markov_w1, g.markov_w2_pack,
                     nullptr, g.markov_offset, g.markov_draft_out + tok_off, nullptr,
@@ -2236,7 +2246,7 @@ void aql_emit_draft_body_chunk(
                         static_cast<void*>(g.aql_tree_out + (b_off + sb_off) * (4 * tree_w)),
                         g.markov_part, g.markov_flags, g.ctl_markov, 0x61726b445350ULL,
                         sb, draft_block, g.vocab_start, g.shard_rows, g.shard_rows,
-                        min_pct, 0, 0, r, tp, 0};
+                        min_pct_k2, 0, 0, r, tp, 0};
                     ab.emit_ipc(kid, mk, gs, &G::ipc_markov, uint32_t(active_wgs), 1, 1, 512, DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 1);
                 }
             }
@@ -2381,10 +2391,10 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
     //   - B=13..16 (W=3): block=3 -> <=48 draft rows (1 SINGLE DRAFT CHUNK vs 2 -> -0.75 ms/step!)
     int eff_draft_block = (!tree_mode && use_ragged && b >= 13) ? 3 : DSPARK_BLOCK;
     if (tree_mode && b == 1) {
-        eff_draft_block = (w >= 8) ? 7 : DSPARK_BLOCK;
+        eff_draft_block = (w >= 8) ? 8 : DSPARK_BLOCK;
         if (const char* eb = std::getenv("LAMINAR_B1_DRAFT_BLK")) {
             const int v = std::atoi(eb);
-            if (v >= 5 && v <= 8) eff_draft_block = v;
+            if (v >= 5 && v <= 11) eff_draft_block = v;
         }
     }
     const int ragged_max_acc = (use_ragged && use_ngram) ? std::min(m - (b - 1), eff_draft_block + 4) : (eff_draft_block + 1);
@@ -4587,10 +4597,10 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
     const bool use_ngram = (std::getenv("LAMINAR_DISABLE_NGRAM_EXT") == nullptr);
     int eff_draft_block = (!tree_mode && ragged_mode && b >= 13) ? 3 : DSPARK_BLOCK;
     if (tree_mode && b == 1) {
-        eff_draft_block = (w >= 8) ? 7 : DSPARK_BLOCK;
+        eff_draft_block = (w >= 8) ? 8 : DSPARK_BLOCK;
         if (const char* eb = std::getenv("LAMINAR_B1_DRAFT_BLK")) {
             const int v = std::atoi(eb);
-            if (v >= 5 && v <= 8) eff_draft_block = v;
+            if (v >= 5 && v <= 11) eff_draft_block = v;
         }
     }
     const int max_acc_step = ragged_tree_mode

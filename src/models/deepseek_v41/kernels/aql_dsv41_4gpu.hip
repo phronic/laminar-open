@@ -965,6 +965,8 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
     __shared__ int32_t s_leaf[8][2];        // top-2 deepest high-prob leaves per request
     __shared__ int32_t s_ngram_hit[8][6];   // [b][leaf_slot * 3 + tier] where tier 0=4-gram, 1=3-gram, 2=2-gram
     __shared__ int32_t s_anc_hit[8][2];     // [b][0]=depth-0 anchor 4-gram hit, [1]=depth-0 anchor 3-gram hit
+    __shared__ int32_t s_mid_node[8][3];    // [b][0..2]=primary chain internal nodes at depth 1, 2, 3
+    __shared__ int32_t s_mid_hit[8][3];     // [b][0..2]=4-gram hit pos for internal nodes at depth 1, 2, 3
     __shared__ int32_t s_start[8];
     __shared__ int32_t s_len[8];
     __shared__ uint64_t s_req_mask[8];
@@ -977,6 +979,8 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
 #pragma unroll
         for (int k = 0; k < 6; ++k) s_ngram_hit[tid][k] = -1;
         s_anc_hit[tid][0] = -1; s_anc_hit[tid][1] = -1;
+        s_mid_node[tid][0] = -1; s_mid_node[tid][1] = -1; s_mid_node[tid][2] = -1;
+        s_mid_hit[tid][0] = -1; s_mid_hit[tid][1] = -1; s_mid_hit[tid][2] = -1;
         s_start[tid] = 0; s_len[tid] = 0; s_req_mask[tid] = 0ull;
     }
     __syncthreads();
@@ -1021,6 +1025,12 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
         s_psz[b] = t_sz;
         s_leaf[b][0] = (leaf0 >= 0 && leaf0_d >= 2) ? leaf0 : -1;
         s_leaf[b][1] = (leaf1 >= 0 && leaf1_d >= 3 && leaf1_p >= 0.15f) ? leaf1 : -1;
+        if (!ragged && leaf0 >= 0) {
+            for (int cur = s_par[b][leaf0]; cur > 0; cur = s_par[b][cur]) {
+                const int cd = s_dep[b][cur];
+                if (cd >= 1 && cd <= 3 && s_prb[b][cur] >= 0.25f) s_mid_node[b][cd - 1] = cur;
+            }
+        }
     }
     __syncthreads();
 
@@ -1035,7 +1045,12 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
             const int32_t nlen = a.ngram_len[b];
             const int avail = (nlen < DSV41_AQL_NGRAM_CAP) ? nlen : DSV41_AQL_NGRAM_CAP;
             if (avail >= 3) {
+                constexpr int MASK = DSV41_AQL_NGRAM_CAP - 1;
                 const int start_i = nlen - avail;
+                // Fused single-pass 16K ring scan covering leaf0, leaf1, AND depth-0 anchor (3x fewer HBM loads, bit-identical!).
+                int32_t l_t3[2] = {-1, -1}, l_t2[2] = {-1, -1}, l_t1[2] = {-1, -1}, l_t0[2] = {-1, -1};
+                bool l_w4[2] = {false, false}, l_w3[2] = {false, false}, l_w2[2] = {false, false};
+                bool any_leaf = false;
                 for (int ls = 0; ls < 2; ++ls) {
                     const int leaf = s_leaf[b][ls];
                     if (leaf < 0) continue;
@@ -1043,55 +1058,88 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                     if (p1 < 0) continue;
                     const int p2 = s_par[b][p1];
                     const int p3 = (p2 >= 0) ? s_par[b][p2] : -1;
-                    const int32_t t3 = s_tok[b][leaf];
-                    const int32_t t2 = s_tok[b][p1];
-                    const int32_t t1 = (p2 >= 0) ? s_tok[b][p2] : -1;
-                    const int32_t t0 = (p3 >= 0) ? s_tok[b][p3] : -1;
-                    const bool want4 = (p3 >= 0 && avail >= 5);
-                    const bool want3 = (p2 >= 0 && avail >= 4);
-                    const bool want2 = (!ragged && ls == 0 && s_dep[b][leaf] >= 4 && s_prb[b][leaf] >= 0.40f && avail >= 3);
-                    if (!want2 && !want3 && !want4) continue;
-                    int best4 = -1, best3 = -1, best2 = -1;
-                    for (int pos = (nlen - 2) - sub; pos >= start_i + 1; pos -= stride) {
-                        if (ring[pos & (DSV41_AQL_NGRAM_CAP - 1)] != t3) continue;
-                        if (ring[(pos - 1) & (DSV41_AQL_NGRAM_CAP - 1)] != t2) continue;
-                        if (want2 && best2 < 0) best2 = pos + 1;
-                        if (!want3) break;
-                        if (pos >= start_i + 2 &&
-                            ring[(pos - 2) & (DSV41_AQL_NGRAM_CAP - 1)] == t1) {
-                            if (best3 < 0) best3 = pos + 1;
-                            if (!want4) break;
-                            if (pos >= start_i + 3 &&
-                                ring[(pos - 3) & (DSV41_AQL_NGRAM_CAP - 1)] == t0) {
-                                best4 = pos + 1;
-                                break;
+                    l_t3[ls] = s_tok[b][leaf];
+                    l_t2[ls] = s_tok[b][p1];
+                    l_t1[ls] = (p2 >= 0) ? s_tok[b][p2] : -1;
+                    l_t0[ls] = (p3 >= 0) ? s_tok[b][p3] : -1;
+                    l_w4[ls] = (p3 >= 0 && avail >= 5);
+                    l_w3[ls] = (p2 >= 0 && avail >= 4);
+                    l_w2[ls] = (!ragged && ls == 0 && s_dep[b][leaf] >= 4 && s_prb[b][leaf] >= 0.40f && avail >= 3);
+                    if (l_w2[ls] || l_w3[ls] || l_w4[ls]) any_leaf = true;
+                }
+                const bool do_anc = (!ragged && avail >= 5);
+                const int32_t q3 = do_anc ? ring[(nlen - 1) & MASK] : -1;
+                const int32_t q2 = do_anc ? ring[(nlen - 2) & MASK] : -1;
+                const int32_t q1 = do_anc ? ring[(nlen - 3) & MASK] : -1;
+                const int32_t q0 = do_anc ? ring[(nlen - 4) & MASK] : -1;
+                int32_t m_t3[3] = {-1, -1, -1}, m_t2[3] = {-1, -1, -1}, m_t1[3] = {-1, -1, -1}, m_t0[3] = {-1, -1, -1};
+                bool needm[3] = {false, false, false};
+                if (do_anc) {
+                    const int n1 = s_mid_node[b][0], n2 = s_mid_node[b][1], n3 = s_mid_node[b][2];
+                    if (n1 > 0) {
+                        m_t3[0] = s_tok[b][n1]; m_t2[0] = q3; m_t1[0] = q2; m_t0[0] = q1; needm[0] = true;
+                    }
+                    if (n2 > 0 && n1 > 0) {
+                        m_t3[1] = s_tok[b][n2]; m_t2[1] = s_tok[b][n1]; m_t1[1] = q3; m_t0[1] = q2; needm[1] = true;
+                    }
+                    if (n3 > 0 && n2 > 0 && n1 > 0) {
+                        m_t3[2] = s_tok[b][n3]; m_t2[2] = s_tok[b][n2]; m_t1[2] = s_tok[b][n1]; m_t0[2] = q3; needm[2] = true;
+                    }
+                }
+                int b4[2] = {-1, -1}, b3[2] = {-1, -1}, b2[2] = {-1, -1};
+                int a4 = -1, a3 = -1;
+                int mh[3] = {-1, -1, -1};
+                if (any_leaf || do_anc) {
+                    bool need0 = (l_w2[0] || l_w3[0] || l_w4[0]);
+                    bool need1 = (l_w2[1] || l_w3[1] || l_w4[1]);
+                    bool needa = do_anc;
+                    for (int pos = (nlen - 2) - sub; pos >= start_i + 1 && (need0 || need1 || needa || needm[0] || needm[1] || needm[2]); pos -= stride) {
+                        const int32_t rv = ring[pos & MASK];
+                        if (need0 && rv == l_t3[0] && ring[(pos - 1) & MASK] == l_t2[0]) {
+                            if (l_w2[0] && b2[0] < 0) b2[0] = pos + 1;
+                            if (!l_w3[0]) need0 = false;
+                            else if (pos >= start_i + 2 && ring[(pos - 2) & MASK] == l_t1[0]) {
+                                if (b3[0] < 0) b3[0] = pos + 1;
+                                if (!l_w4[0]) need0 = false;
+                                else if (pos >= start_i + 3 && ring[(pos - 3) & MASK] == l_t0[0]) { b4[0] = pos + 1; need0 = false; }
+                            }
+                        }
+                        if (need1 && rv == l_t3[1] && ring[(pos - 1) & MASK] == l_t2[1]) {
+                            if (l_w2[1] && b2[1] < 0) b2[1] = pos + 1;
+                            if (!l_w3[1]) need1 = false;
+                            else if (pos >= start_i + 2 && ring[(pos - 2) & MASK] == l_t1[1]) {
+                                if (b3[1] < 0) b3[1] = pos + 1;
+                                if (!l_w4[1]) need1 = false;
+                                else if (pos >= start_i + 3 && ring[(pos - 3) & MASK] == l_t0[1]) { b4[1] = pos + 1; need1 = false; }
+                            }
+                        }
+                        if (needa && pos <= nlen - 3 && pos >= start_i + 3 && rv == q3 &&
+                            ring[(pos - 1) & MASK] == q2 && ring[(pos - 2) & MASK] == q1) {
+                            if (a3 < 0) a3 = pos + 1;
+                            if (ring[(pos - 3) & MASK] == q0) { a4 = pos + 1; needa = false; }
+                        }
+#pragma unroll
+                        for (int mk = 0; mk < 3; ++mk) {
+                            if (needm[mk] && pos >= start_i + 3 && rv == m_t3[mk] &&
+                                ring[(pos - 1) & MASK] == m_t2[mk] &&
+                                ring[(pos - 2) & MASK] == m_t1[mk] &&
+                                ring[(pos - 3) & MASK] == m_t0[mk]) {
+                                mh[mk] = pos + 1;
+                                needm[mk] = false;
                             }
                         }
                     }
-                    if (best4 >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 0], best4);
-                    if (best3 >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 1], best3);
-                    if (best2 >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 2], best2);
-                }
-                // Also search depth-0 anchor 4-gram / 3-gram from the latest committed tokens in the 16K ring!
-                if (!ragged && avail >= 5) {
-                    constexpr int MASK = DSV41_AQL_NGRAM_CAP - 1;
-                    const int32_t q3 = ring[(nlen - 1) & MASK];
-                    const int32_t q2 = ring[(nlen - 2) & MASK];
-                    const int32_t q1 = ring[(nlen - 3) & MASK];
-                    const int32_t q0 = ring[(nlen - 4) & MASK];
-                    int a4 = -1, a3 = -1;
-                    for (int pos = (nlen - 3) - sub; pos >= start_i + 3; pos -= stride) {
-                        if (ring[pos & MASK] != q3) continue;
-                        if (ring[(pos - 1) & MASK] != q2) continue;
-                        if (ring[(pos - 2) & MASK] != q1) continue;
-                        if (a3 < 0) a3 = pos + 1;
-                        if (ring[(pos - 3) & MASK] == q0) {
-                            a4 = pos + 1;
-                            break;
-                        }
+                    for (int ls = 0; ls < 2; ++ls) {
+                        if (b4[ls] >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 0], b4[ls]);
+                        if (b3[ls] >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 1], b3[ls]);
+                        if (b2[ls] >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 2], b2[ls]);
                     }
                     if (a4 >= 0) atomicMax(&s_anc_hit[b][0], a4);
                     if (a3 >= 0) atomicMax(&s_anc_hit[b][1], a3);
+#pragma unroll
+                    for (int mk = 0; mk < 3; ++mk) {
+                        if (mh[mk] >= 0) atomicMax(&s_mid_hit[b][mk], mh[mk]);
+                    }
                 }
             }
         }
@@ -1207,6 +1255,55 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 int app = 0;
                 while (t_sz < max_pool_b && cur_dep < max_dep && hp < nlen && app < acap) {
                     cur_pr *= adecay;
+                    if (cur_pr < 0.15f) break;
+                    s_tok[b][t_sz] = ring[hp & (DSV41_AQL_NGRAM_CAP - 1)];
+                    s_par[b][t_sz] = cur;
+                    s_dep[b][t_sz] = ++cur_dep;
+                    s_prb[b][t_sz] = cur_pr;
+                    cur = t_sz;
+                    ++t_sz;
+                    ++hp;
+                    ++app;
+                }
+            }
+            // Internal primary-chain 4-gram grafting (depths 3, 2, 1) -> catches exact prompt/self-copy continuations
+            // when anchor was ambiguous (e.g. newline/punct) and leaf0 diverged at deeper steps!
+            for (int mk = 2; mk >= 0; --mk) {
+                const int mnode = s_mid_node[b][mk];
+                int hp = s_mid_hit[b][mk];
+                if (mnode <= 0 || mnode >= t_sz || hp < 0 || hp >= nlen) continue;
+                int cur = mnode;
+                while (hp < nlen && s_dep[b][cur] < max_dep) {
+                    const int32_t nt = ring[hp & (DSV41_AQL_NGRAM_CAP - 1)];
+                    int child = -1;
+                    for (int v = cur + 1; v < t_sz; ++v) {
+                        if (s_par[b][v] == cur && s_tok[b][v] == nt) { child = v; break; }
+                    }
+                    if (child < 0) break;
+                    cur = child;
+                    ++hp;
+                }
+                int cur_dep = s_dep[b][cur];
+                float cur_pr = fmaxf(s_prb[b][cur], 0.50f);
+                constexpr float mdecay = 0.88f;
+                constexpr int mcap = 6;
+                if (hp < nlen && cur_dep < max_dep) {
+                    int sim_ext = 0, sim_dep = cur_dep, sim_hp = hp, sim_sz = t_sz;
+                    float sim_pr = cur_pr;
+                    while (sim_dep < max_dep && sim_hp < nlen && sim_ext < mcap) {
+                        sim_pr *= mdecay;
+                        if (sim_sz < max_pool_b) {
+                            ++sim_sz; ++sim_ext; ++sim_dep; ++sim_hp;
+                        } else if (t_sz - 1 > cur && s_prb[b][t_sz - 1] < sim_pr) {
+                            --t_sz; ++sim_ext; ++sim_dep; ++sim_hp;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                int app = 0;
+                while (t_sz < max_pool_b && cur_dep < max_dep && hp < nlen && app < mcap) {
+                    cur_pr *= mdecay;
                     if (cur_pr < 0.15f) break;
                     s_tok[b][t_sz] = ring[hp & (DSV41_AQL_NGRAM_CAP - 1)];
                     s_par[b][t_sz] = cur;
