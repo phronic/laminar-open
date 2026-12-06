@@ -605,10 +605,17 @@ PagedKVCacheManager::PagedKVCacheManager(
     }
 
     root_->id = 0;
-    for (int32_t s = 1; s < num_slots_; ++s) {
+    free_.reserve(static_cast<size_t>(num_slots_));
+    in_free_set_.assign(static_cast<size_t>(num_slots_), 0);
+    slot_refcount_.assign(static_cast<size_t>(num_slots_), 0);
+    tree_slot_refcount_.assign(static_cast<size_t>(num_slots_), 0);
+    active_reqs_.reserve(1024);
+    pinned_nodes_.reserve(1024);
+    for (int32_t s = num_slots_ - 1; s >= 1; --s) {
         free_.push_back(s);
-        in_free_set_.insert(s);
+        in_free_set_[static_cast<size_t>(s)] = 1;
     }
+    sync_slot_atomics_locked();
 
     // Initialize Furnace-modeled pre-allocated contiguous pinned Host KV Pool!
     const size_t bytes_per_slot = spec_.total_kv_bytes_per_slot();
@@ -668,18 +675,12 @@ bool PagedKVCacheManager::is_host_leaf(const RadixNode* node) const {
     return true;
 }
 
-void PagedKVCacheManager::remove_tree_slot_ref(int32_t slot) {
-    auto it = tree_slot_refcount_.find(slot);
-    if (it != tree_slot_refcount_.end()) {
-        if (--it->second <= 0) tree_slot_refcount_.erase(it);
-    }
-}
-
 void PagedKVCacheManager::maybe_return_slot_locked(int32_t slot) {
-    if (slot <= 0) return;
-    if (slot_refcount_.count(slot)) return;
-    if (tree_slot_refcount_.count(slot)) return;
-    if (in_free_set_.insert(slot).second) {
+    if (slot <= 0 || slot >= num_slots_) return;
+    const size_t idx = static_cast<size_t>(slot);
+    if (slot_refcount_[idx] > 0 || tree_slot_refcount_[idx] > 0) return;
+    if (!in_free_set_[idx]) {
+        in_free_set_[idx] = 1;
         free_.push_back(slot);
     }
 }
@@ -701,7 +702,7 @@ int PagedKVCacheManager::count_evictable_rec(const RadixNode* node) const {
                               n->write_through_pending_id == 0;
         if (can_evict_self) {
             for (int32_t s : n->device_slots) {
-                if (s > 0 && !slot_refcount_.count(s)) ++out_slots;
+                if (s > 0 && s < num_slots_ && slot_refcount_[static_cast<size_t>(s)] == 0) ++out_slots;
             }
         }
         return can_evict_self;
@@ -1104,13 +1105,13 @@ void PagedKVCacheManager::demote_device_leaf(RadixNode* node, int& freed_tokens)
     std::vector<int32_t> dev = std::move(node->device_slots);
     node->device_slots.clear();
     for (int32_t s : dev) {
-        if (s <= 0) continue;
+        if (s <= 0 || s >= num_slots_) continue;
+        const size_t idx = static_cast<size_t>(s);
         remove_tree_slot_ref(s);
-        if (!slot_refcount_.count(s) && !tree_slot_refcount_.count(s)) {
-            if (in_free_set_.insert(s).second) {
-                free_.push_back(s);
-                ++freed_tokens;
-            }
+        if (slot_refcount_[idx] == 0 && tree_slot_refcount_[idx] == 0 && !in_free_set_[idx]) {
+            in_free_set_[idx] = 1;
+            free_.push_back(s);
+            ++freed_tokens;
         }
     }
 }
@@ -1120,13 +1121,13 @@ void PagedKVCacheManager::delete_unbacked_leaf_and_prune(RadixNode* node, int& f
     std::vector<int32_t> dev = std::move(node->device_slots);
     node->device_slots.clear();
     for (int32_t s : dev) {
-        if (s <= 0) continue;
+        if (s <= 0 || s >= num_slots_) continue;
+        const size_t idx = static_cast<size_t>(s);
         remove_tree_slot_ref(s);
-        if (!slot_refcount_.count(s) && !tree_slot_refcount_.count(s)) {
-            if (in_free_set_.insert(s).second) {
-                free_.push_back(s);
-                ++freed_tokens;
-            }
+        if (slot_refcount_[idx] == 0 && tree_slot_refcount_[idx] == 0 && !in_free_set_[idx]) {
+            in_free_set_[idx] = 1;
+            free_.push_back(s);
+            ++freed_tokens;
         }
     }
     // If node has host-only descendants under an unbacked node, drop them too (Furnace `drop_subtree_no_host`)
@@ -1218,10 +1219,10 @@ std::vector<int32_t> PagedKVCacheManager::alloc_raw(int count) {
     std::vector<int32_t> out;
     out.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
-        int32_t s = free_.front();
-        free_.pop_front();
-        in_free_set_.erase(s);
-        slot_refcount_[s] += 1;
+        int32_t s = free_.back();
+        free_.pop_back();
+        in_free_set_[static_cast<size_t>(s)] = 0;
+        inc_slot_ref(s);
         out.push_back(s);
     }
     return out;
@@ -1245,10 +1246,11 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
     bool swa_exact_ckpt_hit = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        // Poll non-blocking Furnace HiCache acks at admission time
-        writing_check_locked(/*blocking=*/false);
-        loading_check_locked(/*blocking=*/false);
-
+        SlotAtomicSync slot_sync{*this};
+        if (kv_backend_) {
+            writing_check_locked(/*blocking=*/false);
+            loading_check_locked(/*blocking=*/false);
+        }
         RadixNode* salt_root = get_salt_root_locked(cache_salt, /*create=*/false);
         DualMatch dm;
         if (allow_prefix_cache && enable_prefix_cache_ && max_match > 0 && salt_root != nullptr) {
@@ -1337,10 +1339,7 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
             }
             if (!conflict && static_cast<int>(load_gpu_slots.size()) == host_tokens_to_load) {
                     // Release alloc_raw's temporary active-req ref; we'll add clean active-req + tree refs below
-                    for (int32_t s : load_gpu_slots) {
-                        auto rit = slot_refcount_.find(s);
-                        if (rit != slot_refcount_.end() && --rit->second <= 0) slot_refcount_.erase(rit);
-                    }
+                    for (int32_t s : load_gpu_slots) dec_slot_ref(s);
 
                     uint64_t op_id = next_op_id_++;
                     size_t off = 0;
@@ -1350,7 +1349,7 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
                             load_gpu_slots.begin() + static_cast<ptrdiff_t>(off),
                             load_gpu_slots.begin() + static_cast<ptrdiff_t>(off + len));
                         for (int32_t s : n->device_slots) {
-                            tree_slot_refcount_[s] += 1;
+                            if (s > 0 && s < num_slots_) tree_slot_refcount_[static_cast<size_t>(s)] += 1;
                         }
                         n->load_back_pending_id = op_id;
                         load_host_slots.insert(load_host_slots.end(), n->host_slots.begin(), n->host_slots.end());
@@ -1396,7 +1395,7 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
         for (RadixNode* n : dm.path_nodes) {
             for (int32_t s : n->device_slots) {
                 matched_gpu_slots.push_back(s);
-                if (s > 0) slot_refcount_[s] += 1;
+                inc_slot_ref(s);
             }
         }
 
@@ -1411,11 +1410,7 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
         try {
             fresh = alloc_raw(uncached_n);
         } catch (...) {
-            for (int32_t s : matched_gpu_slots) {
-                if (s <= 0) continue;
-                auto rit = slot_refcount_.find(s);
-                if (rit != slot_refcount_.end() && --rit->second <= 0) slot_refcount_.erase(rit);
-            }
+            for (int32_t s : matched_gpu_slots) dec_slot_ref(s);
             for (RadixNode* n : dm.path_nodes) {
                 n->device_lock_ref = std::max(0, n->device_lock_ref - 1);
             }
@@ -1425,7 +1420,7 @@ RequestCacheAllocation PagedKVCacheManager::allocate_hybrid_for_request(
         all.insert(all.end(), fresh.begin(), fresh.end());
 
         active_reqs_[request_id] = all;
-        pinned_nodes_[request_id] = std::move(dm.path_nodes);
+        if (!dm.path_nodes.empty()) pinned_nodes_[request_id] = std::move(dm.path_nodes);
         prefix_hits_tokens_ += static_cast<int64_t>(cached_total);
 
         alloc.kv_slots = std::move(all);
@@ -1449,6 +1444,7 @@ void PagedKVCacheManager::wait_allocation_ready(RequestCacheAllocation& alloc) {
         kv_backend_->sync_h2d(alloc.kv_load_handle);
         alloc.kv_load_handle = LayerTransferHandle{};
         std::lock_guard<std::mutex> lk(mu_);
+        SlotAtomicSync slot_sync{*this};
         loading_check_locked(/*blocking=*/false);
     }
     if (state_mgr_ && state_mgr_->enabled()) {
@@ -1469,6 +1465,7 @@ std::pair<std::vector<int32_t>, int> PagedKVCacheManager::allocate_for_request(
 
 std::vector<int32_t> PagedKVCacheManager::extend_request(const std::string& request_id, int extra_tokens) {
     std::lock_guard<std::mutex> lk(mu_);
+    SlotAtomicSync slot_sync{*this};
     auto fresh = alloc_raw(extra_tokens);
     auto& dst = active_reqs_[request_id];
     dst.insert(dst.end(), fresh.begin(), fresh.end());
@@ -1488,6 +1485,7 @@ int PagedKVCacheManager::trim_expired_swa_slots(
     if (expire_before <= 0) return 0;
 
     std::lock_guard<std::mutex> lk(mu_);
+    SlotAtomicSync slot_sync{*this};
     auto ait = active_reqs_.find(request_id);
     if (ait == active_reqs_.end()) return 0;
 
@@ -1498,16 +1496,13 @@ int PagedKVCacheManager::trim_expired_swa_slots(
         if (s <= 0) continue;
         ait->second[i] = 0;
         req_slots[i] = 0;
-        auto rit = slot_refcount_.find(s);
-        if (rit != slot_refcount_.end()) {
-            if (--rit->second <= 0) slot_refcount_.erase(rit);
-        }
-        if (!slot_refcount_.count(s) && !tree_slot_refcount_.count(s)) {
-            if (in_free_set_.insert(s).second) {
-                free_.push_back(s);
-                ++reclaimed;
-                ++swa_reclaimed_slots_;
-            }
+        dec_slot_ref(s);
+        const size_t idx = static_cast<size_t>(s);
+        if (s > 0 && s < num_slots_ && slot_refcount_[idx] == 0 && tree_slot_refcount_[idx] == 0 && !in_free_set_[idx]) {
+            in_free_set_[idx] = 1;
+            free_.push_back(s);
+            ++reclaimed;
+            ++swa_reclaimed_slots_;
         }
     }
     return reclaimed;
@@ -1549,7 +1544,7 @@ PagedKVCacheManager::RadixNode* PagedKVCacheManager::insert_radix(
             leaf->parent = node;
             leaf->hit_count = 1;
             for (int32_t s : leaf->device_slots) {
-                if (s > 0) tree_slot_refcount_[s] += 1;
+                if (s > 0 && s < num_slots_) tree_slot_refcount_[static_cast<size_t>(s)] += 1;
             }
             RadixNode* raw = leaf.get();
             node->children[tok] = std::move(leaf);
@@ -1567,7 +1562,7 @@ PagedKVCacheManager::RadixNode* PagedKVCacheManager::insert_radix(
             child->device_slots.assign(slots.begin() + static_cast<ptrdiff_t>(pos),
                                        slots.begin() + static_cast<ptrdiff_t>(pos + k));
             for (int32_t s : child->device_slots) {
-                if (s > 0) tree_slot_refcount_[s] += 1;
+                if (s > 0 && s < num_slots_) tree_slot_refcount_[static_cast<size_t>(s)] += 1;
             }
         }
         child->hit_count += 1;
@@ -1588,27 +1583,23 @@ void PagedKVCacheManager::release_request(
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    auto pit = pinned_nodes_.find(request_id);
-    if (pit != pinned_nodes_.end()) {
-        for (RadixNode* n : pit->second) {
-            n->device_lock_ref = std::max(0, n->device_lock_ref - 1);
-            n->last_access_tick = access_clock_++;
+    SlotAtomicSync slot_sync{*this};
+    if (!pinned_nodes_.empty()) {
+        auto pit = pinned_nodes_.find(request_id);
+        if (pit != pinned_nodes_.end()) {
+            for (RadixNode* n : pit->second) {
+                n->device_lock_ref = std::max(0, n->device_lock_ref - 1);
+                n->last_access_tick = access_clock_++;
+            }
+            pinned_nodes_.erase(pit);
         }
-        pinned_nodes_.erase(pit);
     }
-
     auto ait = active_reqs_.find(request_id);
     if (ait == active_reqs_.end()) return;
     std::vector<int32_t> slots = std::move(ait->second);
     active_reqs_.erase(ait);
 
-    for (int32_t s : slots) {
-        if (s <= 0) continue;
-        auto rit = slot_refcount_.find(s);
-        if (rit != slot_refcount_.end()) {
-            if (--rit->second <= 0) slot_refcount_.erase(rit);
-        }
-    }
+    for (int32_t s : slots) dec_slot_ref(s);
 
     if (cache_prefix && enable_prefix_cache_ && committed_token_ids && !committed_token_ids->empty()) {
         size_t keep = std::min(committed_token_ids->size(), slots.size());
@@ -1631,8 +1622,10 @@ void PagedKVCacheManager::release_request(
 }
 
 void PagedKVCacheManager::check_hicache_events() {
-    {
+    if (!kv_backend_ && !state_mgr_) return;
+    if (kv_backend_) {
         std::lock_guard<std::mutex> lk(mu_);
+        SlotAtomicSync slot_sync{*this};
         writing_check_locked(/*blocking=*/false);
         loading_check_locked(/*blocking=*/false);
     }
@@ -1644,6 +1637,7 @@ void PagedKVCacheManager::check_hicache_events() {
 void PagedKVCacheManager::flush_async_offloads() {
     {
         std::lock_guard<std::mutex> lk(mu_);
+        SlotAtomicSync slot_sync{*this};
         writing_check_locked(/*blocking=*/true);
         loading_check_locked(/*blocking=*/true);
     }
@@ -1656,6 +1650,7 @@ int PagedKVCacheManager::clear_prefix_cache() {
     int freed_gpu = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        SlotAtomicSync slot_sync{*this};
         writing_check_locked(/*blocking=*/true);
         loading_check_locked(/*blocking=*/true);
 
@@ -1705,7 +1700,7 @@ KVCacheStats PagedKVCacheManager::stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         st.total_slots = num_slots_ - 1;
         st.free_slots = static_cast<int>(free_.size());
-        st.active_slots = static_cast<int>(slot_refcount_.size());
+        st.active_slots = active_slot_count_;
         st.cached_evictable_slots = count_evictable_rec(root_.get());
         for (const auto& [_, sr] : salted_roots_) {
             st.cached_evictable_slots += count_evictable_rec(sr.get());

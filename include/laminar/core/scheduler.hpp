@@ -70,6 +70,15 @@ public:
 
     /// Snapshot live Prometheus/JSON scheduler, KV-cache, and latency histogram metrics.
     Json snapshot_metrics() const;
+    struct LoadsSnapshot {
+        int waiting = 0;
+        int prefilling = 0;
+        int decoding = 0;
+        int kv_free_slots = 0;
+        int kv_active_slots = 0;
+        int kv_total_slots = 0;
+    };
+    LoadsSnapshot snapshot_loads() const;
 
 private:
     struct ActiveState {
@@ -90,7 +99,8 @@ private:
     void maybe_log_stats();
     void admit_waiting();
     void handle_new_tokens(const std::string& rid, const StepOutput& out);
-    void finalize_request_locked(const std::string& rid, FinishReason reason);
+    void finalize_request_locked(const std::string& rid, FinishReason reason, EngineOutputDelta* merged_delta = nullptr);
+    void flush_deferred_finals();
     bool enqueue_request(std::shared_ptr<GenerationRequest> req, bool enforce_backpressure);
     LaminarConfig cfg_;
     ModelPackage& model_;
@@ -104,8 +114,36 @@ private:
     std::deque<std::string> waiting_;
     std::deque<std::string> prefilling_;
     std::vector<std::string> decoding_;
+    void sync_queue_atomics_locked() {
+        atomic_waiting_.store(static_cast<int>(waiting_.size()) + intake_pending_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+        atomic_prefilling_.store(static_cast<int>(prefilling_.size()), std::memory_order_relaxed);
+        atomic_decoding_.store(static_cast<int>(decoding_.size()), std::memory_order_relaxed);
+    }
+    std::atomic<int> atomic_waiting_{0};
+    std::atomic<int> atomic_prefilling_{0};
+    std::atomic<int> atomic_decoding_{0};
+    std::atomic<uint64_t> work_seq_{0};
+    std::atomic<bool> worker_sleeping_{false};
+    // Lock-decoupled MPSC intake queue: 16 HTTP reactors push here in ~15ns without contending on mu_ or KV cache!
+    mutable std::mutex intake_mu_;
+    std::vector<ActiveState> intake_q_;
+    std::vector<ActiveState> intake_local_;
+    std::atomic<int> intake_pending_{0};
+    int active_timeout_reqs_ = 0;
+    struct DeferredFinal {
+        std::shared_ptr<GenerationRequest> req;
+        EngineOutputDelta delta;
+    };
+    std::vector<DeferredFinal> deferred_finals_;
+    std::vector<int32_t> scratch_committed_;
+    std::string cached_rp_name_;
+    std::string cached_tp_name_;
+    bool has_rp_ = false;
+    bool has_tp_ = false;
     std::unordered_map<std::string, ActiveState> active_;
     int decode_turns_since_prefill_ = 0;
+    uint64_t stats_check_tick_ = 0;
     int prefill_turns_since_decode_ = 0;
     int piggyback_turns_since_long_prefill_ = 0;
     int prefill_batch_skips_head_ = 0;

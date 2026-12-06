@@ -85,6 +85,16 @@ struct SparseAttnParams {
     float sm_scale;
 };
 
+struct SparseAttnQuadFusedParams {
+    SparseAttnParams base;
+    const float* freqs_real;   // [max_pos, 64] interleaved cos/sin
+    const int32_t* positions;  // [M] token positions
+    uint8_t* out_fp8;          // [M, 4096] E4M3FNUZ output (TP8 1 group)
+    float* out_fp8_s;          // [M] per-token FP32 scale
+    int apply_q_rope;          // 1: apply forward RoPE to Q[448..511] on load
+    int fuse_woa_fp8;          // 1: apply inv-RoPE on O[448..511] + write out_fp8/out_fp8_s
+};
+
 struct MoeGroupedParams {
     const void* x;
     const void* router_w;
@@ -138,6 +148,26 @@ struct MoeFusedArMhcParams {
     int rank, tp, skip_ar, do_combine_norm, sinkhorn_iters;
     float norm_eps, rms_eps, hc_eps;
 };
+struct MoeFusedArMhcParams8 {
+    const void* residual;
+    const void* hc_fn_bf16;
+    const void* hc_scale;
+    const void* hc_base;
+    const void* norm_weight;
+    void* res_out;
+    void* norm_out;
+    void* pre_out;
+    void* post_buf;
+    void* comb_buf;
+    void* part_mix;
+    void* part_sq;
+    void* ss_buf;
+    void* ss_tag;
+    void* ipc[8];
+    int rank, tp, skip_ar, do_combine_norm, sinkhorn_iters;
+    float norm_eps, rms_eps, hc_eps;
+};
+
 
 struct MoeLayerTailAttnParams {
     const void* o;
@@ -261,6 +291,7 @@ struct RadIdxWqbQwParams {
     void* cand_blocks_out;
     int M, max_pos, lmax, ratio, req_stride, out_stride, topk, topk_blocks, block_size, req_i64, pos_i64;
     float head_weight_scale;
+    int32_t row_off = 0;
 };
 
 struct RadIdxLogitsParams {
@@ -276,6 +307,11 @@ struct RadIdxLogitsParams {
     int64_t idx_page_stride;
     int M, lmax, ratio, req_stride, idx_page_size, cand_n_blocks, block_size;
     int out_stride, block_max_stride, topk, req_i64, pos_i64, tiles_per_wg, q_group_size;
+    const int32_t* tree_loc = nullptr;
+    const int32_t* tree_parent = nullptr;
+    const int32_t* tree_row_base = nullptr;
+    int32_t tree_w = 0;
+    int32_t row_off = 0;
 };
 
 struct RadParallelTopKV3Params {
@@ -294,6 +330,11 @@ struct RadParallelTopKV3Params {
     void* ctl;
     int M, lmax, ratio, req_stride, score_stride, block_max_stride, out_stride;
     int topk, topk_blocks, cand_n_blocks, block_size, req_i64, pos_i64, n_splits;
+    const int32_t* tree_loc = nullptr;
+    const int32_t* tree_parent = nullptr;
+    const int32_t* tree_row_base = nullptr;
+    int32_t tree_w = 0;
+    int32_t row_off = 0;
 };
 
 struct RadIdx1LaunchParams {
@@ -317,6 +358,11 @@ struct RadIdx1LaunchParams {
     int64_t idx_page_stride;
     int M, max_pos, lmax, ratio, req_stride, idx_page_size, score_stride, out_stride, topk, req_i64, pos_i64;
     float head_weight_scale;
+    const int32_t* tree_loc = nullptr;
+    const int32_t* tree_parent = nullptr;
+    const int32_t* tree_row_base = nullptr;
+    int32_t tree_w = 0;
+    int32_t row_off = 0;
 };
 
 struct TvW8A16Params {
@@ -339,6 +385,10 @@ struct TvW8A16Params {
     int64_t vocab_size;
     int n16_total, nvalid, vocab_start, rank, tp, M, skip_ar, cand_shift;
     float eps;
+    float accept_margin = 0.0f;
+    const void* tree_parent = nullptr;
+    const void* tree_ids = nullptr;
+    int tree_w = 0;
 };
 
 struct AuxEmbedXgmiHcParams4 {
@@ -530,6 +580,30 @@ struct PrefillArParams4 {
     int xcc_peer_map[8];
 };
 static_assert(sizeof(PrefillArParams4) == 176, "PrefillArParams4 ABI mismatch");
+struct PrefillArParams8 {
+    uint8_t* ipc[8];
+    const uint16_t* x;
+    uint16_t* out;
+    const uint16_t* resid;
+    uint16_t* out_resid;
+    const uint16_t* gamma;
+    uint32_t* ctl;
+    int rank;
+    int tp;
+    int numel;
+    int mode;
+    int grid_wgs;
+    int hidden;
+    float eps;
+    int fused_op;
+    int in_is_f16_x4;
+    void* out_fp8;
+    float* out_fp8_s;
+    int routing_mode;
+    int xcc_peer_map[8];
+};
+static_assert(sizeof(PrefillArParams8) == 208, "PrefillArParams8 ABI mismatch");
+
 
 // ============================================================================
 // DeepSeekV41Runtime: dlopen loader + ABI verifier for all 8 Furnace HIP libs
@@ -558,6 +632,7 @@ public:
 
     // IPC byte requirements (per GPU)
     size_t moe_ar_ipc_bytes() const { return moe_ar_ipc_bytes_; }
+    size_t moe_w2_pair_bytes() const { return moe_w2_pair_bytes_; }
     size_t aux_ipc_bytes() const { return aux_ipc_bytes_; }
     size_t tv_w8a16_ipc_bytes() const { return tv_w8a16_ipc_bytes_; }
     size_t markov_ipc_bytes() const { return markov_ipc_bytes_; }
@@ -571,6 +646,7 @@ public:
 
     // Function pointers (direct C calls, zero overhead)
     using Launch1Fn = int (*)(const void*, void*);
+    using Launch1IntFn = int (*)(const void*, int, void*);
     using Launch3Fn = int (*)(const void*, const void*, const void*, void*);
     using Launch4Fn = int (*)(const void*, const void*, const void*, const void*, void*);
     using PreshuffleMoeFn = int (*)(const void*, const void*, void*, const void*, const void*, void*, int, void*);
@@ -591,7 +667,7 @@ public:
 
     // 3. dsv41_sparse_attn
     Launch1Fn sparse_attn = nullptr;
-
+    Launch1Fn sparse_attn_quad_fused = nullptr;
 
     // 5. dsv41_compress_index
     Launch1Fn c1_compress_1launch = nullptr;
@@ -614,11 +690,14 @@ public:
 
     // 8. dsv41_markov_draft
     Launch1Fn markov_draft = nullptr;
+    Launch1Fn markov_draft_hb = nullptr;
+    Launch1IntFn markov_tree_k2_hb = nullptr;
     // 8b. Compressed AID-routed xGMI Prefill All-Reduce (liblaminar_prefill_ar.so)
     Launch1Fn prefill_ar = nullptr;
+    Launch1Fn prefill_ar_mhc = nullptr;
     // 9. Zero-Graph 4-GPU HSA/AQL packet engine (libdsv41_aql_switch.so)
-    using AqlInitFn = int (*)(const char*, const char*, const char*, const char*,
-                              const char*, const char*, const char*, const char*, void*);
+    using AqlInitTpFn = int (*)(int, const char*, const char*, const char*, const char*,
+                                const char*, const char*, const char*, const char*, void*);
     using AqlShutdownFn = void (*)();
     using AqlProgCreateFn = int (*)();
     using AqlProgDestroyFn = void (*)(int);
@@ -628,7 +707,7 @@ public:
     using AqlWaitFn = int (*)();
     using AqlProgRunFn = int (*)(int, int, double*);
 
-    AqlInitFn aql_init_fn = nullptr;
+    AqlInitTpFn aql_init_tp_fn = nullptr;
     AqlShutdownFn aql_shutdown_fn = nullptr;
     AqlProgCreateFn aql_prog_create = nullptr;
     AqlProgDestroyFn aql_prog_destroy = nullptr;
@@ -661,6 +740,7 @@ private:
     SetGuardFn guard_fns_[7] = {};
     int num_guard_fns_ = 0;
     size_t moe_ar_ipc_bytes_ = 0;
+    size_t moe_w2_pair_bytes_ = 9856;
     size_t aux_ipc_bytes_ = 0;
     size_t tv_w8a16_ipc_bytes_ = 0;
     size_t markov_ipc_bytes_ = 0;

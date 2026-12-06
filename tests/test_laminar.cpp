@@ -28,6 +28,9 @@
 #include <array>
 #include <arpa/inet.h>
 #include <charconv>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <dlfcn.h>
 #include <cassert>
@@ -39,11 +42,13 @@
 #include <limits>
 #include <map>
 #include <png.h>
+#include <poll.h>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <utility>
 #include <unistd.h>
 #include <vector>
@@ -748,6 +753,197 @@ void test_tokenizer_and_media() {
     } else {
         std::printf("  [PASS] test_tokenizer_and_media (media only)\n");
     }
+}
+
+void test_async_sse_concurrency() {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    constexpr int count = 256;
+    auto require = [](bool ok, const char* message) {
+        if (!ok) throw std::runtime_error(message);
+    };
+
+    // Prefill emits one token. Withhold EOS until every client has received it,
+    // but let the scheduler keep admitting requests and processing disconnects.
+    class GatedModel final : public ModelPackage {
+    public:
+        std::atomic<bool> finish{false};
+        std::string model_type() const override { return "sse-test"; }
+        std::string hf_architecture() const override { return "SseTest"; }
+        int vocab_size() const override { return 2; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override {
+            static const std::unordered_set<int32_t> eos{0};
+            return eos;
+        }
+        int num_layers() const override { return 1; }
+        int hidden_size() const override { return 1; }
+        int max_position_embeddings() const override { return 64; }
+        ModelTopologySpec topology_spec() const override { return {}; }
+        EngineCapabilities capabilities() const override { return {}; }
+        ModelCacheSpec cache_spec() const override { return {}; }
+        void load() override {}
+        std::string default_reasoning_parser() const override { return "none"; }
+        std::string default_tool_call_parser() const override { return "none"; }
+        std::vector<int32_t> encode_text(std::string_view s) const override {
+            return std::vector<int32_t>(s.size(), 1);
+        }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override {
+            return std::string(ids.size(), 'x');
+        }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override {
+            PreparedInputs p;
+            p.prompt_token_ids = {1};
+            return p;
+        }
+        StepOutput prefill_chunk(GenerationRequest&, int, int, bool last, bool) override {
+            StepOutput o;
+            if (last) o.next_token_ids = {1};
+            return o;
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(
+            const std::vector<GenerationRequest*>& reqs) override {
+            if (!finish.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return {};
+            }
+            std::unordered_map<std::string, StepOutput> out;
+            out.reserve(reqs.size());
+            for (auto* req : reqs) out[req->request_id].next_token_ids = {0};
+            return out;
+        }
+    } model;
+
+    LaminarConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.served_model_name = model.model_type();
+    cfg.http_threads = 4;
+    cfg.max_num_seqs = count;
+    cfg.max_seq_len = 64;
+    cfg.kv_pool_tokens = count * cfg.max_seq_len;
+    cfg.enable_prefix_cache = false;
+    cfg.cpu_kv_cache_mb = cfg.cpu_state_cache_mb = 0;
+    cfg.log_stats_interval_s = 0;
+    LaminarScheduler sched(cfg, model);
+    sched.start();
+    HttpServer server(cfg, model, sched);
+    const int port = server.start_async();
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    struct Client {
+        int fd = -1;
+        std::string response;
+        Clock::time_point sent;
+        ~Client() { if (fd >= 0) ::close(fd); }
+    };
+    auto connect_client = [&](Client& c) {
+        c.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        require(c.fd >= 0, "SSE client socket failed");
+        timeval timeout{10, 0};
+        require(::setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
+                ::setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+                "SSE client socket timeout setup failed");
+        require(::connect(c.fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0,
+                "SSE client connect failed");
+    };
+    auto send_request = [&](Client& c, std::string_view request) {
+        c.sent = Clock::now();
+        while (!request.empty()) {
+            const auto n = ::send(c.fd, request.data(), request.size(), MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            require(n > 0, "SSE client send failed");
+            request.remove_prefix(static_cast<size_t>(n));
+        }
+    };
+
+    const std::string body = R"({"messages":[{"role":"user","content":"x"}],"max_tokens":2,"stream":true})";
+    const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    std::array<Client, count> clients;
+    for (auto& c : clients) connect_client(c);
+    for (auto& c : clients) send_request(c, request);
+
+    std::array<double, count> ttft_ms{};
+    auto receive_all = [&](std::string_view marker, bool first_token) {
+        std::array<pollfd, count> fds{};
+        size_t pending = 0;
+        for (size_t i = 0; i < count; ++i) {
+            fds[i] = {clients[i].fd, POLLIN, 0};
+            if (fds[i].fd >= 0) ++pending;
+        }
+        const auto deadline = Clock::now() + 10s;
+        while (pending) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            require(left > 0, "SSE clients starved waiting for stream progress");
+            const auto n = ::poll(fds.data(), fds.size(), static_cast<int>(left));
+            if (n < 0 && errno == EINTR) continue;
+            require(n > 0, "SSE client poll failed or stream progress timed out");
+            for (size_t i = 0; i < count; ++i) {
+                if (!fds[i].revents) continue;
+                char buf[4096];
+                const auto nr = ::recv(fds[i].fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (nr < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                require(nr > 0, "SSE stream closed before expected event");
+                auto& c = clients[i];
+                c.response.append(buf, static_cast<size_t>(nr));
+                if (c.response.find(marker) == std::string::npos) continue;
+                if (first_token) {
+                    require(c.response.starts_with("HTTP/1.1 200 ") &&
+                            c.response.find("text/event-stream") != std::string::npos &&
+                            c.response.find("data: {") != std::string::npos, "expected HTTP 200 SSE event");
+                    ttft_ms[i] = std::chrono::duration<double, std::milli>(Clock::now() - c.sent).count();
+                }
+                fds[i].fd = -1;
+                --pending;
+            }
+        }
+    };
+    receive_all(R"("content":"x")", true);
+
+    // A fresh control request must be serviceable while all 256 live streams await EOS.
+    Client probe;
+    connect_client(probe);
+    send_request(probe, "GET /v1/loads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    char buf[4096];
+    for (;;) {
+        const auto n = ::recv(probe.fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        require(n >= 0, "/v1/loads starved behind SSE streams");
+        if (!n) break;
+        probe.response.append(buf, static_cast<size_t>(n));
+    }
+    const auto probe_ms = std::chrono::duration<double, std::milli>(Clock::now() - probe.sent).count();
+    const auto split = probe.response.find("\r\n\r\n");
+    require(probe.response.starts_with("HTTP/1.1 200 ") && split != std::string::npos, "invalid /v1/loads response");
+    const Json loads = Json::parse(probe.response.substr(split + 4));
+    require(loads.at("http_workers").as_int() == 4 && loads.at("num_running_reqs").as_int() == count,
+            "expected 256 overlapping generations on four reactors");
+
+    // No further tokens are produced and no request has a deadline: only a detected
+    // disconnect can make the scheduler account for this abort.
+    const auto disconnect = Clock::now();
+    ::close(std::exchange(clients.back().fd, -1));
+    while (sched.snapshot_metrics().at("requests_aborted").as_int() == 0) {
+        require(Clock::now() - disconnect < 5s, "disconnected SSE generation was not aborted");
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto abort_ms = std::chrono::duration<double, std::milli>(Clock::now() - disconnect).count();
+    const auto release = Clock::now();
+    model.finish.store(true);
+    receive_all("data: [DONE]", false);
+    const auto drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - release).count();
+    const auto metrics = sched.snapshot_metrics();
+    require(metrics.at("requests_completed").as_int() == count - 1 &&
+            metrics.at("requests_aborted").as_int() == 1, "unexpected SSE completion or abort count");
+    server.stop();
+    sched.stop();
+    std::sort(ttft_ms.begin(), ttft_ms.end());
+    std::printf("  [PASS] test_async_sse_concurrency: 256 live streams / 4 reactors, 255 completed, 1 aborted; "
+                "client TTFT p50/p99/max %.2f/%.2f/%.2f ms, loads %.2f ms, abort %.2f ms, EOS-to-last-DONE %.2f ms\n",
+                ttft_ms[count / 2 - 1], ttft_ms[(99 * count + 99) / 100 - 1], ttft_ms.back(), probe_ms, abort_ms, drain_ms);
 }
 
 void test_http_server_e2e() {
@@ -5059,7 +5255,11 @@ void test_deepseek_v41_components() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--async-sse") {
+        test_async_sse_concurrency();
+        return 0;
+    }
     std::printf("=== Running Laminar C++20 Test Suite ===\n");
     test_json();
     test_parsers();
@@ -5069,6 +5269,7 @@ int main() {
     test_tokenizer_and_media();
     test_lam_binary_cache_format();
     test_http_server_e2e();
+    test_async_sse_concurrency();
     test_sglang_prometheus_metrics();
     test_fused_fp8_ar_and_v17_abi();
     test_adaptive_spec_policy_and_chain_walk();

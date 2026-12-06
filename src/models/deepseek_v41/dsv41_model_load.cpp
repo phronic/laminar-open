@@ -203,6 +203,11 @@ PreparedInputs DeepSeekV41ModelPackage::prepare_chat_inputs(const Json& messages
 
 void DeepSeekV41ModelPackage::load() {
     if (loaded_) return;
+    const bool lprof = (std::getenv("LAMINAR_LOAD_PROF") != nullptr);
+    const auto t_ld0 = std::chrono::steady_clock::now();
+    auto lmark = [&](const char* tag) {
+        if (lprof) std::fprintf(stderr, "[LOAD_PROF] %s: %.2fs\n", tag, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ld0).count());
+    };
     if (tp_size_ != 4 && tp_size_ != 8) throw std::invalid_argument("DeepSeek-V4.1 requires TP4 or TP8");
     if (num_layers_ != NUM_LAYERS || vocab_size_ <= 0 || vocab_size_ % (32 * tp_size_) ||
         engram_cfg_.layer_ids.size() > std::size(engram_tables_) ||
@@ -214,38 +219,71 @@ void DeepSeekV41ModelPackage::load() {
     engram_hasher_.init(tokenizer_, engram_cfg_);
     gpu_rt_.init_devices(tp_size_);
     // Probe physical XCC/AID topology & xcc_peer_map for AID-routed xGMI collectives + spatial dual-queue!
-    if (tp_size_ == 4 && enabled_env("LAMINAR_DSV41_AUTOPROFILE")) {
+    if ((tp_size_ == 4 || tp_size_ == 8) && enabled_env("LAMINAR_DSV41_AUTOPROFILE")) {
         (void)gpu_rt_.run_hardware_autoprofile(cfg_.kernel_dir);
     }
-    // Disable per-M cold hipBLASLt top-16 autotune stalls (~410ms per new prompt length M<=512);
-    // hipBLASLt heuristic[0] takes <0.5ms and matches tuned warm throughput on MI325X.
-    gpu_rt_.set_lt_tune_predicate([](bool, int, int, int) { return false; });
+    // Autotune hipBLASLt ONLY on fixed high-batch decode/draft shapes {320, 384, 512, 640, 768} (warmed once at load!);
+    // all arbitrary prompt lengths use heuristic[0] (<0.5ms, zero cold-M stalls!).
+    gpu_rt_.set_lt_tune_predicate([](bool, int M, int, int) {
+        return M == 320 || M == 384 || M == 512 || M == 640 || M == 768;
+    });
     check(hipHostMalloc(&pinned_guard_, 32 * sizeof(uint32_t), hipHostMallocMapped), "allocate guard");
     std::memset(pinned_guard_, 0, 32 * sizeof(uint32_t));
-    check(hipHostMalloc(&pinned_step_, sizeof(PinnedStepStaging), 0), "allocate pinned step staging");
+    check(hipHostMalloc(&pinned_step_, sizeof(PinnedStepStaging), hipHostMallocMapped), "allocate mapped pinned step staging");
     std::memset(pinned_step_, 0, sizeof(PinnedStepStaging));
     dsv_rt_.init(cfg_.kernel_dir, tp_size_);
     for (int r = 0; r < tp_size_; ++r) {
         check(hipSetDevice(r), "select guard device");
         dsv_rt_.set_guard_record(pinned_guard_);
     }
+    lmark("before_weights");
     load_weights_from_safetensors();
+    lmark("after_weights");
     precompute_rope_tables();
     init_gpu_workspaces_and_kv();
-    if (tp_size_ == 4 && enabled_env("LAMINAR_DSV41_AQL")) {
+    lmark("after_workspaces");
+    if ((tp_size_ == 4 || tp_size_ == 8) && enabled_env("LAMINAR_DSV41_AQL")) {
         aql_enabled_ = dsv_rt_.init_aql(cfg_.kernel_dir, pinned_guard_);
         if (!aql_enabled_) {
-            throw std::runtime_error("DeepSeek-V4.1: failed to initialize 4-GPU zero-graph HSA/AQL engine");
+            throw std::runtime_error("DeepSeek-V4.1: failed to initialize zero-graph HSA/AQL engine");
         }
         // Pre-compile core short-context fused_spec AQL programs (~15ms total)
-        // covering B=1 Tree W=8, B=2..3 W=6, B=4 W=4, B=5..12 W=4/3, and B=13..16 W=3!
+        // covering B=1 Tree W=8/12, B=2..3 W=6, B=4..8 Ragged Tree, and B=9..16 W=4/3!
         if (dspark_enabled_ && engram_tables_[0].use_gpu_zerocopy && engram_tables_[1].use_gpu_zerocopy) {
+            (void)get_or_build_aql_fused_spec_prog(1, 12, INDEX_TOPK, INDEX_TOPK, true, true);
             (void)get_or_build_aql_fused_spec_prog(1, 8, INDEX_TOPK, INDEX_TOPK, true, true);
             for (int b = 1; b <= DSV41_AQL_MAX_BATCH; ++b) {
                 const int w_def = (b <= 3) ? DSPARK_VERIFY_W : (b <= 6 ? 4 : 3);
                 (void)get_or_build_aql_fused_spec_prog(b, w_def, INDEX_TOPK, INDEX_TOPK, true, false);
             }
         }
+    }
+    // Warm up hipBLASLt FP8 & BF16 GEMM plans on core high-batch shapes (~60ms total across ranks in parallel)
+    // so the very first B=64/B=128 prefill or decode wave never incurs a ~850ms cold hipBLASLt kernel init stall!
+    if ((tp_size_ == 4 || tp_size_ == 8) && gpus_[0].pf_x_fp8 != nullptr && gpus_[0].layers[0].wqkv_a_fp8 != nullptr) {
+        const int heads = NUM_HEADS_TOTAL / tp_size_;
+        const int inter = MOE_INTER_TOTAL / tp_size_;
+        parallel_ranks(tp_size_, [&](int r) {
+            auto& g = gpus_[r];
+            auto st = gpu_rt_.stream(r);
+            const auto& l = g.layers[0];
+            for (int wm : {256, 320, 384, 512, 640, 768}) {
+                (void)gpu_rt_.gemm_fp8_scaled_nt(r, wm, Q_LORA + HEAD_DIM, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, l.wqkv_a_fp8, l.wqkv_a_fp8_s, g.sub_out, st);
+                (void)gpu_rt_.gemm_fp8_scaled_nt(r, wm, heads * HEAD_DIM, Q_LORA, g.pf_x_fp8, g.pf_x_fp8_s, l.wq_b_fp8, l.wq_b_fp8_s, g.q_buf, st);
+                (void)gpu_rt_.gemm_fp8_scaled_nt(r, wm, 1024, 4096, g.pf_x_fp8, g.pf_x_fp8_s, l.wo_a_fp8, l.wo_a_fp8_s, g.z_buf, st);
+                (void)gpu_rt_.gemm_fp8_scaled_nt(r, wm, H_DIM, (O_GROUPS_TOTAL / tp_size_) * 1024, g.pf_x_fp8, g.pf_x_fp8_s, l.wo_b_fp8, l.wo_b_fp8_s, g.sub_out, st);
+                (void)gpu_rt_.gemm_fp8_scaled_nt(r, wm, 2 * inter, H_DIM, g.pf_x_fp8, g.pf_x_fp8_s, l.sh_w13_fp8, l.sh_s13_fp8, g.prefill_moe_inter, st);
+                (void)gpu_rt_.gemm_fp8_scaled_nt(r, wm, H_DIM, inter, g.pf_x_fp8, g.pf_x_fp8_s, l.sh_w2_fp8, l.sh_s2_fp8, g.sub_out, st);
+                (void)gpu_rt_.gemm_bf16_to_f32_nt(r, wm, 24, HC_MULT * H_DIM, g.res_hc_a, l.hc_attn_fn_bf16, g.prefill_hc_mixes, st);
+                (void)gpu_rt_.gemm_bf16_to_f32_nt(r, wm, NUM_EXPERTS, H_DIM, g.norm_buf, l.gate_w, g.prefill_router_logits, st);
+                (void)gpu_rt_.gemm_bf16_nt(r, wm, g.shard_rows, H_DIM, g.norm_buf, g.lm_head_w, g.draft_logits_bf16, st);
+                if (g.layers[2].comp_wkv_raw)
+                    (void)gpu_rt_.gemm_bf16_nt(r, wm, 2 * HEAD_DIM, H_DIM, g.norm_buf, g.layers[2].comp_wkv_raw, g.prefill_comp_kv, st);
+                if (g.layers[2].idx_wk_raw)
+                    (void)gpu_rt_.gemm_bf16_nt(r, wm, INDEX_DIM, HEAD_DIM, g.prefill_comp_kv, g.layers[2].idx_wk_raw, g.prefill_idx_k, st);
+            }
+            check(hipStreamSynchronize(st), "warmup hipBLASLt high-batch plans");
+        });
     }
     loaded_ = true;
 }
@@ -376,6 +414,7 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
     }
 
     std::unordered_set<const SafetensorsFile*> keep;
+    const bool engram_hbm = (tp_size_ == 8) && enabled_env("LAMINAR_DSV41_ENGRAM_HBM");
     for (int i = 0; i < engram_hasher_.num_layers(); ++i) {
         auto& table = engram_tables_[i];
         table.layer_id = engram_cfg_.layer_ids.at(i);
@@ -383,8 +422,6 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
         const std::string key = "layers." + std::to_string(table.layer_id) + ".engram.embed.";
         const auto* w = tensor(files, key + "weight", "F8_E4M3", {table.total_rows, ENGRAM_HEAD_DIM});
         const auto* s = tensor(files, key + "scale", "F8_E8M0", {table.total_rows, ENGRAM_HEAD_DIM / 32});
-        keep.insert(files.at(key + "weight"));
-        keep.insert(files.at(key + "scale"));
         const auto& bounds = engram_hasher_.column_bounds(i);
         const bool pin = enabled_env("LAMINAR_DSV41_ENGRAM_HOST_PIN");
         const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
@@ -396,11 +433,42 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
             sh.scale_host = s + sh.row_lo * (ENGRAM_HEAD_DIM / 32);
             sh.weight_bytes = (sh.row_hi - sh.row_lo) * ENGRAM_HEAD_DIM;
             sh.scale_bytes = sh.weight_bytes / 32;
-            if (!pin) return;
-            // One registration and one NUMA-first-touched anonymous mapping per rank. Never register
-            // the checkpoint itself: the file payload offset need not even be page aligned.
             const size_t scale_offset = (sh.weight_bytes + page - 1) / page * page;
             const size_t bytes = (scale_offset + sh.scale_bytes + page - 1) / page * page;
+            if (engram_hbm) {
+                size_t free_b = 0, tot_b = 0;
+                if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b > bytes + (96ULL << 30)) {
+                    void* dev_buf = nullptr;
+                    if (hipMalloc(&dev_buf, bytes) == hipSuccess) {
+                        gpus_[r].allocs.push_back(dev_buf);
+                        constexpr size_t kChunk = 128ULL << 20;
+                        std::vector<uint8_t> stg(kChunk);
+                        const bool stg_pin = (hipHostRegister(stg.data(), kChunk, hipHostRegisterDefault) == hipSuccess);
+                        if (!stg_pin) (void)hipGetLastError();
+                        auto st = gpu_rt_.stream(r);
+                        auto copy_chunked = [&](uint8_t* dst, const uint8_t* src, size_t nbytes) {
+                            for (size_t off = 0; off < nbytes; off += kChunk) {
+                                const size_t cur = std::min(kChunk, nbytes - off);
+                                std::memcpy(stg.data(), src + off, cur);
+                                check(hipMemcpyAsync(dst + off, stg.data(), cur, hipMemcpyHostToDevice, st), "upload Engram HBM");
+                                check(hipStreamSynchronize(st), "sync Engram HBM chunk");
+                            }
+                        };
+                        auto* dbase = static_cast<uint8_t*>(dev_buf);
+                        copy_chunked(dbase, sh.weight_host, sh.weight_bytes);
+                        copy_chunked(dbase + scale_offset, sh.scale_host, sh.scale_bytes);
+                        if (stg_pin) (void)hipHostUnregister(stg.data());
+                        sh.weight_dev_ptr = dev_buf;
+                        sh.scale_dev_ptr = dbase + scale_offset;
+                        sh.registered_w = false;
+                        sh.anon_buf = nullptr;
+                        sh.anon_bytes = 0;
+                        return;
+                    }
+                    (void)hipGetLastError();
+                }
+            }
+            if (!pin) return;
             void* buf = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (buf == MAP_FAILED) return;
             (void)::madvise(buf, bytes, MADV_HUGEPAGE);
@@ -421,29 +489,35 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
                 }
                 check(hipHostUnregister(buf), "undo Engram registration");
             }
-            (void)hipGetLastError(); // an optional registration failure is not a kernel launch failure
+            (void)hipGetLastError();
             (void)::munmap(buf, bytes);
         });
         table.use_gpu_zerocopy = std::all_of(table.shards, table.shards + tp_size_,
-                                             [](const auto& sh) { return sh.registered_w; });
-        if (!table.use_gpu_zerocopy && pin) {
-            // A mixed mapped/unmapped table cannot be emitted into the same multirank graph.
-            parallel_ranks(tp_size_, [&](int r) {
-                auto& sh = table.shards[r];
-                if (!sh.registered_w) return;
-                check(hipHostUnregister(sh.anon_buf), "release partial Engram registration");
-                sh.registered_w = false;
-                (void)::munmap(sh.anon_buf, sh.anon_bytes);
-                sh.anon_buf = sh.weight_dev_ptr = sh.scale_dev_ptr = nullptr;
-                sh.anon_bytes = 0;
-                sh.weight_host = w + sh.row_lo * ENGRAM_HEAD_DIM;
-                sh.scale_host = s + sh.row_lo * (ENGRAM_HEAD_DIM / 32);
-            });
+                                             [](const auto& sh) { return sh.weight_dev_ptr != nullptr; });
+        if (!table.use_gpu_zerocopy) {
+            keep.insert(files.at(key + "weight"));
+            keep.insert(files.at(key + "scale"));
+            if (pin) {
+                parallel_ranks(tp_size_, [&](int r) {
+                    auto& sh = table.shards[r];
+                    if (sh.registered_w) {
+                        check(hipHostUnregister(sh.anon_buf), "release partial Engram registration");
+                        sh.registered_w = false;
+                        (void)::munmap(sh.anon_buf, sh.anon_bytes);
+                        sh.anon_buf = nullptr;
+                        sh.anon_bytes = 0;
+                    }
+                    sh.weight_dev_ptr = sh.scale_dev_ptr = nullptr;
+                    sh.weight_host = w + sh.row_lo * ENGRAM_HEAD_DIM;
+                    sh.scale_host = s + sh.row_lo * (ENGRAM_HEAD_DIM / 32);
+                });
+            }
         }
     }
     for (auto& [_, sf] : shards) if (keep.contains(sf.get())) persistent_engram_sfs_.push_back(std::move(sf));
-    engram_loaded_ = engram_hasher_.enabled();
-
+    engram_loaded_ = true;
+    if (std::getenv("LAMINAR_LOAD_PROF") != nullptr) std::fprintf(stderr, "[LOAD_PROF] engram_done (zc0=%d zc1=%d hbm=%d)\n", (int)engram_tables_[0].use_gpu_zerocopy, (int)engram_tables_[1].use_gpu_zerocopy, (int)engram_hbm);
+    std::mutex host_reg_mu;
     parallel_ranks(tp_size_, [&](int r) {
         auto& g = gpus_[r];
         g.rank = r;
@@ -459,16 +533,31 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
             Z * G, H_DIM * Z, 2 * I * H_DIM, INDEX_DIM * INDEX_HEADS * Q_LORA,
             (HC_MULT + 1) * H_DIM * EK, H_DIM * (3 * H_DIM)});
         const size_t ni = static_cast<size_t>(I) * H_DIM;
-        const size_t max_w13 = tp_size_ == 4 ? ni * std::max(NUM_EXPERTS, DSPARK_EXPERTS) : 0;
+        const size_t max_w13 = ni * std::max(NUM_EXPERTS, DSPARK_EXPERTS);
         const size_t expert_bytes = max_w13 + max_w13 / 16 + max_w13 / 2 + max_w13 / 32;
         uint8_t* scratch_ptr = nullptr;
         check(hipMalloc(&scratch_ptr, std::max(fp8_bytes + fp8_bytes / 1024, expert_bytes)),
               "allocate rank weight staging");
         std::unique_ptr<uint8_t, decltype(&hipFree)> scratch(scratch_ptr, hipFree);
+        std::vector<uint8_t> host_stage(expert_bytes);
+        bool host_stage_pinned = false;
+        {
+            std::lock_guard<std::mutex> reg_lk(host_reg_mu);
+            host_stage_pinned = (hipHostRegister(host_stage.data(), expert_bytes, hipHostRegisterDefault) == hipSuccess);
+            if (!host_stage_pinned) (void)hipGetLastError();
+        }
+        struct HostUnreg { void* p; ~HostUnreg() { if (p) (void)hipHostUnregister(p); } } host_unreg{host_stage_pinned ? host_stage.data() : nullptr};
+        float* fn_tmp_ptr = nullptr;
+        check(hipMalloc(&fn_tmp_ptr, size_t(24) * HC_MULT * H_DIM * sizeof(float)), "stage mHC fn");
+        std::unique_ptr<float, decltype(&hipFree)> fn_tmp(fn_tmp_ptr, hipFree);
         auto* tmp_w13_raw = scratch.get();
         auto* tmp_s13_raw = tmp_w13_raw + max_w13;
         auto* tmp_w2_raw = tmp_s13_raw + max_w13 / 16;
         auto* tmp_s2_raw = tmp_w2_raw + max_w13 / 2;
+        auto* host_w13_raw = host_stage.data();
+        auto* host_s13_raw = host_w13_raw + max_w13;
+        auto* host_w2_raw = host_s13_raw + max_w13 / 16;
+        auto* host_s2_raw = host_w2_raw + max_w13 / 2;
         Upload u{files, g.allocs, st, scratch.get(), scratch.get() + fp8_bytes};
         // Destroy the drain before the host and device staging, including on failure.
         Drain drain{st};
@@ -529,16 +618,12 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
             u.fp8({{a+"wo_b", H_DIM,Z*tp_size_,0,r*Z,H_DIM,Z}},
                   w.wo_b_pack, w.wo_b_scale, false, &w.wo_b_fp8, &w.wo_b_fp8_s);
             auto hc = [&](const std::string& name, uint16_t*& fn_bf16, uint16_t*& packed, float*& base, float*& sc) {
-                float* fn_tmp = nullptr;
                 const auto* h = tensor(files, name + "_fn", "F32", {24, HC_MULT * H_DIM});
-                check(hipMalloc(&fn_tmp, size_t(24) * HC_MULT * H_DIM * sizeof(float)), "stage mHC fn");
-                u.copy(fn_tmp, h, size_t(24) * HC_MULT * H_DIM * sizeof(float));
+                u.copy(fn_tmp.get(), h, size_t(24) * HC_MULT * H_DIM * sizeof(float));
                 u.allocate(fn_bf16, 24 * HC_MULT * H_DIM);
-                ops::fp32_to_bf16(fn_tmp, fn_bf16, 24 * HC_MULT * H_DIM, st);
+                ops::fp32_to_bf16(fn_tmp.get(), fn_bf16, 24 * HC_MULT * H_DIM, st);
                 u.allocate(packed, 32 * HC_MULT * H_DIM);
-                ops::pack_hc_fn_f32_to_bf16(fn_tmp, packed, st);
-                check(hipStreamSynchronize(st), "pack mHC fn");
-                check(hipFree(fn_tmp), "free mHC fn staging");
+                ops::pack_hc_fn_f32_to_bf16(fn_tmp.get(), packed, st);
                 u.whole(base, name + "_base", {24});
                 u.whole(sc, name + "_scale", {3});
             };
@@ -552,35 +637,41 @@ void DeepSeekV41ModelPackage::load_weights_from_safetensors() {
             u.fp8({{sh+"w2", H_DIM,MOE_INTER_TOTAL,0,r*I,H_DIM,I}},
                   w.sh_w2_pack, w.sh_s2_pack, false, &w.sh_w2_fp8, &w.sh_s2_fp8);
 
-            // Only the TP8 kernels need the checkpoint layout after loading.
-            if (tp_size_ == 8) {
-                u.allocate(w.w13_raw, E * ni);
-                u.allocate(w.s13_raw, E * ni / 16);
-                u.allocate(w.w2_raw, E * ni / 2);
-                u.allocate(w.s2_raw, E * ni / 32);
-            }
-            auto* w13_raw = tp_size_ == 4 ? tmp_w13_raw : w.w13_raw;
-            auto* s13_raw = tp_size_ == 4 ? tmp_s13_raw : w.s13_raw;
-            auto* w2_raw = tp_size_ == 4 ? tmp_w2_raw : w.w2_raw;
-            auto* s2_raw = tp_size_ == 4 ? tmp_s2_raw : w.s2_raw;
+            // Both TP4 (I=576) and TP8 (I=288) stage all E experts into pinned host RAM on CPU
+            // and upload via 4 large DMA transfers per layer (eliminates ~100K KFD page-pin ioctls/rank!).
+            auto stage_host_matrix = [&](uint8_t* dst, const Slice& s, std::string_view dtype) {
+                const size_t unit = (dtype == "BF16") ? 2 : 1;
+                const auto* base = tensor(files, s.name, dtype, {s.rows, s.cols});
+                const auto* src = base + (static_cast<size_t>(s.row) * s.cols + s.col) * unit;
+                if (s.cols == s.k) {
+                    std::memcpy(dst, src, static_cast<size_t>(s.n) * s.k * unit);
+                } else {
+                    const size_t width = static_cast<size_t>(s.k) * unit;
+                    const size_t pitch = static_cast<size_t>(s.cols) * unit;
+                    for (int row = 0; row < s.n; ++row) {
+                        std::memcpy(dst + static_cast<size_t>(row) * width, src + static_cast<size_t>(row) * pitch, width);
+                    }
+                }
+            };
             for (int e = 0; e < E; ++e) {
                 const std::string ep = f + "experts." + std::to_string(e) + ".";
                 for (int j = 0; j < 2; ++j) {
                     const auto key = ep + (j ? "w3." : "w1.");
                     const size_t offset = (e * 2 + j) * ni;
-                    u.matrix(w13_raw + offset / 2, {key+"weight", MOE_INTER_TOTAL,H_DIM/2,r*I,0,I,H_DIM/2}, "I8");
-                    u.matrix(s13_raw + offset / 32, {key+"scale", MOE_INTER_TOTAL,H_DIM/32,r*I,0,I,H_DIM/32}, "F8_E8M0");
+                    stage_host_matrix(host_w13_raw + offset / 2, {key+"weight", MOE_INTER_TOTAL,H_DIM/2,r*I,0,I,H_DIM/2}, "I8");
+                    stage_host_matrix(host_s13_raw + offset / 32, {key+"scale", MOE_INTER_TOTAL,H_DIM/32,r*I,0,I,H_DIM/32}, "F8_E8M0");
                 }
-                u.matrix(w2_raw + e * ni / 2, {ep+"w2.weight", H_DIM,MOE_INTER_TOTAL/2,0,r*(I/2),H_DIM,I/2}, "I8");
-                u.matrix(s2_raw + e * ni / 32, {ep+"w2.scale", H_DIM,MOE_INTER_TOTAL/32,0,r*(I/32),H_DIM,I/32}, "F8_E8M0");
+                stage_host_matrix(host_w2_raw + e * ni / 2, {ep+"w2.weight", H_DIM,MOE_INTER_TOTAL/2,0,r*(I/2),H_DIM,I/2}, "I8");
+                stage_host_matrix(host_s2_raw + e * ni / 32, {ep+"w2.scale", H_DIM,MOE_INTER_TOTAL/32,0,r*(I/32),H_DIM,I/32}, "F8_E8M0");
             }
-            // Furnace's grouped kernel has a compile-time I=576; TP8 uses its raw 288-wide shards.
-            if (tp_size_ == 4) {
-                u.allocate(w.w13_p, static_cast<size_t>(E) * (I/16) * (H_DIM/128) * 2176);
-                u.allocate(w.w2_p, static_cast<size_t>(E) * (H_DIM/32) * 9856);
-                if (dsv_rt_.moe_preshuffle_grouped(w13_raw,s13_raw,w.w13_p,w2_raw,s2_raw,w.w2_p,E,st))
-                    throw std::runtime_error("Cannot preshuffle " + p + "experts");
-            }
+            u.copy(tmp_w13_raw, host_w13_raw, static_cast<size_t>(E) * ni);
+            u.copy(tmp_s13_raw, host_s13_raw, static_cast<size_t>(E) * ni / 16);
+            u.copy(tmp_w2_raw, host_w2_raw, static_cast<size_t>(E) * ni / 2);
+            u.copy(tmp_s2_raw, host_s2_raw, static_cast<size_t>(E) * ni / 32);
+            u.allocate(w.w13_p, static_cast<size_t>(E) * (I/16) * (H_DIM/128) * 2176);
+            u.allocate(w.w2_p, static_cast<size_t>(E) * (H_DIM/32) * dsv_rt_.moe_w2_pair_bytes());
+            if (dsv_rt_.moe_preshuffle_grouped(tmp_w13_raw,tmp_s13_raw,w.w13_p,tmp_w2_raw,tmp_s2_raw,w.w2_p,E,st))
+                throw std::runtime_error("Cannot preshuffle " + p + "experts");
             if (w.is_kv_source) {
                 const auto comp = a + "compressor.", idx = a + "indexer.";
                 int n = HEAD_DIM * (w.compress_ratio == 2 ? 2 : 1);
@@ -702,6 +793,7 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         ctl(g.ctl_c1, false); z(g.pflags_c1, 2*512);
         ctl(g.ctl_c2, false); z(g.pflags_c2, 2*1024);
         ctl(g.ctl_rad_tk); ctl(g.ctl_rad_1l); z(g.pflags_rad_1l, 2*512);
+        z(g.aql_rad_ag_flags, 136);
         a(g.res_hc_a,P*HC_MULT*H); a(g.res_hc_b,P*HC_MULT*H); a(g.norm_buf,P*H);
         a(g.q_lora_buf,P*Q_LORA); a(g.q_buf,P*heads*HEAD_DIM); a(g.attn_out,P*heads*HEAD_DIM);
         a(g.z_buf,P*Z); a(g.sub_out,P*H);
@@ -711,7 +803,7 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.f32_scratch,P*H); a(g.lm_logits_f32,M*g.shard_rows);
         constexpr size_t HB_VERIFY_ROWS = MAX_BATCH * DSPARK_VERIFY_W;
         a(g.draft_logits_bf16, std::max<size_t>(M, HB_VERIFY_ROWS) * g.shard_rows);
-        a(g.draft_logits_f32, M * g.shard_rows);
+        a(g.draft_logits_f32, std::max<size_t>(M, 128 * DSPARK_BLOCK) * g.shard_rows);
         a(g.hb_argmax_val, HB_VERIFY_ROWS);
         a(g.hb_argmax_idx, HB_VERIFY_ROWS);
         a(g.pre_buf_a,P*4); a(g.pre_buf_b,P*4); a(g.post_buf,P*4); a(g.comb_buf,P*16);
@@ -755,18 +847,25 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.tv_hidden,2*M*H); z(g.tv_meta,M*4); a(g.tv_part_blk,M*((g.shard_rows+63)/64)*4);
         a(g.tv_argmax_out,M);
         a(g.markov_part,dsv_rt_.markov_part_u32()); z(g.markov_flags,dsv_rt_.markov_flags_u32());
-        a(g.markov_draft_out, MAX_BATCH * 8); z(g.markov_offset, 1);
+        if (r == 0) {
+            void* dp = nullptr;
+            check(hipHostGetDevicePointer(&dp, pinned_step_->draft_out, 0), "map draft_out");
+            g.markov_draft_out = static_cast<int64_t*>(dp);
+        } else {
+            a(g.markov_draft_out, MAX_BATCH * 8);
+        }
+        z(g.markov_offset, 1);
         a(g.markov_temps, MAX_BATCH); a(g.markov_anchors, MAX_BATCH); a(g.draft_req_slots, MAX_BATCH);
         a(g.draft_anchor_pos, MAX_BATCH); a(g.tv_cand_ids, M);
         a(g.ckv_partial,dsv_rt_.commit_kv_partial_f32()); z(g.ckv_bank,dsv_rt_.commit_kv_bank_u32());
         a(g.sacc_scratch, dsv_rt_.sharded_accept_scratch_u32());
         z(g.sacc_flags, dsv_rt_.sharded_accept_flags_u32());
-        a(g.sacc_candidates, 16 * DSPARK_VERIFY_W);
-        a(g.sacc_temps, 16);
-        z(g.sacc_offset, 1);
-        a(g.sacc_correct_out, 16);
-        a(g.sacc_bonus_out, 16);
-        a(g.sacc_cap_trim_out, 16);
+        a(g.sacc_candidates, MAX_BATCH * DSPARK_VERIFY_W);
+        a(g.sacc_temps, MAX_BATCH);
+        z(g.sacc_offset, MAX_BATCH / 16 + 1);
+        a(g.sacc_correct_out, MAX_BATCH);
+        a(g.sacc_bonus_out, MAX_BATCH);
+        a(g.sacc_cap_trim_out, MAX_BATCH);
         a(g.draft_logits_cache, size_t(MAX_BATCH) * DSPARK_BLOCK * g.shard_rows);
         a(g.slice_res_hc, P * HC_MULT * H);
         a(g.slice_norm, P * H);
@@ -780,7 +879,13 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.slice_idx_k_slots, P);
         check(hipEventCreateWithFlags(&g.ar_ready_ev, hipEventDisableTiming), "create AR ready event");
         check(hipEventCreateWithFlags(&g.ar_done_ev, hipEventDisableTiming), "create AR done event");
-        z(g.ar_xgmi_flags, 256);
+        check(hipEventCreateWithFlags(&g.ev_hb_main, hipEventDisableTiming), "create HB main event");
+        check(hipEventCreateWithFlags(&g.ev_hb_sh, hipEventDisableTiming), "create HB shared event");
+        check(hipEventCreateWithFlags(&g.ev_hb_mix, hipEventDisableTiming), "create HB mix event");
+        if (r == 0 && pending_hb_draft_.ev == nullptr) {
+            check(hipEventCreateWithFlags(&pending_hb_draft_.ev, hipEventDisableTiming), "create HB draft done event");
+        }
+        z(g.ar_xgmi_flags, 512);
         a(g.dyn_ids,P); a(g.dyn_pos,P); a(g.dyn_loc,P); a(g.dyn_c2_loc,P);
         a(g.dyn_req,P); a(g.dyn_swa_idx,P*192);
         a(g.dyn_valid_mask,P); a(g.c2_latent_tmp,P*HEAD_DIM); a(g.prefill_idx_k,P*INDEX_DIM);
@@ -792,17 +897,29 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
         a(g.aql_draft_loc, DSV41_AQL_MAX_BATCH * DSPARK_BLOCK);
         z(g.aql_engram_hist, MAX_BATCH * 4);
         z(g.aql_burst_step_idx, 4);
-        z(g.aql_burst_acc_counts, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH);
-        z(g.aql_burst_acc_tokens, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSV41_AQL_MAX_ACC_STRIDE);
+        if (r == 0) {
+            void* dp_cnt = nullptr;
+            void* dp_tok = nullptr;
+            check(hipHostGetDevicePointer(&dp_cnt, pinned_step_->burst_acc_counts, 0), "map burst_acc_counts");
+            check(hipHostGetDevicePointer(&dp_tok, pinned_step_->burst_acc_tokens, 0), "map burst_acc_tokens");
+            g.aql_burst_acc_counts = static_cast<int32_t*>(dp_cnt);
+            g.aql_burst_acc_tokens = static_cast<int32_t*>(dp_tok);
+        } else {
+            z(g.aql_burst_acc_counts, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH);
+            z(g.aql_burst_acc_tokens, DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSV41_AQL_MAX_ACC_STRIDE);
+        }
         z(g.aql_markov_margins, DSV41_AQL_MAX_BATCH * DSPARK_BLOCK);
         z(g.aql_valid_rows_mask, 4);
         z(g.aql_active_w, DSV41_AQL_MAX_BATCH);
         z(g.aql_req_row_start, DSV41_AQL_MAX_BATCH);
         z(g.aql_ngram_ring, DSV41_AQL_MAX_BATCH * DSV41_AQL_NGRAM_CAP);
         z(g.aql_ngram_len, DSV41_AQL_MAX_BATCH);
-        z(g.aql_tree_out, 8 * 4 * 16);
-        z(g.aql_tree_parent, MAX_VERIFY_ROWS);
-        for (int k = 0; k < 3; ++k) z(g.c2_kv_score_tree[k], MAX_VERIFY_ROWS * 1024);
+        z(g.aql_tree_out, MAX_BATCH * 4 * 16);
+        z(g.aql_tree_parent, HB_VERIFY_ROWS);
+        for (int k = 0; k < 3; ++k) z(g.c2_kv_score_tree[k], HB_VERIFY_ROWS * 1024);
+        a(g.sub_out_f32, MAX_PREFILL_MOE_TILE * H);
+        z(g.hb_row_base, HB_VERIFY_ROWS);
+        z(g.hb_row_req_idx, HB_VERIFY_ROWS);
         a(g.d_swa_kv_ptrs, NUM_LAYERS);
         a(g.d_comp_kv_ptrs, 4);
         a(g.d_idx_k_ptrs, 4);
@@ -842,7 +959,7 @@ void DeepSeekV41ModelPackage::init_gpu_workspaces_and_kv() {
     constexpr size_t bytes_per_page = (NUM_LAYERS + 4 + NUM_MTP)*KV_PAGE_STRIDE + 4*IDX_PAGE_STRIDE;
     const size_t available = *std::min_element(free_bytes.begin(), free_bytes.begin()+tp_size_);
     const size_t physical_budget = std::min<size_t>(262144, (available / 10 * 7 / bytes_per_page) * KV_PAGE_SIZE);
-    constexpr int reserved = MAX_BATCH * DSPARK_BLOCK + 128;
+    constexpr int reserved = MAX_BATCH * DSPARK_BLOCK + 128 + MAX_BATCH * DSPARK_VERIFY_W;
     if (cfg_.kv_pool_tokens == 0 && physical_budget <= reserved+KV_PAGE_SIZE)
         throw std::runtime_error("Insufficient GPU memory for DeepSeek KV pool");
     kv_pool_tokens_ = cfg_.kv_pool_tokens ? cfg_.kv_pool_tokens : static_cast<int>(physical_budget) - reserved;
@@ -955,6 +1072,8 @@ void DeepSeekV41ModelPackage::sync_req_to_token(int slot, const std::vector<int3
 
 void DeepSeekV41ModelPackage::on_request_finished(GenerationRequest& req) {
     std::lock_guard lock(req_state_mu_);
+    resolved_hb_drafts_.erase(req.request_id);
+    resolved_hb_trees_.erase(req.request_id);
     auto it = req_states_.find(req.request_id);
     if (it != req_states_.end()) {
         slot_to_state_[it->second.slot_id] = nullptr;
@@ -1024,6 +1143,19 @@ Json DeepSeekV41ModelPackage::runtime_info() const {
 }
 
 void DeepSeekV41ModelPackage::free_all_gpu_and_host() {
+    if (pending_hb_draft_.active && pending_hb_draft_.ev != nullptr) {
+        (void)hipSetDevice(0);
+        (void)hipEventSynchronize(pending_hb_draft_.ev);
+        pending_hb_draft_.active = false;
+        pending_hb_draft_.req_ids.clear();
+    }
+    resolved_hb_drafts_.clear();
+    resolved_hb_trees_.clear();
+    if (pending_hb_draft_.ev != nullptr) {
+        (void)hipSetDevice(0);
+        (void)hipEventDestroy(pending_hb_draft_.ev);
+        pending_hb_draft_.ev = nullptr;
+    }
     if (inflight_.active && aql_enabled_ && dsv_rt_.aql_wait) {
         (void)dsv_rt_.aql_wait();
         inflight_.active = false;
@@ -1049,6 +1181,9 @@ void DeepSeekV41ModelPackage::free_all_gpu_and_host() {
             gpus_[r].allocs.clear();
             if (gpus_[r].ar_ready_ev) { (void)hipEventDestroy(gpus_[r].ar_ready_ev); gpus_[r].ar_ready_ev = nullptr; }
             if (gpus_[r].ar_done_ev) { (void)hipEventDestroy(gpus_[r].ar_done_ev); gpus_[r].ar_done_ev = nullptr; }
+            if (gpus_[r].ev_hb_main) { (void)hipEventDestroy(gpus_[r].ev_hb_main); gpus_[r].ev_hb_main = nullptr; }
+            if (gpus_[r].ev_hb_sh) { (void)hipEventDestroy(gpus_[r].ev_hb_sh); gpus_[r].ev_hb_sh = nullptr; }
+            if (gpus_[r].ev_hb_mix) { (void)hipEventDestroy(gpus_[r].ev_hb_mix); gpus_[r].ev_hb_mix = nullptr; }
         }
     }
     persistent_engram_sfs_.clear();

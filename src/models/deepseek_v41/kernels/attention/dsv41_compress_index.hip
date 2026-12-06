@@ -3309,19 +3309,6 @@ __device__ __forceinline__ float round_fp4_e2m1(float s) {
   else q = rintf(ax * 0.5f) * 2.0f;
   return copysignf(q, s);
 }
-__device__ __forceinline__ float e2m1_decode(uint32_t code) {
-  const uint32_t c = code & 7u;
-  const uint32_t sign = (code & 8u) << 28;
-  const uint32_t e = 126u + (c >> 1);
-  const uint32_t m = ((c & 1u) & (uint32_t)(c >= 3u)) << 22;
-  return __uint_as_float((c == 0u) ? sign : (sign | (e << 23) | m));
-}
-__device__ __forceinline__ uint32_t e2m1_scaled_to_bf16_u16_fast(uint32_t code, uint32_t exp_m1_sh7) {
-  const uint32_t c = code & 7u;
-  const uint32_t sign = (code & 8u) << 12;
-  const uint32_t mag = exp_m1_sh7 + ((c >> 1) << 7) + (((c >= 3u) & (c & 1u)) << 6);
-  return (c == 0u) ? sign : (sign | mag);
-}
 __device__ __forceinline__ uint32_t u32_to_ordered(uint32_t u) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -3370,17 +3357,20 @@ struct RadIdxWqbQwParams {
   int req_i64;
   int pos_i64;
   float head_weight_scale;
+  int32_t row_off = 0;
 };
 
 template <int NMT>
 __global__ void __launch_bounds__(320, 2)
 rad_idx_wqb_qw_kernel(RadIdxWqbQwParams p) {
+  p.q_lora += (int64_t)p.row_off * Q_LORA_DIM;
+  p.x += (int64_t)p.row_off * HIDDEN_DIM;
   const int b = blockIdx.x, tid = threadIdx.x, wave = tid >> 6, lane = tid & 63, kg = lane >> 4, c = lane & 15;
   __shared__ uint32_t s_any_full;
   if (wave == 0) {
     bool nf = false;
     if (p.lmax > p.topk && lane < p.M) {
-      const int64_t pm = load_i64_or_i32(p.pos, lane, p.pos_i64);
+      const int64_t pm = load_i64_or_i32(p.pos, p.row_off + lane, p.pos_i64);
       const int nv = min((int)((pm + 1) / p.ratio), p.lmax);
       nf = (nv > p.topk);
     }
@@ -3390,16 +3380,16 @@ rad_idx_wqb_qw_kernel(RadIdxWqbQwParams p) {
   bar();
   if (s_any_full == 0u) {
     if (b < p.M) {
-      const int64_t req_m = load_i64_or_i32(p.req, b, p.req_i64);
-      const int64_t pos_m = load_i64_or_i32(p.pos, b, p.pos_i64);
+      const int64_t req_m = load_i64_or_i32(p.req, p.row_off + b, p.req_i64);
+      const int64_t pos_m = load_i64_or_i32(p.pos, p.row_off + b, p.pos_i64);
       const int rsh = (p.ratio == 2) ? 1 : 0;
       const int n_vis = min((int)((pos_m + 1) >> rsh), p.lmax);
       const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-      int32_t* out_row = p.out_page_indices + (int64_t)b * p.out_stride;
+      int32_t* out_row = p.out_page_indices + (int64_t)(p.row_off + b) * p.out_stride;
       for (int j = tid; j < p.topk; j += 320) out_row[j] = (j < n_vis) ? (req_row[j << rsh] >> rsh) : -1;
       if (p.cand_blocks_out != nullptr) {
         const int n_blk = (n_vis + p.block_size - 1) / p.block_size;
-        int32_t* cb_out = p.cand_blocks_out + (int64_t)b * p.topk_blocks;
+        int32_t* cb_out = p.cand_blocks_out + (int64_t)(p.row_off + b) * p.topk_blocks;
         for (int bi = tid; bi < p.topk_blocks; bi += 320) cb_out[bi] = (bi < n_blk) ? bi : -1;
       }
     }
@@ -3502,7 +3492,7 @@ rad_idx_wqb_qw_kernel(RadIdxWqbQwParams p) {
                          + red[3][row][d32] + red[4][row][d32]);
           const float v_partner = __shfl_xor(v, 1, 64);
           if (blk32 >= 2) {
-            int64_t pos_m = load_i64_or_i32(p.pos, m, p.pos_i64);
+            int64_t pos_m = load_i64_or_i32(p.pos, p.row_off + m, p.pos_i64);
             if (pos_m < 0 || pos_m >= p.max_pos) pos_m = 0;
             const float* fr_row = p.freqs_real + pos_m * IDX_ROPE_DIM;
             const int d_rope = (blk32 - 2) * 32 + d32, pair = d_rope >> 1;
@@ -3597,10 +3587,7 @@ rad_idx_wqb_qw_kernel(RadIdxWqbQwParams p) {
 }
 
 // ============================================================================
-// KERNEL 2: ULTRA-LEAN <= 88-VGPR (2 WGs/CU!) ZERO-DIV SHARED-K FP4 INDEX LOGITS v3!
-//   Why v2 had 169 VGPRs: LLVM hoisted `raw_pay` and `e2m1_decode` inside the unrolled loop!
-//   Fix: clean `if (exp >= 2 && exp <= 252) { fast loop } else { slow loop }` (identical to
-//   original 2-WGs/CU code!) + ZERO 64-bit divisions + SHARED-K across `MAX_G = 6` DSpark tokens!
+// KERNEL 2: grouped full and four-tile candidate FP4 index logits.
 // ============================================================================
 struct RadIdxLogitsParams {
   const uint16_t* q;
@@ -3627,240 +3614,216 @@ struct RadIdxLogitsParams {
   int pos_i64;
   int tiles_per_wg;
   int q_group_size;
+  const int32_t* tree_loc = nullptr;
+  const int32_t* tree_parent = nullptr;
+  const int32_t* tree_row_base = nullptr;
+  int32_t tree_w = 0;
+  int32_t row_off = 0;
 };
 
-template <bool CAND_MODE, int MAX_G>
-__global__ void __launch_bounds__(256, 2)
-rad_fp4_index_logits_v3_kernel(RadIdxLogitsParams p) {
-  const int tile_idx = blockIdx.x;
-  const int m0 = blockIdx.y * MAX_G;
-  if (m0 >= p.M) return;
-
-  const int tid  = threadIdx.x;
-  const int wave = tid >> 6;
-  const int lane = tid & 63;
-  const int l16  = lane & 15;
-  const int g4   = lane >> 4;
-
-  const int g_cnt = min(MAX_G, p.M - m0);
-  const int rsh = (p.ratio == 2) ? 1 : 0;
-  const int ps_sh = __ffs(p.idx_page_size) - 1;
-  const int64_t ps_mask = (int64_t)(p.idx_page_size - 1);
-  const int total_cols = CAND_MODE ? (p.cand_n_blocks * p.block_size) : p.lmax;
-  const int tile_start = tile_idx * 64;
-
-  int max_n_vis = 0;
-  int nv0 = 0;
-  bool same_req = true;
-  const int64_t req0 = load_i64_or_i32(p.req, m0, p.req_i64);
-  if constexpr (MAX_G == 1) {
-    nv0 = min((int)((load_i64_or_i32(p.pos, m0, p.pos_i64) + 1) >> rsh), p.lmax);
-    max_n_vis = nv0;
-    if (nv0 <= p.topk || (!CAND_MODE && tile_start >= nv0) || (CAND_MODE && tile_start >= total_cols)) return;
-  } else {
-    bool any = false;
-    for (int g = 0; g < g_cnt; g++) {
-      const int nv = min((int)((load_i64_or_i32(p.pos, m0 + g, p.pos_i64) + 1) >> rsh), p.lmax);
-      if (nv > p.topk) { any = true; max_n_vis = max(max_n_vis, nv); }
-      if (g > 0 && load_i64_or_i32(p.req, m0 + g, p.req_i64) != req0) same_req = false;
+// The historical table is immutable across a request's speculative rows. Only the
+// suffix starting at root >> rsh lives in that row's ancestor scratch slots.
+template<class P>
+__device__ __forceinline__ bool rad_tree(const P& p) {
+  return p.tree_w > 0 && p.tree_loc && p.tree_parent;
+}
+template<class P>
+__device__ __forceinline__ bool rad_inactive(const P& p, int gm) {
+  return rad_tree(p) && (p.tree_loc[gm] < 0 || p.tree_parent[gm] == -2);
+}
+template<class P>
+__device__ __forceinline__ int rad_base(const P& p, int gm) {
+  return p.tree_row_base ? p.tree_row_base[gm] : gm - gm % p.tree_w;
+}
+template<class P>
+__device__ __forceinline__ void rad_ancestors(const P& p, int gm, int base, int root, int* anc) {
+  if (threadIdx.x == 0) {
+    for (int d = 0; d < 16; ++d) anc[d] = -1;
+    int j = gm - base;
+    for (int step = 0; j >= 0 && step < 16; ++step) {
+      const int d = (int)load_i64_or_i32(p.pos, base + j, p.pos_i64) - root;
+      if ((unsigned)d < 16) anc[d] = p.tree_loc[base + j];
+      j = p.tree_parent[base + j];
     }
-    if (!any || (!CAND_MODE && tile_start >= max_n_vis)) return;
   }
+  bar();
+}
+__device__ __forceinline__ int rad_slot(int lp, int rsh, int root, const int* anc, const int* req) {
+  if (lp < 0) return -1;
+  if (root < 0 || lp < (root >> rsh)) return req[lp << rsh] >> rsh;
+  const int d = (lp << rsh) + rsh - root;
+  return (unsigned)d < 16 ? anc[d] : -1;
+}
 
+struct RadTile {
+  // Each long is the eight K elements of one MFMA operand. Both operands
+  // use even bytes followed by odd bytes within the same eight elements.
+  long k[64][16], q[32][16];
+  float ks[64][4], qs[4][32], w[32];
+  int valid[64], anc[16];
+};
+
+// gfx942 E4M3FNUZ: magnitude LUT for E2M1 0, .5, 1, 1.5, 2, 3, 4, 6.
+// FNUZ 0x80 means NaN, so FP4 negative zero must map to positive zero.
+__device__ __forceinline__ unsigned rad_fp4_bytes(unsigned n) {
+  const unsigned sel = n & 0x07070707u;
+  const unsigned mag = __builtin_amdgcn_perm(0x54504c48u, 0x44403800u, sel);
+  const unsigned sign = __builtin_amdgcn_perm(0x80808080u, 0x80808000u, sel);
+  return mag | (sign & (n << 4));
+}
+
+template<class P>
+__device__ __forceinline__ void rad_load_key(const P& p, RadTile& t, int k, int b32, int slot) {
+  v4i pay{};
+  unsigned exp = 0;
+  if (slot >= 0) {
+    const int off = slot & (p.idx_page_size - 1);
+    const uint8_t* page = p.index_k_cache + (slot >> (__ffs(p.idx_page_size) - 1)) * p.idx_page_stride;
+    pay = *reinterpret_cast<const v4i*>(page + off * 64 + b32 * 16);
+    exp = page[p.idx_page_size * 64 + 4 * off + b32];
+  }
+  if (b32 == 0) t.valid[k] = slot >= 0;
+  t.ks[k][b32] = __uint_as_float(exp << 23);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    unsigned v = (unsigned)pay[i];
+    t.k[k][(b32 * 4 + i) ^ (k & 15)] = __builtin_bit_cast(long, (v2i){(int)rad_fp4_bytes(v), (int)rad_fp4_bytes(v >> 4)});
+  }
+}
+
+__device__ __forceinline__ void rad_load_query(RadTile& t, const uint16_t* q, const uint16_t* w) {
+  const int tid = threadIdx.x;
+  if (tid < 32) t.w[tid] = bf2f(w[tid]);
+  // Four adjacent lanes cover one 32-dimension scale group.
+  for (int i = tid; i < 512; i += blockDim.x) {
+    using u16x8 = uint16_t __attribute__((ext_vector_type(8)));
+    auto v = *reinterpret_cast<const u16x8*>(q + 8 * i);
+    unsigned am = 0;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) am = max(am, (unsigned)v[d] & 0x7fffu);
+    am = max(am, __shfl_xor(am, 1)); am = max(am, __shfl_xor(am, 2));
+    const int e = ceil_ue8m0_exp_raw(fmaxf(bf2f(am), FP4_AMAX_FLOOR) * (1.f / 6.f));
+    if ((i & 3) == 0) t.qs[(i >> 2) & 3][i >> 4] = __uint_as_float((unsigned)e << 23);
+    const float inv = inv_scale_ue8m0(e);
+    auto pk = [&](int d) {
+      unsigned a = __builtin_amdgcn_cvt_pk_fp8_f32(bf2f(v[d]) * inv, bf2f(v[d+2]) * inv, 0, false);
+      return __builtin_amdgcn_cvt_pk_fp8_f32(bf2f(v[d+4]) * inv, bf2f(v[d+6]) * inv, a, true);
+    };
+    t.q[i >> 4][(i & 15) ^ ((i >> 4) & 15)] = __builtin_bit_cast(long, (v2i){(int)pk(0), (int)pk(1)});
+  }
+}
+
+__device__ __forceinline__ float rad_logit(const RadTile& t) {
+  const int tid = threadIdx.x, l16 = tid & 15, g4 = (tid >> 4) & 3, col = (tid >> 6) * 16 + l16;
+  float sum = 0.f;
+#pragma unroll
+  for (int h = 0; h < 32; h += 16) {
+    v4f acc{};
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      v4f part = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(t.q[h+l16][(b*4+g4) ^ l16], t.k[col][(b*4+g4) ^ l16], v4f{}, 0, 0, 0);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) acc[r] += part[r] * (t.qs[b][h + g4*4+r] * t.ks[col][b]);
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = f2bf2f(fmaxf(f2bf2f(acc[r]), 0.f) * t.w[h+g4*4+r]);
+    sum += (acc[0] + acc[1]) + (acc[2] + acc[3]);
+  }
+  sum += __shfl_xor(sum, 16); sum += __shfl_xor(sum, 32);
+  return f2bf2f(sum);
+}
+
+// On a partial tile, remember only the historical prefix actually populated.
+// A deeper row can extend that prefix; the branch-dependent suffix is patched.
+template<class P>
+__device__ __forceinline__ void rad_full_keys(const P& p, RadTile& t, int gm, int nv,
+    int start, int rsh, int64_t& loaded_req, int& loaded_end,
+    int64_t req, int base, int root) {
+  if (root >= 0 && start + 64 > (root >> rsh)) rad_ancestors(p, gm, base, root, t.anc);
+  const int hist_end = min(start + 64, root < 0 ? nv : min(nv, root >> rsh));
+  const int cached = req == loaded_req ? min(hist_end, loaded_end) : start;
+  if (cached < start + 64 && threadIdx.x < 256) {
+    int k = threadIdx.x >> 2, lp = start + k;
+    if (lp >= cached) {
+      const int* row = p.req_to_token + req * p.req_stride;
+      rad_load_key(p, t, k, threadIdx.x & 3, lp < nv ? rad_slot(lp, rsh, root, t.anc, row) : -1);
+    }
+  }
+  loaded_req = req; loaded_end = hist_end;
+}
+
+template<bool CAND_MODE, int MAX_G>
+__device__ __forceinline__ void rad_logits_group(const RadIdxLogitsParams& p) {
+  const int m0 = blockIdx.y * MAX_G, rsh = p.ratio == 2;
+  const int total = CAND_MODE ? p.cand_n_blocks * p.block_size : p.lmax;
+  const int first = blockIdx.x * (CAND_MODE ? 256 : 64);
+  if (first >= total || m0 >= p.M) return;
+  __shared__ RadTile t;
+  __shared__ float logits[64];
+  const int tid = threadIdx.x, col = (tid >> 6) * 16 + (tid & 15);
   const int bs_sh = __ffs(p.block_size) - 1;
-  const int bs_mask = p.block_size - 1;
-
-  // CAND_MODE empty-tile fast exit: if all blocks covering this 64-col tile are < 0 (or out of range),
-  // fill out_scores[tile] with -INFINITY directly and skip K dequant + all 16 MFMAs!
-  if constexpr (CAND_MODE) {
-    const int n_blks_tile = max(1, 64 >> bs_sh);
-    const int blk_start = tile_start >> bs_sh;
-    __shared__ uint32_t s_any_cand;
-    if (wave == 0) {
-      bool ok = false;
-      if (lane < n_blks_tile) {
-        const int bi = blk_start + lane;
-        if (bi < p.cand_n_blocks) {
-          const int blk = p.cand_blocks[(int64_t)m0 * p.cand_n_blocks + bi];
-          if (blk >= 0 && (blk << bs_sh) < nv0) ok = true;
-        }
-      }
-      const uint64_t bm = __ballot(ok);
-      if (lane == 0) s_any_cand = (bm != 0ull) ? 1u : 0u;
-    }
-    bar();
-    if (s_any_cand == 0u) {
-      if (tid < 64) {
-        const int out_pos = tile_start + tid;
-        if (out_pos < p.out_stride) p.out_scores[(int64_t)m0 * p.out_stride + out_pos] = -INFINITY;
-      }
-      return;
-    }
-  }
-
-  __shared__ uint16_t k_lds[64][136];
-  __shared__ uint16_t q_lds[32][136];
-  __shared__ float w_lds[32];
-  __shared__ float red_lds[4][4][16];
-  __shared__ float logit_lds[64];
-
-  auto load_k_tile = [&](int64_t req_id, int nv_lim) {
-    const int32_t* req_row = p.req_to_token + req_id * p.req_stride;
-    const int k_row = tid >> 2;
-    const int blk32 = tid & 3;
-    int l_pos = -1;
-    bool is_valid = false;
-    if constexpr (!CAND_MODE) {
-      l_pos = tile_start + k_row;
-      is_valid = (l_pos < nv_lim);
-    } else {
-      const int c_idx = tile_start + k_row;
-      if (c_idx < total_cols) {
-        const int blk = p.cand_blocks[(int64_t)m0 * p.cand_n_blocks + (c_idx >> bs_sh)];
-        if (blk >= 0) {
-          l_pos = (blk << bs_sh) + (c_idx & bs_mask);
-          is_valid = (l_pos >= 0 && l_pos < nv_lim);
-        }
+  int64_t loaded_req = -1;
+  int loaded_end = first;
+  for (int m = m0; m < min(p.M, m0 + MAX_G); ++m) {
+    const int gm = p.row_off + m;
+    if (rad_inactive(p, gm)) continue;
+    const int nv = min((int)((load_i64_or_i32(p.pos, gm, p.pos_i64) + 1) >> rsh), p.lmax);
+    if (nv <= p.topk || (!CAND_MODE && first >= nv)) continue;
+    rad_load_query(t, p.q + (int64_t)m * IDX_HEADS * IDX_DIM, p.w + (int64_t)m * IDX_HEADS);
+    int root = -1;
+    if constexpr (CAND_MODE) {
+      if (rad_tree(p)) {
+        int base = rad_base(p, gm);
+        root = (int)load_i64_or_i32(p.pos, base, p.pos_i64);
+        rad_ancestors(p, gm, base, root, t.anc);
       }
     }
-    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(&k_lds[k_row][blk32 * 32]);
-    if (is_valid) {
-      const int64_t slot = (int64_t)(req_row[l_pos << rsh] >> rsh);
-      const int64_t page = slot >> ps_sh;
-      const int64_t off  = slot & ps_mask;
-      const uint8_t* page_ptr = p.index_k_cache + page * p.idx_page_stride;
-      const uint32_t exp = (uint32_t)page_ptr[(int64_t)p.idx_page_size * 64 + off * 4 + blk32];
-      const v4i raw_pay = *reinterpret_cast<const v4i*>(page_ptr + off * 64 + blk32 * 16);
-      if (exp >= 2u && exp <= 252u) {
-        const uint32_t e7 = (exp - 1u) << 7;
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          const uint32_t v = (uint32_t)raw_pay[w];
-#pragma unroll
-          for (int bi = 0; bi < 4; ++bi) {
-            const uint32_t bv = (v >> (bi * 8)) & 0xFFu;
-            dst_u32[w * 4 + bi] = e2m1_scaled_to_bf16_u16_fast(bv & 0xFu, e7)
-                                | (e2m1_scaled_to_bf16_u16_fast(bv >> 4, e7) << 16);
-          }
-        }
+    for (int start = first; start < min(total, first + (CAND_MODE ? 256 : 64)); start += 64) {
+      if constexpr (CAND_MODE) {
+        const int k = tid >> 2, ci = start + k;
+        const int blk = ci < total ? p.cand_blocks[(int64_t)gm * p.cand_n_blocks + (ci >> bs_sh)] : -1;
+        int lp = blk < 0 ? -1 : (blk << bs_sh) + (ci & (p.block_size - 1));
+        const int64_t req = load_i64_or_i32(p.req, gm, p.req_i64);
+        const int slot = lp >= 0 && lp < nv ? rad_slot(lp, rsh, root, t.anc, p.req_to_token + req * p.req_stride) : -1;
+        rad_load_key(p, t, k, tid & 3, slot);
       } else {
-        const float sc = __uint_as_float(exp << 23);
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          const uint32_t v = (uint32_t)raw_pay[w];
-#pragma unroll
-          for (int bi = 0; bi < 4; ++bi) {
-            const uint32_t bv = (v >> (bi * 8)) & 0xFFu;
-            dst_u32[w * 4 + bi] = (uint32_t)f2bf(e2m1_decode(bv & 0xFu) * sc)
-                                | ((uint32_t)f2bf(e2m1_decode(bv >> 4) * sc) << 16);
-          }
+        const int64_t req = load_i64_or_i32(p.req, gm, p.req_i64);
+        int base = 0, r = -1;
+        if (rad_tree(p)) {
+          base = rad_base(p, gm); r = (int)load_i64_or_i32(p.pos, base, p.pos_i64);
         }
-      }
-    } else {
-#pragma unroll
-      for (int i = 0; i < 16; ++i) dst_u32[i] = 0u;
-    }
-  };
-
-  // Cooperative load & dequantize 64 K rows ONCE when MAX_G==1 or all MAX_G tokens share req0!
-  if (MAX_G == 1 || same_req) {
-    load_k_tile(req0, max_n_vis);
-  }
-
-  // If MAX_G == 1, load Q[m0] BEFORE the single bar() to overlap with K loads!
-  if constexpr (MAX_G == 1) {
-    if (tid < 32) w_lds[tid] = bf2f(p.w[(int64_t)m0 * IDX_HEADS + tid]);
-    const uint16_t* q_base = p.q + (int64_t)m0 * IDX_HEADS * IDX_DIM;
-    for (int i = tid; i < 32 * 16; i += 256) {
-      const int h = i >> 4, d8 = (i & 15) << 3;
-      *reinterpret_cast<v4i*>(&q_lds[h][d8]) = *reinterpret_cast<const v4i*>(&q_base[h * IDX_DIM + d8]);
-    }
-    bar();
-  } else if (same_req) {
-    bar();
-  }
-
-  const int k_col = wave * 16 + l16;
-
-#pragma nounroll
-  for (int g = 0; g < g_cnt; ++g) {
-    const int m  = m0 + g;
-    const int nv = (MAX_G == 1) ? nv0 : min((int)((load_i64_or_i32(p.pos, m, p.pos_i64) + 1) >> rsh), p.lmax);
-    if (nv <= p.topk || (!CAND_MODE && tile_start >= nv)) continue;
-
-    if constexpr (MAX_G > 1) {
-      if (!same_req) {
-        load_k_tile(load_i64_or_i32(p.req, m, p.req_i64), nv);
-      }
-      if (tid < 32) w_lds[tid] = bf2f(p.w[(int64_t)m * IDX_HEADS + tid]);
-      const uint16_t* q_base = p.q + (int64_t)m * IDX_HEADS * IDX_DIM;
-      for (int i = tid; i < 32 * 16; i += 256) {
-        const int h = i >> 4, d8 = (i & 15) << 3;
-        *reinterpret_cast<v4i*>(&q_lds[h][d8]) = *reinterpret_cast<const v4i*>(&q_base[h * IDX_DIM + d8]);
+        rad_full_keys(p, t, gm, nv, start, rsh, loaded_req, loaded_end, req, base, r);
       }
       bar();
-    }
-
-    float h_sum = 0.0f;
-#pragma unroll
-    for (int h_blk = 0; h_blk < 2; ++h_blk) {
-      const int h_base = h_blk * 16;
-      v4f acc = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int d = 0; d < IDX_DIM; d += 16) {
-        v4s a_vec, b_vec;
-        const int d_off = d + g4 * 4;
-        *reinterpret_cast<uint64_t*>(&a_vec) = *reinterpret_cast<const uint64_t*>(&q_lds[h_base + l16][d_off]);
-        *reinterpret_cast<uint64_t*>(&b_vec) = *reinterpret_cast<const uint64_t*>(&k_lds[k_col][d_off]);
-        acc = mfma_bf16(a_vec, b_vec, acc);
+      const float v = rad_logit(t);
+      if ((tid & 48) == 0) {
+        const int out = start + col;
+        const float score = t.valid[col] && (CAND_MODE || out < nv) ? v : -INFINITY;
+        if (out < p.out_stride) p.out_scores[(int64_t)m * p.out_stride + out] = score;
+        if constexpr (!CAND_MODE) logits[col] = score;
       }
-      const int h0 = h_base + g4 * 4;
-      h_sum += (f2bf2f(fmaxf(f2bf2f(acc[0]), 0.0f) * w_lds[h0 + 0])
-              + f2bf2f(fmaxf(f2bf2f(acc[1]), 0.0f) * w_lds[h0 + 1]))
-             + (f2bf2f(fmaxf(f2bf2f(acc[2]), 0.0f) * w_lds[h0 + 2])
-              + f2bf2f(fmaxf(f2bf2f(acc[3]), 0.0f) * w_lds[h0 + 3]));
-    }
-    red_lds[wave][g4][l16] = h_sum;
-    bar();
-
-    if (g4 == 0) {
-      const float total = (red_lds[wave][0][l16] + red_lds[wave][1][l16])
-                        + (red_lds[wave][2][l16] + red_lds[wave][3][l16]);
-      const int out_pos = tile_start + k_col;
-      bool col_ok;
-      if constexpr (!CAND_MODE) col_ok = (out_pos < nv);
-      else {
-        const int blk = (out_pos < total_cols) ? p.cand_blocks[(int64_t)m * p.cand_n_blocks + (out_pos >> bs_sh)] : -1;
-        const int lp = (blk >= 0) ? ((blk << bs_sh) + (out_pos & bs_mask)) : -1;
-        col_ok = (blk >= 0 && lp >= 0 && lp < nv);
-      }
-      const float logit = col_ok ? f2bf2f(total) : -INFINITY;
-      logit_lds[k_col] = logit;
-      if (out_pos < p.out_stride) p.out_scores[(int64_t)m * p.out_stride + out_pos] = logit;
-    }
-    if constexpr (!CAND_MODE) {
-      if (p.block_max_out != nullptr) {
-        bar();
-        const int bs = p.block_size;
-        if (tid * bs < 64) {
-          const int blk_global = (tile_start + tid * bs) >> bs_sh;
-          const int last_blk = (nv - 1) >> bs_sh;
-          if (blk_global < p.block_max_stride && blk_global <= last_blk) {
-            float bmax = (blk_global == last_blk) ? INFINITY : -INFINITY;
-            if (blk_global != last_blk) {
-              const int base = tid * bs;
-              for (int i = 0; i < bs; ++i) bmax = fmaxf(bmax, logit_lds[base + i]);
-            }
-            p.block_max_out[(int64_t)m * p.block_max_stride + blk_global] = bmax;
+      if constexpr (!CAND_MODE) {
+        if (p.block_max_out) {
+          bar();
+          const int bs = p.block_size, blk = (start >> bs_sh) + tid, last = (nv - 1) >> bs_sh;
+          if (tid * bs < 64 && blk < p.block_max_stride && blk <= last) {
+            float mx = blk == last ? INFINITY : -INFINITY;
+            for (int j = 0; j < bs; ++j) mx = fmaxf(mx, logits[tid * bs + j]);
+            p.block_max_out[(int64_t)m * p.block_max_stride + blk] = mx;
           }
         }
       }
-    }
-    if constexpr (MAX_G > 1) {
-      if (g + 1 < g_cnt) bar();
+      if (CAND_MODE || MAX_G > 1) bar();
     }
   }
 }
+
+template<bool CAND_MODE, int MAX_G>
+__global__ void __launch_bounds__(256, 2)
+rad_fp4_index_logits_v3_kernel(RadIdxLogitsParams p) { rad_logits_group<CAND_MODE, MAX_G>(p); }
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+rad_fp4_index_logits_v3_full_g12_kernel(RadIdxLogitsParams p) { rad_logits_group<false, 12>(p); }
 
 // ============================================================================
 // KERNEL 3: ULTRA-FAST 2-BARRIER ATOMIC-HISTOGRAM PARALLEL TOP-K v3!
@@ -3901,6 +3864,11 @@ struct RadParallelTopKV3Params {
   int req_i64;
   int pos_i64;
   int n_splits;
+  const int32_t* tree_loc = nullptr;
+  const int32_t* tree_parent = nullptr;
+  const int32_t* tree_row_base = nullptr;
+  int32_t tree_w = 0;
+  int32_t row_off = 0;
 };
 
 __device__ __forceinline__ void bitonic_sort_512_asc(int32_t* arr) {
@@ -4157,10 +4125,19 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
   __shared__ int32_t  idx_lds[512];    // 2 KB
   __shared__ int32_t  gt_lds[512];     // 2 KB (for S==1 zero-bitonic merge)
 
-  const int64_t req_m = load_i64_or_i32(p.req, m, p.req_i64);
-  const int64_t pos_m = load_i64_or_i32(p.pos, m, p.pos_i64);
+  const int gm = p.row_off + m;
+  const bool inactive = rad_inactive(p, gm);
+  const int64_t req_m = inactive ? 0 : load_i64_or_i32(p.req, gm, p.req_i64);
+  __shared__ int anc[16];
+  int root = -1;
+  if (!is_cb && !inactive && rad_tree(p)) {
+    const int base = rad_base(p, gm);
+    root = (int)load_i64_or_i32(p.pos, base, p.pos_i64);
+    rad_ancestors(p, gm, base, root, anc);
+  }
+  const int64_t pos_m = load_i64_or_i32(p.pos, gm, p.pos_i64);
   const int rsh = (p.ratio == 2) ? 1 : 0;
-  const int n_vis = min((int)((pos_m + 1) >> rsh), p.lmax);
+  const int n_vis = inactive ? 0 : min((int)((pos_m + 1) >> rsh), p.lmax);
   const int total_cand = CAND_MODE ? (p.cand_n_blocks * p.block_size) : 0;
   const int n_blk = (n_vis + p.block_size - 1) / p.block_size;
   const int arr_n = CAND_MODE ? total_cand : (is_cb ? n_blk : n_vis);
@@ -4171,10 +4148,10 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
     if (n_vis <= p.topk || (!CAND_MODE && arr_n <= arr_k)) {
       if (!is_cb) {
         const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-        int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
-        for (int j = tid; j < p.topk; j += 256) out_row[j] = (j < n_vis) ? (req_row[j << rsh] >> rsh) : -1;
+        int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
+        for (int j = tid; j < p.topk; j += 256) out_row[j] = (j < n_vis) ? rad_slot(j, rsh, root, anc, req_row) : -1;
       } else {
-        int32_t* cb_out = p.cand_blocks_out + (int64_t)m * p.topk_blocks;
+        int32_t* cb_out = p.cand_blocks_out + (int64_t)gm * p.topk_blocks;
         for (int bi = tid; bi < p.topk_blocks; bi += 256) cb_out[bi] = (bi < n_blk) ? bi : -1;
       }
       return;
@@ -4183,19 +4160,19 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
                              : (p.scores    + (int64_t)m * p.score_stride);
     if constexpr (!CAND_MODE) {
       if (is_cb) {
-        single_wg_bf16_topk(arr, n_blk, p.topk_blocks, p.cand_blocks_out + (int64_t)m * p.topk_blocks, hist_lds, st_lds, false, nullptr);
+        single_wg_bf16_topk(arr, n_blk, p.topk_blocks, p.cand_blocks_out + (int64_t)gm * p.topk_blocks, hist_lds, st_lds, false, nullptr);
       } else {
         single_wg_bf16_topk(arr, n_vis, p.topk, idx_lds, hist_lds, st_lds, true, gt_lds);
         const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-        int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
+        int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
         for (int j = tid; j < p.topk; j += 256) {
           const int32_t pos_j = idx_lds[j];
-          out_row[j] = (pos_j < n_vis) ? (req_row[pos_j << rsh] >> rsh) : -1;
+          out_row[j] = (pos_j < n_vis) ? rad_slot(pos_j, rsh, root, anc, req_row) : -1;
         }
       }
     } else {
       single_wg_bf16_topk(arr, total_cand, p.topk, idx_lds, hist_lds, st_lds, false, nullptr);
-      const int32_t* cb_in = p.cand_blocks_in + (int64_t)m * p.cand_n_blocks;
+      const int32_t* cb_in = p.cand_blocks_in + (int64_t)gm * p.cand_n_blocks;
       const int bs_sh = __ffs(p.block_size) - 1, bs_mask = p.block_size - 1;
       for (int j = tid; j < 512; j += 256) {
         if (j < p.topk) {
@@ -4207,10 +4184,10 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
       bar();
       bitonic_sort_512_asc(idx_lds);
       const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-      int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
+      int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
       for (int j = tid; j < p.topk; j += 256) {
         const int32_t pos_j = idx_lds[j];
-        out_row[j] = (pos_j >= 0 && pos_j < n_vis) ? (req_row[pos_j << rsh] >> rsh) : -1;
+        out_row[j] = (pos_j >= 0 && pos_j < n_vis) ? rad_slot(pos_j, rsh, root, anc, req_row) : -1;
       }
     }
     return;
@@ -4249,16 +4226,16 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
       if (n_vis <= p.topk || (!CAND_MODE && arr_n <= arr_k)) {
         if (!is_cb) {
           const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-          int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
-          for (int j = tid; j < p.topk; j += 256) out_row[j] = (j < n_vis) ? (req_row[j << rsh] >> rsh) : -1;
+          int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
+          for (int j = tid; j < p.topk; j += 256) out_row[j] = (j < n_vis) ? rad_slot(j, rsh, root, anc, req_row) : -1;
         } else {
-          int32_t* cb_out = p.cand_blocks_out + (int64_t)m * p.topk_blocks;
+          int32_t* cb_out = p.cand_blocks_out + (int64_t)gm * p.topk_blocks;
           for (int bi = tid; bi < p.topk_blocks; bi += 256) cb_out[bi] = (bi < n_blk) ? bi : -1;
         }
       } else {
         // is_cb with n_blk > topk_blocks (e.g. 8192 -> 2048): 1-WG fast LDS path (runs in parallel with score Top-K!)
         single_wg_bf16_topk(p.block_max + (int64_t)m * p.block_max_stride, n_blk, p.topk_blocks,
-                            p.cand_blocks_out + (int64_t)m * p.topk_blocks, hist_lds, st_lds, false, nullptr);
+                            p.cand_blocks_out + (int64_t)gm * p.topk_blocks, hist_lds, st_lds, false, nullptr);
       }
     }
     bump_epoch_at_exit();
@@ -4482,13 +4459,13 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
       bar();
       bitonic_sort_512_asc(idx_lds);
       const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-      int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
+      int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
       for (int j = tid; j < p.topk; j += 256) {
         const int32_t pos_j = idx_lds[j];
-        out_row[j] = (pos_j < n_vis) ? (req_row[pos_j << rsh] >> rsh) : -1;
+        out_row[j] = (pos_j < n_vis) ? rad_slot(pos_j, rsh, root, anc, req_row) : -1;
       }
     } else {
-      const int32_t* cb_in = p.cand_blocks_in + (int64_t)m * p.cand_n_blocks;
+      const int32_t* cb_in = p.cand_blocks_in + (int64_t)gm * p.cand_n_blocks;
       const int bs_sh = __ffs(p.block_size) - 1, bs_mask = p.block_size - 1;
       for (int j = tid; j < 512; j += 256) {
         if (j < arr_k) {
@@ -4502,10 +4479,10 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
       bar();
       bitonic_sort_512_asc(idx_lds);
       const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-      int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
+      int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
       for (int j = tid; j < p.topk; j += 256) {
         const int32_t pos_j = idx_lds[j];
-        out_row[j] = (pos_j >= 0 && pos_j < n_vis) ? (req_row[pos_j << rsh] >> rsh) : -1;
+        out_row[j] = (pos_j >= 0 && pos_j < n_vis) ? rad_slot(pos_j, rsh, root, anc, req_row) : -1;
       }
     }
   }
@@ -4513,13 +4490,13 @@ rad_parallel_topk_v3_kernel(RadParallelTopKV3Params p) {
 }
 
 // ============================================================================
-// KERNEL 4: 1-LAUNCH FUSED SHORT/MEDIUM-CONTEXT INDEXER (lmax <= 4096, M <= 16, !cand, !do_cb)
+// KERNEL 4: 1-LAUNCH FUSED SHORT/MEDIUM-CONTEXT INDEXER (lmax <= 8192, M <= 16, !cand, !do_cb)
 //   Grid = dim3(144), Block = dim3(320) (__launch_bounds__(320, 2)):
 //   - Step 0: Dynamic all_trivial early exit -> WGs 0..M-1 write identity indices, ZERO extra launches!
 //   - Step 1: WGs 0..127 run wq_b+RoPE+FP4 (q_out A_SC1), WGs 128..143 run weights_proj (w_out A_SC1)
 //             + lock-free 144-flag sync (rt_bank[par] -> zero global atomics in P1->P2!).
-//   - Step 2: All 144 WGs run shared-K FP4 index logits (MAX_G=3 for M<=6, else adaptive group)
-//             with same_req guard -> out_scores A_SC1 -> atomic tile done counter!
+//   - Step 2: All 144 WGs run shared-K FP8 index logits (one group for M<=12)
+//             with historical-prefix caching -> out_scores A_SC1 -> atomic tile done counter!
 //   - Step 3: WGs 0..M-1 wait for row tiles -> 100%-LDS single_wg_bf16_topk -> out_page_indices!
 //   - Race-free ctl[0] advance ONLY on last-arriving WG (ctl[16] atomic == 144 -> reset ctl[16], bump ctl[0])!
 // ============================================================================
@@ -4554,6 +4531,11 @@ struct RadIdx1LaunchParams {
   int req_i64;
   int pos_i64;
   float head_weight_scale;
+  const int32_t* tree_loc = nullptr;
+  const int32_t* tree_parent = nullptr;
+  const int32_t* tree_row_base = nullptr;
+  int32_t tree_w = 0;
+  int32_t row_off = 0;
 };
 
 constexpr int R1L_GRID_WGS  = 144;
@@ -4566,6 +4548,8 @@ constexpr int R1L_OB_RDY    = 256;  // [1]   obank zeroed flag (== tag)
 template <int NMT>
 __global__ void __launch_bounds__(320, 2)
 rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
+  p.q_lora += (int64_t)p.row_off * Q_LORA_DIM;
+  p.x += (int64_t)p.row_off * HIDDEN_DIM;
   const int b    = blockIdx.x;   // 0..143
   const int tid  = threadIdx.x;  // 0..319
   const int wave = tid >> 6;     // 0..4
@@ -4581,12 +4565,7 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
       uint32_t flag;
       unsigned ep;
     } p1;
-    struct {
-      uint16_t k_lds[64][136];   // 17408 B
-      uint16_t q_lds[32][136];   // 8704 B
-      float w_lds[32];           // 128 B
-      float red_lds[4][4][16];   // 1024 B
-    } p2;
+    RadTile p2;
     struct {
       uint32_t hist_lds[1024];   // 4096 B
       uint32_t st_lds[16];       // 64 B
@@ -4595,15 +4574,28 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
     } p3;
   };
   __shared__ Smem sm;
+  __shared__ int topk_anc[16];
+  __shared__ int64_t reqs[16];
+  __shared__ int visible[16], roots[16], bases[16];
 
   // Step 0: Dynamic all_trivial early exit (1 wave64 pass, ZERO ctl writes, ZERO extra launches!)
   if (wave == 0) {
     bool nf = false;
-    if (p.lmax > p.topk && lane < p.M) {
-      const int64_t pm = load_i64_or_i32(p.pos, lane, p.pos_i64);
-      const int rsh0 = (p.ratio == 2) ? 1 : 0;
-      const int nv = min((int)((pm + 1) >> rsh0), p.lmax);
-      nf = (nv > p.topk);
+    if (lane < p.M) {
+      const int gm = p.row_off + lane;
+      const int rsh = p.ratio == 2;
+      const int64_t pm = load_i64_or_i32(p.pos, gm, p.pos_i64);
+      const bool inactive = rad_inactive(p, gm);
+      const int nv = inactive ? 0 : min((int)((pm + 1) >> rsh), p.lmax);
+      reqs[lane] = inactive ? 0 : load_i64_or_i32(p.req, gm, p.req_i64);
+      visible[lane] = nv;
+      int base = 0, root = -1;
+      if (!inactive && rad_tree(p)) {
+        base = rad_base(p, gm);
+        root = (int)load_i64_or_i32(p.pos, base, p.pos_i64);
+      }
+      bases[lane] = base; roots[lane] = root;
+      nf = nv > p.topk;
     }
     const uint64_t bm = __ballot(nf);
     if (lane == 0) {
@@ -4614,13 +4606,14 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
   bar();
   if (sm.p1.flag == 0u) {
     if (b < p.M) {
-      const int64_t req_m = load_i64_or_i32(p.req, b, p.req_i64);
-      const int64_t pos_m = load_i64_or_i32(p.pos, b, p.pos_i64);
-      const int rsh0 = (p.ratio == 2) ? 1 : 0;
-      const int n_vis = min((int)((pos_m + 1) >> rsh0), p.lmax);
+      const int gm = p.row_off + b;
+      const int64_t req_m = reqs[b];
+      const int root = roots[b];
+      if (root >= 0) rad_ancestors(p, gm, bases[b], root, topk_anc);
+      const int rsh0 = p.ratio == 2, n_vis = visible[b];
       const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-      int32_t* out_row = p.out_page_indices + (int64_t)b * p.out_stride;
-      for (int j = tid; j < p.topk; j += 320) out_row[j] = (j < n_vis) ? (req_row[j << rsh0] >> rsh0) : -1;
+      int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
+      for (int j = tid; j < p.topk; j += 320) out_row[j] = (j < n_vis) ? rad_slot(j, rsh0, root, topk_anc, req_row) : -1;
     }
     return;
   }
@@ -4740,7 +4733,7 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
                          + sm.p1.red[3][row][d32] + sm.p1.red[4][row][d32]);
           const float v_partner = __shfl_xor(v, 1, 64);
           if (blk32 >= 2) {
-            int64_t pos_m = load_i64_or_i32(p.pos, m, p.pos_i64);
+            int64_t pos_m = load_i64_or_i32(p.pos, p.row_off + m, p.pos_i64);
             if (pos_m < 0 || pos_m >= p.max_pos) pos_m = 0;
             const float* fr_row = p.freqs_real + pos_m * IDX_ROPE_DIM;
             const int d_rope = (blk32 - 2) * 32 + d32, pair = d_rope >> 1;
@@ -4854,141 +4847,40 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
   bar();
   inv_l1();
 
-  // ---- STEP 2: FP4 Index Logits (lmax <= 4096 -> n_tiles <= 64, waves 0..3 compute!) ----
-  const int rsh = (p.ratio == 2) ? 1 : 0;
-  const int ps_sh = __ffs(p.idx_page_size) - 1;
-  const int64_t ps_mask = (int64_t)(p.idx_page_size - 1);
+  // Up to 128 tiles: a single request of 1..12 rows fits one 144-WG pass.
+  const int rsh = p.ratio == 2;
   const int n_tiles = (p.lmax + 63) / 64;
-  // Adaptive query group size: MAX_G=3 for M<=6 (<=128 WGs <= 144!), MAX_G=2 for M=7..12, MAX_G=4 for M=13..16
-  const int g_size = (p.M <= 1) ? 1 : ((p.M <= 6) ? 3 : ((p.M <= 12) ? 2 : 4));
-  const int n_groups = (p.M + g_size - 1) / g_size;
-  const int total_jobs = n_tiles * n_groups;
+  const int groups_wanted = max(1, R1L_GRID_WGS / n_tiles);
+  const int g_size = min(12, (p.M + groups_wanted - 1) / groups_wanted);
+  const int total_jobs = n_tiles * ((p.M + g_size - 1) / g_size);
   const auto r_sc = rsrc(p.out_scores);
-  const int k_col = wave * 16 + l16;
-
   for (int job = b; job < total_jobs; job += R1L_GRID_WGS) {
-    const int grp = job / n_tiles;
-    const int tile_idx = job - grp * n_tiles;
-    const int m0 = grp * g_size;
-    const int g_cnt = min(g_size, p.M - m0);
-    const int tile_start = tile_idx * 64;
-
-    int max_n_vis = 0;
-    bool any = false;
-    bool same_req = true;
-    const int64_t req0 = load_i64_or_i32(p.req, m0, p.req_i64);
-    for (int g = 0; g < g_cnt; g++) {
-      const int nv = min((int)((load_i64_or_i32(p.pos, m0 + g, p.pos_i64) + 1) >> rsh), p.lmax);
-      if (nv > p.topk) { any = true; max_n_vis = max(max_n_vis, nv); }
-      if (g > 0 && load_i64_or_i32(p.req, m0 + g, p.req_i64) != req0) same_req = false;
-    }
-
-    if (any && tile_start < max_n_vis) {
-      auto load_k_256 = [&](int64_t req_id, int nv_lim) {
-        if (tid < 256) {
-          const int32_t* req_row = p.req_to_token + req_id * p.req_stride;
-          const int k_row = tid >> 2;
-          const int blk32 = tid & 3;
-          const int l_pos = tile_start + k_row;
-          uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(&sm.p2.k_lds[k_row][blk32 * 32]);
-          if (l_pos < nv_lim) {
-            const int64_t slot = (int64_t)(req_row[l_pos << rsh] >> rsh);
-            const int64_t page = slot >> ps_sh;
-            const int64_t off  = slot & ps_mask;
-            const uint8_t* page_ptr = p.index_k_cache + page * p.idx_page_stride;
-            const uint32_t exp = (uint32_t)page_ptr[(int64_t)p.idx_page_size * 64 + off * 4 + blk32];
-            const v4i raw_pay = *reinterpret_cast<const v4i*>(page_ptr + off * 64 + blk32 * 16);
-            if (exp >= 2u && exp <= 252u) {
-              const uint32_t e7 = (exp - 1u) << 7;
-#pragma unroll
-              for (int w = 0; w < 4; ++w) {
-                const uint32_t v = (uint32_t)raw_pay[w];
-#pragma unroll
-                for (int bi = 0; bi < 4; ++bi) {
-                  const uint32_t bv = (v >> (bi * 8)) & 0xFFu;
-                  dst_u32[w * 4 + bi] = e2m1_scaled_to_bf16_u16_fast(bv & 0xFu, e7)
-                                      | (e2m1_scaled_to_bf16_u16_fast(bv >> 4, e7) << 16);
-                }
-              }
-            } else {
-              const float sc = __uint_as_float(exp << 23);
-#pragma unroll
-              for (int w = 0; w < 4; ++w) {
-                const uint32_t v = (uint32_t)raw_pay[w];
-#pragma unroll
-                for (int bi = 0; bi < 4; ++bi) {
-                  const uint32_t bv = (v >> (bi * 8)) & 0xFFu;
-                  dst_u32[w * 4 + bi] = (uint32_t)f2bf(e2m1_decode(bv & 0xFu) * sc)
-                                      | ((uint32_t)f2bf(e2m1_decode(bv >> 4) * sc) << 16);
-                }
-              }
-            }
-          } else {
-#pragma unroll
-            for (int i = 0; i < 16; ++i) dst_u32[i] = 0u;
-          }
+    const int grp = job / n_tiles, start = (job - grp * n_tiles) * 64;
+    const int m0 = grp * g_size, g_cnt = min(g_size, p.M - m0);
+    int64_t loaded_req = -1;
+    int loaded_end = start;
+    for (int g = 0; g < g_cnt; ++g) {
+      const int m = m0 + g, gm = p.row_off + m;
+      const int nv = visible[m];
+      if (nv <= p.topk || start >= nv) continue;
+      rad_full_keys(p, sm.p2, gm, nv, start, rsh, loaded_req, loaded_end,
+                    reqs[m], bases[m], roots[m]);
+      rad_load_query(sm.p2, p.q_out + (int64_t)m * IDX_HEADS * IDX_DIM, p.w_out + (int64_t)m * IDX_HEADS);
+      bar();
+      if (tid < 256) {
+        float score = rad_logit(sm.p2);
+        if (g4 == 0) {
+          const int k = wave * 16 + l16, out = start + k;
+          if (!sm.p2.valid[k] || out >= nv) score = -INFINITY;
+          if (out < p.score_stride) BST1(__float_as_int(score), r_sc, (uint32_t)(((int64_t)m * p.score_stride + out) * 4), A_SC1);
         }
-      };
-
-      if (same_req) {
-        load_k_256(req0, max_n_vis);
-        bar();
       }
-
-      for (int g = 0; g < g_cnt; ++g) {
-        const int m = m0 + g;
-        const int nv = min((int)((load_i64_or_i32(p.pos, m, p.pos_i64) + 1) >> rsh), p.lmax);
-        if (nv <= p.topk || tile_start >= nv) continue;
-        if (!same_req) load_k_256(load_i64_or_i32(p.req, m, p.req_i64), nv);
-        if (tid < 32) sm.p2.w_lds[tid] = bf2f(p.w_out[(int64_t)m * IDX_HEADS + tid]);
-        const uint16_t* q_base = p.q_out + (int64_t)m * IDX_HEADS * IDX_DIM;
-        for (int i = tid; i < 32 * 16; i += 320) {
-          const int h = i >> 4, d8 = (i & 15) << 3;
-          *reinterpret_cast<v4i*>(&sm.p2.q_lds[h][d8]) = *reinterpret_cast<const v4i*>(&q_base[h * IDX_DIM + d8]);
-        }
-        bar();
-
-        if (tid < 256) {
-          float h_sum = 0.0f;
-#pragma unroll
-          for (int h_blk = 0; h_blk < 2; ++h_blk) {
-            const int h_base = h_blk * 16;
-            v4f acc = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-            for (int d = 0; d < IDX_DIM; d += 16) {
-              v4s a_vec, b_vec;
-              const int d_off = d + g4 * 4;
-              *reinterpret_cast<uint64_t*>(&a_vec) = *reinterpret_cast<const uint64_t*>(&sm.p2.q_lds[h_base + l16][d_off]);
-              *reinterpret_cast<uint64_t*>(&b_vec) = *reinterpret_cast<const uint64_t*>(&sm.p2.k_lds[k_col][d_off]);
-              acc = mfma_bf16(a_vec, b_vec, acc);
-            }
-            const int h0 = h_base + g4 * 4;
-            h_sum += (f2bf2f(fmaxf(f2bf2f(acc[0]), 0.0f) * sm.p2.w_lds[h0 + 0])
-                    + f2bf2f(fmaxf(f2bf2f(acc[1]), 0.0f) * sm.p2.w_lds[h0 + 1]))
-                   + (f2bf2f(fmaxf(f2bf2f(acc[2]), 0.0f) * sm.p2.w_lds[h0 + 2])
-                    + f2bf2f(fmaxf(f2bf2f(acc[3]), 0.0f) * sm.p2.w_lds[h0 + 3]));
-          }
-          sm.p2.red_lds[wave][g4][l16] = h_sum;
-        }
-        bar();
-        if (tid < 256 && g4 == 0) {
-          const float total = (sm.p2.red_lds[wave][0][l16] + sm.p2.red_lds[wave][1][l16])
-                            + (sm.p2.red_lds[wave][2][l16] + sm.p2.red_lds[wave][3][l16]);
-          const int out_pos = tile_start + k_col;
-          const float logit = (out_pos < nv) ? f2bf2f(total) : -INFINITY;
-          if (out_pos < p.score_stride) {
-            BST1(__float_as_int(logit), r_sc, (uint32_t)(((int64_t)m * p.score_stride + out_pos) * 4), A_SC1);
-          }
-        }
-        if (g + 1 < g_cnt) bar();
-      }
-      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       bar();
     }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();
     if (tid == 0) {
-      for (int g = 0; g < g_cnt; g++) {
-        atomic_add_l2(bank + R1L_P2_DONE + (m0 + g), 1u);
-      }
+      atomic_add_l2(bank + R1L_P2_DONE + grp, 1u);
     }
     if (job + R1L_GRID_WGS < total_jobs) bar();
   }
@@ -4998,17 +4890,18 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
   // ---- STEP 3: WGs 0..M-1 run 100%-LDS single_wg_bf16_topk (256T) -> out_page_indices! ----
   if (b < p.M) {
     const int m = b;
-    const int64_t req_m = load_i64_or_i32(p.req, m, p.req_i64);
-    const int64_t pos_m = load_i64_or_i32(p.pos, m, p.pos_i64);
-    const int n_vis = min((int)((pos_m + 1) >> rsh), p.lmax);
+    const int gm = p.row_off + m;
+    const int64_t req_m = reqs[m];
+    const int root = roots[m], n_vis = visible[m];
+    if (root >= 0) rad_ancestors(p, gm, bases[m], root, topk_anc);
     const int32_t* req_row = p.req_to_token + req_m * p.req_stride;
-    int32_t* out_row = p.out_page_indices + (int64_t)m * p.out_stride;
+    int32_t* out_row = p.out_page_indices + (int64_t)gm * p.out_stride;
 
     if (n_vis <= p.topk) {
-      for (int j = tid; j < p.topk; j += 320) out_row[j] = (j < n_vis) ? (req_row[j << rsh] >> rsh) : -1;
+      for (int j = tid; j < p.topk; j += 320) out_row[j] = (j < n_vis) ? rad_slot(j, rsh, root, topk_anc, req_row) : -1;
     } else {
       if (tid == 0) {
-        const uint32_t poff = (uint32_t)((R1L_P2_DONE + m) * 4);
+        const uint32_t poff = (uint32_t)((R1L_P2_DONE + m / g_size) * 4);
         unsigned done = (unsigned)BLD1(r_bank, poff, A_SC1);
         for (int spin = 0; done < (unsigned)n_tiles; spin++) {
           if (spin > (1 << 22)) { dsv41_compress_index::trip_ci(p.ctl, __LINE__); break; }
@@ -5161,7 +5054,7 @@ rad_idx_1launch_kernel(RadIdx1LaunchParams p) {
       bar();
       for (int j = tid; j < p.topk; j += 320) {
         const int32_t pos_j = sm.p3.idx_lds[j];
-        out_row[j] = (pos_j < n_vis) ? (req_row[pos_j << rsh] >> rsh) : -1;
+        out_row[j] = (pos_j < n_vis) ? rad_slot(pos_j, rsh, root, topk_anc, req_row) : -1;
       }
     }
   }
@@ -5217,6 +5110,8 @@ int rad_idx_logits_launch(const void* p_ptr, void* stream) {
     // Adaptive shared-K query grouping: MAX_G=16 for large prefill chunks (cuts FP4 K decode & loads 2.67x vs G=6!)
     if (p.q_group_size >= 16 && p.M >= 16 && (n_tiles * ((p.M + 15) / 16)) >= 128) {
       hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<false, 16>), dim3(n_tiles, (p.M + 15) / 16), dim3(256), 0, s, p);
+    } else if (p.q_group_size == 12) {
+      hipLaunchKernelGGL(rad_idx_v3::rad_fp4_index_logits_v3_full_g12_kernel, dim3(n_tiles, (p.M + 11) / 12), dim3(256), 0, s, p);
     } else if (p.q_group_size >= 6 && p.M >= 6 && (n_tiles * ((p.M + 5) / 6)) >= 128) {
       hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<false, 6>), dim3(n_tiles, (p.M + 5) / 6), dim3(256), 0, s, p);
     } else if (p.q_group_size >= 3 && p.M >= 3 && (n_tiles * ((p.M + 2) / 3)) >= 64) {
@@ -5227,7 +5122,7 @@ int rad_idx_logits_launch(const void* p_ptr, void* stream) {
       hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<false, 1>), dim3(n_tiles, p.M), dim3(256), 0, s, p);
     }
   } else {
-    hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<true, 1>), dim3(n_tiles, p.M), dim3(256), 0, s, p);
+    hipLaunchKernelGGL((rad_idx_v3::rad_fp4_index_logits_v3_kernel<true, 1>), dim3((n_tiles + 3) / 4, p.M), dim3(256), 0, s, p);
   }
   return (int)hipGetLastError();
 }
@@ -5260,7 +5155,7 @@ int rad_idx_topk_launch(const void* p_ptr, void* stream) {
 
 int rad_idx_1launch_launch(const void* p_ptr, void* stream) {
   const auto& p = *reinterpret_cast<const rad_idx_v3::RadIdx1LaunchParams*>(p_ptr);
-  if (p.M <= 0 || p.M > 16 || p.lmax <= 0 || p.lmax > 4096 || p.topk > 512) return -1;
+  if (p.M <= 0 || p.M > 16 || p.lmax <= 0 || p.lmax > 8192 || p.score_stride < p.lmax || p.topk > 512) return -1;
   hipStream_t s = (hipStream_t)stream;
   hipLaunchKernelGGL(
       (rad_idx_v3::rad_idx_1launch_kernel<1>),

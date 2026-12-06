@@ -4,6 +4,7 @@
 #include "laminar/core/scheduler.hpp"
 #include "laminar/models/model_package.hpp"
 #include "laminar/runtime/hf_hub.hpp"
+#include "laminar/server/dp_proxy.hpp"
 #include "laminar/server/http_server.hpp"
 
 #include <csignal>
@@ -16,9 +17,11 @@
 namespace {
 
 laminar::HttpServer* g_server = nullptr;
+laminar::DpProxyServer* g_dp_proxy = nullptr;
 
 void handle_signal(int) {
     if (g_server) g_server->stop();
+    if (g_dp_proxy) g_dp_proxy->stop();
 }
 
 laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
@@ -49,7 +52,9 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
     cli.section("Parallelism & Hardware Topology")
         .choice({"--tp-size", "--tensor-parallel-size"}, "<4|8>", {"4", "8"},
                 [&cfg](const std::string& v) { cfg.tp_size = std::stoi(v); },
-                "Tensor/Expert parallel GPU count: 4 or 8 (alias: --tensor-parallel-size; default: 4)")
+                "Tensor/Expert parallel GPU count per replica: 4 or 8 (alias: --tensor-parallel-size; default: 4)")
+        .i32({"--dp-size", "--data-parallel-size"}, "<N>", cfg.dp_size,
+             "Data-parallel replica count across disjoint GPU groups (e.g. --dp-size 2 --tp-size 4 on 8 GPUs; default: 1)", 1, 8)
         .toggle({"--enable-dp-ep", "--enable-dp4-ep4"}, {"--disable-dp-ep", "--disable-dp4-ep4"},
                 cfg.enable_dp4_ep4,
                 "Dual-Topology TP <-> DP+EP hot-switch (aliases: --enable/disable-dp4-ep4; default: on)")
@@ -69,7 +74,7 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
     cli.section("Server, Parsers & Plugins")
         .str({"--host"}, "<ADDR>", cfg.host, "Bind address (default: 0.0.0.0)")
         .i32({"--port"}, "<PORT>", cfg.port, "TCP port (default: 8080)", 1, 65535)
-        .i32({"--http-threads"}, "<N>", cfg.http_threads, "Bounded HTTP connection worker pool size (default: 64)", 1, 1024)
+        .i32({"--http-threads"}, "<N>", cfg.http_threads, "Async epoll HTTP/SSE reactor threads (default: 16)", 1, 64)
         .i32({"--max-waiting-requests"}, "<N>", cfg.max_waiting_requests,
              "Queue backpressure limit returning HTTP 503 (0 = unlimited; default: 1024)", 0, 100000)
         .i32({"--request-timeout-ms"}, "<MS>", cfg.default_request_timeout_ms,
@@ -151,6 +156,16 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
               "Disable native speculative decoding (alias: --disable-dflash)")
         .i32({"--spec-burst-steps"}, "<N>", cfg.spec_burst_steps,
              "GPU AQL burst steps per dispatch (default: 4)", 1, 16)
+        .custom({"--spec-accept-margin"}, "<FLOAT>",
+                [&cfg](std::string_view v, std::string& err) {
+                    try { cfg.spec_accept_margin = std::stof(std::string(v)); return cfg.spec_accept_margin >= 0.0f; }
+                    catch (...) { err = "invalid float for --spec-accept-margin"; return false; }
+                },
+                "Logit margin for quality-bounded near-tie spec verify (default: 0.0 = exact greedy)")
+        .i32({"--moe-active-topk"}, "<N>", cfg.moe_active_topk,
+             "Active routed MoE experts kept per token during decode (0 = full model topk, 1..5 = pruned + renormalized)", 0, 5)
+        .i32({"--moe-prune-threshold"}, "<PCT>", cfg.moe_prune_threshold,
+             "Dynamic MoE tail-expert retention threshold in % of top-1 router score (default: 100 = hard cap)", 1, 100)
         .toggle({"--adaptive-spec"}, {"--no-adaptive-spec"}, cfg.adaptive_spec,
                 "Adaptive speculation length K(B) (default: on)")
         .choice({"--spec-block-size"}, "<MODE>", {"auto", "0", "3", "4", "5", "6", "8", "16"},
@@ -332,6 +347,18 @@ int main(int argc, char** argv) {
     }
 
     try {
+        if (cfg.dp_size > 1) {
+            std::vector<std::string> raw_args;
+            for (int i = 2; i < argc; ++i) raw_args.emplace_back(argv[i]);
+            std::string exe_path = fs::canonical(argv[0]).string();
+            laminar::DpProxyServer proxy(cfg, std::move(exe_path), std::move(raw_args));
+            g_dp_proxy = &proxy;
+            std::signal(SIGINT, handle_signal);
+            std::signal(SIGTERM, handle_signal);
+            int rc = proxy.run();
+            g_dp_proxy = nullptr;
+            return rc;
+        }
         if (!cfg.reasoning_parser.empty() && !laminar::ReasoningParserRegistry::instance().has(cfg.reasoning_parser)) {
             std::fprintf(stderr, "Error: unknown --reasoning-parser '%s'\n", cfg.reasoning_parser.c_str());
             return 2;

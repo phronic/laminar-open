@@ -111,14 +111,13 @@ public:
         c.ep_size = 1;
         c.max_spec_block = dspark_enabled_ ? DSPARK_VERIFY_W : 1;
         c.max_batch_size = MAX_BATCH;
-        c.max_spec_burst_steps = (dspark_enabled_ && tp_size_ == 4) ? DSV41_AQL_MAX_BURST_STEPS : 1;
+        c.max_spec_burst_steps = (dspark_enabled_ && (tp_size_ == 4 || tp_size_ == 8)) ? DSV41_AQL_MAX_BURST_STEPS : 1;
         c.spec_width_buckets = dspark_enabled_ ? std::vector<int>{DSPARK_VERIFY_W} : std::vector<int>{};
         c.spatial_dual_queue = false;
         c.piggyback_mixed_batch = false;
         c.elastic_ragged_spec = false;
         c.expert_affinity_weaving = false;
-        c.gpu_resident_burst = (dspark_enabled_ && tp_size_ == 4);
-        c.dp_ep_gpu_resident = false;
+        c.gpu_resident_burst = (dspark_enabled_ && (tp_size_ == 4 || tp_size_ == 8));
         c.targeted_verify_head = true;
         c.graph_enabled = false;
         return c;
@@ -543,14 +542,20 @@ private:
         // GPU-resident Tree Speculative Verification buffers (B=1..2, W=8/12/16, 100% lossless!)
         int32_t* aql_tree_out = nullptr;         // [2 * 3 * 16] {tok[W], parent[W], depth[W]} per req from Markov tree
         int32_t* aql_tree_parent = nullptr;      // [2 * 16] active verify rows' local parent indices
+        uint32_t* aql_rad_ag_flags = nullptr;    // [136] peer-visible zero-init flags for TP8 AQL RAD All-Gather
         float* c2_kv_score_tree[3]{};            // [3] x [32 * 1024] per-C2-source scratch for race-free tree state compaction
         uint8_t** d_swa_kv_ptrs = nullptr;       // [40] device pointer table for parallel KV compaction
         uint8_t** d_comp_kv_ptrs = nullptr;      // [4] device pointer table: comp_kv_cache[0..3]
         uint8_t** d_idx_k_ptrs = nullptr;        // [4] device pointer table: idx_k_cache[0..3]
         float** d_c2_state_ptrs = nullptr;       // [3] device pointer table: c2_state_pool[0..2]
         const float** d_c2_scratch_ptrs = nullptr; // [3] device pointer table: c2_kv_score_tree[0..2]
+        float* sub_out_f32 = nullptr;            // [MAX_PREFILL_MOE_TILE, H_DIM] FP32 sh_w2 + routed atomicAdd
+        int32_t* hb_row_base = nullptr;          // [HB_VERIFY_ROWS] ragged tree root row index per batch row
+        int32_t* hb_row_req_idx = nullptr;       // [HB_VERIFY_ROWS] ragged tree request index [0..B-1] per batch row
+        hipEvent_t ev_hb_main = nullptr;         // Dual-stream overlap: main->aux handoff event
+        hipEvent_t ev_hb_sh = nullptr;           // Dual-stream overlap: shared expert sub_out_f32 ready event
+        hipEvent_t ev_hb_mix = nullptr;          // Dual-stream overlap: mhc_mix_gemm prefill_hc_mixes ready event
     };
-    // Host zero-copy Engram table (2 layers: L1 & L14, pinned host memory with HIP device pointer!)
     struct HostEngramTable {
         int layer_id = -1;
         int64_t total_rows = 0;
@@ -590,7 +595,7 @@ private:
         int32_t c2_loc[MAX_VERIFY_ROWS];
         int64_t tv_cand[MAX_VERIFY_ROWS];
         int32_t engram_hist[DSV41_AQL_MAX_BATCH * 4];
-        int32_t burst_step_zero;
+        int32_t burst_step_init[2];
         int32_t valid_rows_all[4];
         int32_t active_w_all[DSV41_AQL_MAX_BATCH];
         int32_t req_row_start_all[DSV41_AQL_MAX_BATCH];
@@ -600,7 +605,7 @@ private:
         int32_t burst_acc_counts[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH];
         int32_t burst_acc_tokens[DSV41_AQL_MAX_BURST_STEPS * DSV41_AQL_MAX_BATCH * DSV41_AQL_MAX_ACC_STRIDE];
         int64_t argmax_out[MAX_VERIFY_ROWS];
-        int64_t draft_out[16 * 8];
+        int64_t draft_out[MAX_BATCH * 8];
         // Pinned staging for High-Batch TP4 (B=9..256, zero pageable H2D/D2H stalls!)
         int32_t hb_ids[kMaxHbRows];
         int32_t hb_pos[kMaxHbRows];
@@ -621,10 +626,40 @@ private:
         int64_t hb_draft_anc[MAX_BATCH];
         float   hb_draft_temps[MAX_BATCH];
         int64_t hb_draft_out[MAX_BATCH * DSPARK_BLOCK];
-        float   hb_argmax_val[4][kMaxHbRows];
-        int32_t hb_argmax_idx[4][kMaxHbRows];
+        float   hb_argmax_val[kMaxGpus][kMaxHbRows];
+        int32_t hb_argmax_idx[kMaxGpus][kMaxHbRows];
+        int64_t hb_sacc_offsets[MAX_BATCH / 16 + 1];
+        int32_t hb_sacc_correct[MAX_BATCH];
+        int64_t hb_sacc_bonus[MAX_BATCH];
+        int32_t hb_tree_par[kMaxHbRows];
+        int32_t hb_row_base[kMaxHbRows];
+        int32_t hb_row_req_idx[kMaxHbRows];
+        int32_t hb_tree_out[MAX_BATCH * 4 * 8];
+        int32_t hb_keep_src[kMaxHbRows];
+        int32_t hb_keep_dst[kMaxHbRows];
+        int32_t hb_keep_req[kMaxHbRows];
     };
     PinnedStepStaging* pinned_step_ = nullptr;
+    struct PendingHbDraft {
+        bool active = false;
+        bool do_store_logits = false;
+        int tree_w = 0;
+        int draft_block = DSPARK_BLOCK;
+        std::vector<std::string> req_ids;
+        hipEvent_t ev = nullptr;
+    };
+    PendingHbDraft pending_hb_draft_;
+    struct ResolvedHbTree {
+        int w = 0;
+        std::array<int32_t, 8> tok{};
+        std::array<int32_t, 8> par{};
+        std::array<int32_t, 8> dep{};
+        std::array<float, 8> prob{};
+    };
+    std::unordered_map<std::string, std::array<int32_t, DSPARK_BLOCK>> resolved_hb_drafts_;
+    std::unordered_map<std::string, ResolvedHbTree> resolved_hb_trees_;
+    void drain_pending_hb_draft();
+    void apply_resolved_hb_drafts(const std::vector<GenerationRequest*>& reqs);
 
     // In-flight state for 1-step-ahead async AQL shadow streaming (CPU SSE overlaps GPU execution!)
     struct InflightAqlBatch {
@@ -666,8 +701,12 @@ private:
         std::vector<int8_t> token_types;         // Dsv41TokenType for VL image spans (empty for text-only)
         int last_synced_len = 0;                 // len synced into req_to_token[slot_id]
         bool has_draft_logits = false;           // true when draft_logits_cache[slot_id] matches pending_draft_tokens
+        int hb_tree_w = 0;                       // 0=linear chain, 4/5/6/8=high-batch best-first K2 tree!
+        std::array<int32_t, 8> hb_tree_tok{};
+        std::array<int32_t, 8> hb_tree_par{};
+        std::array<int32_t, 8> hb_tree_dep{};
+        std::array<float, 8> hb_tree_prob{};
     };
-    // Internal helpers
     void parse_hf_config(const Json& hf_cfg);
     void init_gpu_workspaces_and_kv();
     void load_weights_from_safetensors();
@@ -682,7 +721,9 @@ private:
     void run_prefill_layers_range(
         int l_begin, int l_end, int M, int start_pos,
         bool has_vl_tokens, const std::array<const int64_t*, 2>& engram_h,
-        bool capture_dspark_feat);
+        bool capture_dspark_feat,
+        int hb_tree_b = 0, int hb_tree_w = 0,
+        const int32_t* hb_row_base = nullptr);
     void run_prefill_layer(
         int layer_id, int M, int start_pos, int req_slot,
         const int32_t* h_tokens, const int32_t* h_slots,
@@ -700,7 +741,10 @@ private:
         bool run_sharded_accept,
         std::vector<int32_t>& out_sacc_correct,
         std::vector<int64_t>& out_sacc_bonus,
-        std::vector<int32_t>& out_greedy_ids);
+        std::vector<int32_t>& out_greedy_ids,
+        const int32_t* hb_tree_par = nullptr,
+        const int32_t* hb_row_base = nullptr,
+        const int32_t* hb_row_req_idx = nullptr);
     void run_dspark_commit_kv(
         int M, const int32_t* h_positions, const int32_t* h_slots,
         bool from_prefill_dspark_feat = false, bool use_gathered_peer_feat = false);
@@ -709,7 +753,8 @@ private:
         const std::vector<int32_t>& anchor_tokens,
         const std::vector<int32_t>& anchor_positions,
         bool store_draft_logits,
-        std::vector<std::vector<int32_t>>& out_drafts);
+        std::vector<std::vector<int32_t>>& out_drafts,
+        bool async_overlap = false);
     void ensure_idx_scores_cap(int r, int M, int lmax);
     struct GpuSampleJob {
         GenerationRequest* req = nullptr;

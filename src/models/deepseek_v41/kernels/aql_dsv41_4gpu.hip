@@ -52,8 +52,15 @@ __device__ __forceinline__ uint16_t d_f32_to_bf16(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+// The burst kernels are single 256-thread workgroups. Group adjacent lanes
+// by request so each descending strip of history stays coalesced.
+__device__ __forceinline__ int scan_lanes_per_request(int batch) {
+    return batch <= 1 ? 256 : batch <= 2 ? 128 : batch <= 4 ? 64 : batch <= 8 ? 32 : 16;
+}
+
 // Compute exact Engram n-gram hashes for (tok, pos, hist[3]) -> writes 24 int64s to out_l0 and 24 to out_l1.
 // Bit-for-bit identical to Dsv41EngramHasher::hash_single().
+template<bool split_heads = false>
 __device__ __forceinline__ void compute_engram_hash_row(
     int32_t tok, int32_t pos, const int32_t hist[3],
     const int32_t* __restrict__ token_map,
@@ -62,7 +69,7 @@ __device__ __forceinline__ void compute_engram_hash_row(
     const int64_t* __restrict__ offsets,
     int64_t* __restrict__ out_l0,
     int64_t* __restrict__ out_l1,
-    int vocab_size, int pad_token_id, int pad_comp_id, int image_token_id) {
+    int vocab_size, int pad_token_id, int pad_comp_id, int image_token_id, int lane = 0) {
     constexpr int N = 4;
     constexpr int H = 8;
     constexpr int C = 24;
@@ -84,7 +91,7 @@ __device__ __forceinline__ void compute_engram_hash_row(
     }
 
 #pragma unroll
-    for (int l = 0; l < 2; ++l) {
+    for (int l = split_heads ? lane / H : 0; l < 2; l += split_heads ? 2 : 1) {
         const int64_t* mult = multipliers + l * N;
         const int64_t* prm  = primes + l * C;
         const int64_t* off  = offsets + l * C;
@@ -95,7 +102,7 @@ __device__ __forceinline__ void compute_engram_hash_row(
             rolling ^= static_cast<int64_t>(comp[i]) * mult[i];
             const int base = (i - 1) * H;
 #pragma unroll
-            for (int h = 0; h < H; ++h) {
+            for (int h = split_heads ? lane % H : 0; h < H; h += split_heads ? H : 1) {
                 const int64_t p = prm[base + h];
                 int64_t rem = rolling % p;
                 if (rem < 0) rem += p;
@@ -105,7 +112,77 @@ __device__ __forceinline__ void compute_engram_hash_row(
     }
 }
 
+using RadInt4 = int32_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ void rad_push_rows(const int32_t* src, int32_t* dst,
+                                               int begin, int end, int cols) {
+    const int stride4 = cols / 4;  // 512 index columns or 128 candidate columns
+    const auto* in = reinterpret_cast<const RadInt4*>(src);
+    auto* out = reinterpret_cast<RadInt4*>(dst);
+    for (int i = begin * stride4 + threadIdx.x; i < end * stride4; i += 256) {
+        const RadInt4 v = in[i];
+        asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1" :: "v"(out + i), "v"(v) : "memory");
+    }
+}
+
+__device__ __forceinline__ uint32_t rad_load_sys(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("global_load_dword %0, %1, off sc0 sc1\n\ts_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void rad_store_sys(uint32_t* p, uint32_t v) {
+    asm volatile("global_store_dword %0, %1, off sc0 sc1\n\ts_waitcnt vmcnt(0)"
+                 :: "v"(p), "v"(v) : "memory");
+}
+
+__device__ __forceinline__ void rad_exchange_flag(uint32_t* dst, const uint32_t* src, uint32_t ep) {
+    rad_store_sys(dst, ep);
+    for (unsigned spin = 0; rad_load_sys(src) != ep; ++spin)
+        if (spin >= 64) __builtin_amdgcn_s_sleep(1);
+}
+
 }  // namespace
+
+// Grid (8,1,1), block (256,1,1). One WG exclusively owns both directions of
+// one peer link; completing all WGs means all incoming and outgoing rows are
+// visible. No grid-wide spin, last-WG atomic, host epoch or event is needed.
+extern "C" __global__ void __launch_bounds__(256, 2)
+dsv41_aql_xgmi_allgather_rad_tp8_kernel(Dsv41GlueXgmiAllgatherRadTp8Args a) {
+    const int peer = blockIdx.x;
+    if (peer == a.rank) return;
+
+    // Dedicated, zero-initialized 136-word allocations: [2][8][8] flags
+    // (word 0=ready, 1=done), followed by 8 local single-writer epochs.
+    uint32_t* mine = a.flg_peers[a.rank];
+    uint32_t* theirs = a.flg_peers[peer];
+    uint32_t ep = 0;
+    if (threadIdx.x == 0) {
+        ep = rad_load_sys(mine + 128 + peer) + 1u;
+        const int bank = (ep & 1u) * 64;
+        // The peer can still be reading its previous layer's output.
+        rad_exchange_flag(theirs + bank + a.rank * 8, mine + bank + peer * 8, ep);
+    }
+    __syncthreads();
+
+    // Balanced slices, also for M < 8: empty senders still rendezvous.
+    const int base = a.M / 8, rem = a.M % 8;
+    const int begin = a.rank * base + min(a.rank, rem);
+    const int end = begin + base + (a.rank < rem);
+    rad_push_rows(a.idx_peers[a.rank], a.idx_peers[peer], begin, end, a.idx_cols);
+    if (a.cand_cols > 0)
+        rad_push_rows(a.cand_peers[a.rank], a.cand_peers[peer], begin, end, a.cand_cols);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int bank = (ep & 1u) * 64;
+        rad_exchange_flag(theirs + bank + a.rank * 8 + 1, mine + bank + peer * 8 + 1, ep);
+        rad_store_sys(mine + 128 + peer, ep);
+    }
+    __syncthreads();
+    asm volatile("buffer_inv sc0" ::: "memory");
+}
 
 extern "C" __global__ void __launch_bounds__(128, 4)
 dsv41_aql_build_swa_idx_kernel(Dsv41GlueBuildSwaIdxArgs a) {
@@ -152,17 +229,20 @@ dsv41_aql_build_draft_swa_idx_kernel(Dsv41GlueBuildDraftSwaIdxArgs a) {
     const int m = blockIdx.x;
     if (m >= a.B * a.block_size) return;
     const int b = m / a.block_size;
+    const int m_loc = m - b * a.block_size;
     const int req = a.req_slots[b];
     const int apos = a.anchor_pos[b];
     const int start = (apos - a.window_size + 1 > 0) ? (apos - a.window_size + 1) : 0;
     const int win_len = (apos - start + 1 > 0) ? (apos - start + 1) : 0;
     const int32_t* rrow = a.req_to_token + static_cast<size_t>(req) * a.req_stride;
     const int32_t* drow = a.draft_slots + static_cast<size_t>(b) * a.block_size;
+    // Preserve exact DSPARK_BLOCK=5 bidirectional mask for slots 0..4; extra slots 5..7 attend to 0..m_loc!
+    const int vis_blk = (a.block_size <= 5) ? a.block_size : ((m_loc < 5) ? 5 : (m_loc + 1));
     int32_t* dst = a.out_indices + static_cast<size_t>(m) * a.K1;
     for (int k = threadIdx.x; k < a.K1; k += blockDim.x) {
         if (k < win_len) {
             dst[k] = rrow[start + k];
-        } else if (k < win_len + a.block_size) {
+        } else if (k < win_len + vis_blk) {
             dst[k] = drow[k - win_len];
         } else {
             dst[k] = -1;
@@ -284,12 +364,12 @@ dsv41_aql_greedy_verify_bridge_kernel(Dsv41GlueVerifyBridgeArgs a) {
         h[2] = h2;
     }
 }
-// 6. GPU-Resident Multi-Step Burst Advance + Batch-Wide Best-First Ragged Allocation + Engram Hasher (1 WG x 64T):
+// 6. GPU-resident burst advance, ragged allocation and Engram hashing (1 WG x 256T).
 extern "C" __global__ void __launch_bounds__(256, 2)
 dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
     const int tid = threadIdx.x;
     const int total_rows = a.B * a.W;
-    __shared__ uint64_t s_req_mask[DSV41_AQL_MAX_BATCH];
+    __shared__ int s_ragged_rows;
     __shared__ int32_t s_start[DSV41_AQL_MAX_BATCH];
     __shared__ int32_t s_len[DSV41_AQL_MAX_BATCH];
     __shared__ float s_cump[DSV41_AQL_MAX_BATCH][DSV41_AQL_MAX_ACC_STRIDE];
@@ -315,12 +395,14 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
             s_len[tid] = 1;
         }
         __syncthreads();
-        // Parallel 256-thread N-gram suffix scan across ALL B requests (16 threads/req -> 85 us drops to ~4 us!)
+        // Search most recent positions first; only fetch the rest of a suffix on a hit.
         const int cap_w = (a.max_req_w > a.draft_block + 1 && a.max_req_w <= DSV41_AQL_MAX_ACC_STRIDE)
                         ? a.max_req_w : (a.draft_block + 1);
-        if (a.ngram_ring != nullptr && a.ngram_len != nullptr && cap_w > a.draft_block + 1) {
-            const int b = tid >> 4;   // 0..15
-            const int sub = tid & 15; // 0..15 (16 lanes per request!)
+        if (a.ngram_ring != nullptr && a.ngram_len != nullptr && a.draft_block >= 3 &&
+            cap_w > a.draft_block + 1) {
+            const int lanes = scan_lanes_per_request(a.B);
+            const int b = tid / lanes;
+            const int sub = tid & (lanes - 1);
             if (b < a.B && s_cump[b][a.draft_block - 1] >= 0.35f) {
                 const int32_t* ring = a.ngram_ring + b * DSV41_AQL_NGRAM_CAP;
                 const int32_t nlen = a.ngram_len[b];
@@ -330,16 +412,14 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
                     const int32_t q1 = s_ext_tok[b][a.draft_block - 2];
                     const int32_t q2 = s_ext_tok[b][a.draft_block - 1];
                     const int start_i = nlen - avail;
-                    int best_pos = -1;
-                    for (int pos = (nlen - 4) - sub; pos >= start_i; pos -= 16) {
-                        if (ring[pos & (DSV41_AQL_NGRAM_CAP - 1)] == q0 &&
-                            ring[(pos + 1) & (DSV41_AQL_NGRAM_CAP - 1)] == q1 &&
-                            ring[(pos + 2) & (DSV41_AQL_NGRAM_CAP - 1)] == q2) {
-                            best_pos = pos + 3;
-                            break;
-                        }
+                    constexpr int mask = DSV41_AQL_NGRAM_CAP - 1;
+                    for (int pos = nlen - 4 - sub; pos >= start_i; pos -= lanes) {
+                        if (ring[pos & mask] != q0) continue;
+                        if (ring[(pos + 1) & mask] != q1) continue;
+                        if (ring[(pos + 2) & mask] != q2) continue;
+                        atomicMax(&s_ngram_hit[b], pos + 3);
+                        break;
                     }
-                    if (best_pos >= 0) atomicMax(&s_ngram_hit[b], best_pos);
                 }
             }
         }
@@ -360,8 +440,8 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
             s_max_req[tid] = cur_max;
         }
         __syncthreads();
-        if (tid < 64) {
-            // Parallel 1-warp Best-First Ragged Allocation (replaces serial 1-thread O(M*B) loop: 70us -> ~8us!)
+        if (tid < DSV41_AQL_MAX_BATCH) {
+            // Request-index tie breaks are identical to a serial best-first allocation.
             const int b = tid;
             int cur_w = (b < a.B) ? s_len[b] : 0;
             const int max_w = (b < a.B) ? s_max_req[b] : 0;
@@ -372,23 +452,28 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
                 float bp = my_p;
                 int bb = (my_p >= 0.0f) ? b : 0x7fffffff;
 #pragma unroll
-                for (int sh = 16; sh >= 1; sh >>= 1) {
-                    const float op = __shfl_xor(bp, sh);
-                    const int ob = __shfl_xor(bb, sh);
+                for (int sh = DSV41_AQL_MAX_BATCH / 2; sh >= 1; sh >>= 1) {
+                    const float op = __shfl_xor(bp, sh, DSV41_AQL_MAX_BATCH);
+                    const int ob = __shfl_xor(bb, sh, DSV41_AQL_MAX_BATCH);
                     if (op > bp || (op == bp && ob < bb)) { bp = op; bb = ob; }
                 }
                 if (bp < 0.0f || (thr > 0.0f && bp < thr)) break;
                 if (b == bb) cur_w += 1;
                 --rem;
             }
-            if (b < a.B) s_len[b] = cur_w;
-            __builtin_amdgcn_wave_barrier();
-            if (tid == 0) {
-                int off = 0;
-                for (int i = 0; i < a.B; ++i) {
-                    s_start[i] = off;
-                    off += s_len[i];
-                }
+            int prefix = cur_w;
+#pragma unroll
+            for (int sh = 1; sh < DSV41_AQL_MAX_BATCH; sh <<= 1) {
+                const int lower = __shfl_up(prefix, sh, DSV41_AQL_MAX_BATCH);
+                if (b >= sh) prefix += lower;
+            }
+            if (b < a.B) {
+                s_len[b] = cur_w;
+                s_start[b] = prefix - cur_w;
+            }
+            if (b == DSV41_AQL_MAX_BATCH - 1) {
+                const int off = prefix;
+                s_ragged_rows = off;
                 const uint64_t full_mask = (off >= 64) ? ~0ull : ((1ull << off) - 1ull);
                 if (a.valid_rows_mask_out != nullptr) {
                     a.valid_rows_mask_out[0] = (off > 0) ? off : 1;
@@ -396,54 +481,24 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
                     a.valid_rows_mask_out[2] = static_cast<int32_t>(full_mask >> 32);
                     a.valid_rows_mask_out[3] = 0;
                 }
-                const int32_t rslot0 = a.draft_req_slots[0];
-                const int32_t p0 = a.draft_anchor_pos[0] + 1;
-                const int32_t tok0 = static_cast<int32_t>(a.markov_anchors[0]);
-                for (int row = off; row < total_rows; ++row) {
-                    a.verify_ids[row] = tok0;
-                    a.verify_pos[row] = p0;
-                    a.verify_loc[row] = -1;  // negative => SWA (loc<0), C1 (loc<=0), AND C2 (loc<=0) ALL skip writes!
-                    a.verify_req[row] = rslot0;
-                    a.verify_c2_loc[row] = 0;
-                    a.tv_cand[row] = -2LL;
-                }
             }
         }
         __syncthreads();
-        if (tid < a.B) {
-            const int b = tid;
-            const int base = s_start[b];
-            const int act_w = s_len[b];
-            const int dbase = b * a.draft_block;
-            const int32_t rslot = a.draft_req_slots[b];
-            const int32_t start = a.draft_anchor_pos[b] + 1;
-            const int32_t* rrow = a.req_to_token + static_cast<size_t>(rslot) * a.req_stride;
-            const int32_t anchor = static_cast<int32_t>(a.markov_anchors[b]);
-            a.req_row_start_out[b] = base;
-            if (a.active_w_out != nullptr) a.active_w_out[b] = act_w;
-            for (int j = 0; j < act_w; ++j) {
-                const int row = base + j;
-                const int32_t tok = (j == 0) ? anchor : s_ext_tok[b][j - 1];
-                const int32_t p = start + j;
-                const int32_t sl = (p >= 0 && p < a.req_stride) ? rrow[p] : 0;
-                a.verify_ids[row] = tok;
-                a.verify_pos[row] = p;
-                a.verify_loc[row] = sl;
-                a.verify_req[row] = rslot;
-                a.verify_c2_loc[row] = (p & 1) ? sl : 0;
-                a.tv_cand[row] = (j + 1 < act_w) ? static_cast<int64_t>(s_ext_tok[b][j]) : -1LL;
-            }
+        const int row = s_ragged_rows + tid;
+        if (row < total_rows) {
+            a.verify_ids[row] = static_cast<int32_t>(a.markov_anchors[0]);
+            a.verify_pos[row] = a.draft_anchor_pos[0] + 1;
+            a.verify_loc[row] = -1;
+            a.verify_req[row] = a.draft_req_slots[0];
+            a.verify_c2_loc[row] = 0;
+            a.tv_cand[row] = -2LL;
         }
     } else {
+        uint64_t mask = 0;
         if (tid < a.B) {
             const int b = tid;
             const int base = b * a.W;
             const int dbase = b * a.draft_block;
-            const int32_t rslot = a.draft_req_slots[b];
-            const int32_t start = a.draft_anchor_pos[b] + 1;
-            const int32_t* rrow = a.req_to_token + static_cast<size_t>(rslot) * a.req_stride;
-            const int32_t anchor = static_cast<int32_t>(a.markov_anchors[b]);
-
             int act_w = a.W;
             if (a.markov_margins != nullptr && a.conf_prune_thresh > 0.0f) {
                 float cum_p = 1.0f;
@@ -461,40 +516,55 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
             }
             s_start[b] = base;
             s_len[b] = act_w;
-            if (a.active_w_out != nullptr) a.active_w_out[b] = act_w;
-            if (a.req_row_start_out != nullptr) a.req_row_start_out[b] = base;
-            const uint64_t rmask = ((act_w >= 64) ? ~0ull : ((1ull << act_w) - 1ull)) << base;
-            s_req_mask[b] = rmask;
-
-            for (int j = 0; j < a.W; ++j) {
-                const int row = base + j;
-                const int32_t tok = (j == 0) ? anchor : static_cast<int32_t>(a.markov_draft_out[dbase + j - 1]);
-                const int32_t p = start + j;
-                const int32_t sl = (p >= 0 && p < a.req_stride) ? rrow[p] : 0;
-                a.verify_ids[row] = tok;
-                a.verify_pos[row] = p;
-                a.verify_loc[row] = sl;
-                a.verify_req[row] = rslot;
-                a.verify_c2_loc[row] = (p & 1) ? sl : 0;
-                a.tv_cand[row] = (j + 1 < act_w) ? a.markov_draft_out[dbase + j] : -1LL;
+            mask = ((act_w >= 64) ? ~0ull : ((1ull << act_w) - 1ull)) << base;
+        }
+        if (tid < DSV41_AQL_MAX_BATCH && a.valid_rows_mask_out != nullptr) {
+#pragma unroll
+            for (int sh = DSV41_AQL_MAX_BATCH / 2; sh > 0; sh >>= 1)
+                mask |= __shfl_xor(mask, sh, DSV41_AQL_MAX_BATCH);
+            if (tid == 0) {
+                a.valid_rows_mask_out[0] = -1;
+                a.valid_rows_mask_out[1] = static_cast<int32_t>(mask);
+                a.valid_rows_mask_out[2] = static_cast<int32_t>(mask >> 32);
+                a.valid_rows_mask_out[3] = 0;
             }
         }
-        __syncthreads();
-        if (tid == 0 && a.valid_rows_mask_out != nullptr) {
-            uint64_t full_mask = 0ull;
-            for (int b = 0; b < a.B; ++b) full_mask |= s_req_mask[b];
-            a.valid_rows_mask_out[0] = -1;
-            a.valid_rows_mask_out[1] = static_cast<int32_t>(full_mask & 0xffffffffull);
-            a.valid_rows_mask_out[2] = static_cast<int32_t>(full_mask >> 32);
-            a.valid_rows_mask_out[3] = 0;
+    }
+    __syncthreads();
+    const int lanes = scan_lanes_per_request(a.B);
+    const int b_write = tid / lanes;
+    if (b_write < a.B) {
+        const int b = b_write, sub = tid & (lanes - 1);
+        const int base = s_start[b], act_w = s_len[b];
+        if (sub == 0) {
+            if (a.req_row_start_out != nullptr) a.req_row_start_out[b] = base;
+            if (a.active_w_out != nullptr) a.active_w_out[b] = act_w;
+        }
+        for (int j = sub; j < (ragged ? act_w : a.W); j += lanes) {
+            const int row = base + j, dbase = b * a.draft_block;
+            const int32_t rslot = a.draft_req_slots[b];
+            const int p = a.draft_anchor_pos[b] + 1 + j;
+            const int sl = (p >= 0 && p < a.req_stride)
+                ? a.req_to_token[static_cast<size_t>(rslot) * a.req_stride + p] : 0;
+            a.verify_ids[row] = (j == 0) ? static_cast<int32_t>(a.markov_anchors[b])
+                : (ragged ? s_ext_tok[b][j - 1] : static_cast<int32_t>(a.markov_draft_out[dbase + j - 1]));
+            a.verify_pos[row] = p;
+            a.verify_loc[row] = sl;
+            a.verify_req[row] = rslot;
+            a.verify_c2_loc[row] = (p & 1) ? sl : 0;
+            a.tv_cand[row] = j + 1 < act_w
+                ? (ragged ? static_cast<int64_t>(s_ext_tok[b][j]) : a.markov_draft_out[dbase + j]) : -1LL;
         }
     }
     if (tid == 0 && a.burst_step_idx != nullptr) {
-        a.burst_step_idx[0] = a.burst_step_idx[0] + 1;
+        const int nxt = a.burst_step_idx[0] + 1;
+        const int lim = a.burst_step_idx[1];
+        a.burst_step_idx[0] = (lim > 0 && nxt >= lim) ? 0 : nxt;
     }
     __syncthreads();
-    if (a.eng_token_map != nullptr && a.eng_h0_out != nullptr && tid < total_rows) {
-        const int row = tid;
+    // One lane per (layer, head), rather than 48 serial int64 remainders per row.
+    if (a.eng_token_map == nullptr || a.eng_h0_out == nullptr) return;
+    for (int row = tid / 16; row < total_rows; row += 256 / 16) {
         int b = 0, j = 0, base = 0;
         if (ragged) {
             for (int k = 0; k < a.B; ++k) {
@@ -518,12 +588,12 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
             hist[1] = a.verify_ids[base + j - 2];
             hist[2] = a.verify_ids[base + j - 1];
         }
-        compute_engram_hash_row(
+        compute_engram_hash_row<true>(
             a.verify_ids[row], a.verify_pos[row], hist,
             a.eng_token_map, a.eng_multipliers, a.eng_primes, a.eng_offsets,
             a.eng_h0_out + static_cast<size_t>(row) * DSV41_AQL_ENGRAM_COLS,
             a.eng_h1_out + static_cast<size_t>(row) * DSV41_AQL_ENGRAM_COLS,
-            a.vocab_size, a.pad_token_id, a.pad_comp_id, a.image_token_id);
+            a.vocab_size, a.pad_token_id, a.pad_comp_id, a.image_token_id, tid & 15);
     }
 }
 
@@ -875,7 +945,7 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
     }
 }
 
-// 11. Tree Burst Step Advance (1 WG x 64T):
+// 11. Tree Burst Step Advance (1 WG x 256T):
 //     Reads tree_out[b * 3 * W] produced by dsv41_markov_tree_k2_kernel and populates
 //     next step's verify_ids, verify_pos, verify_loc (disjoint even-aligned scratch slots),
 //     verify_req, verify_c2_loc (packed ((par+1)<<24)|(slot>>1) for odd pos), tree_parent, tv_cand!
@@ -892,8 +962,9 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
     __shared__ int32_t s_dep[8][16];
     __shared__ float   s_prb[8][16];
     __shared__ int32_t s_psz[8];
-    __shared__ int32_t s_leaf[8];
-    __shared__ int32_t s_ngram_hit[8];
+    __shared__ int32_t s_leaf[8][2];        // top-2 deepest high-prob leaves per request
+    __shared__ int32_t s_ngram_hit[8][6];   // [b][leaf_slot * 3 + tier] where tier 0=4-gram, 1=3-gram, 2=2-gram
+    __shared__ int32_t s_anc_hit[8][2];     // [b][0]=depth-0 anchor 4-gram hit, [1]=depth-0 anchor 3-gram hit
     __shared__ int32_t s_start[8];
     __shared__ int32_t s_len[8];
     __shared__ uint64_t s_req_mask[8];
@@ -901,7 +972,11 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
     __shared__ int32_t s_map[8][16];
 
     if (tid < 8) {
-        s_psz[tid] = 0; s_leaf[tid] = -1; s_ngram_hit[tid] = -1;
+        s_psz[tid] = 0;
+        s_leaf[tid][0] = -1; s_leaf[tid][1] = -1;
+#pragma unroll
+        for (int k = 0; k < 6; ++k) s_ngram_hit[tid][k] = -1;
+        s_anc_hit[tid][0] = -1; s_anc_hit[tid][1] = -1;
         s_start[tid] = 0; s_len[tid] = 0; s_req_mask[tid] = 0ull;
     }
     __syncthreads();
@@ -914,7 +989,11 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
         const int32_t* t_dep = a.tree_out + b * (4 * pw) + 2 * pw;
         const int32_t* t_prb = a.tree_out + b * (4 * pw) + 3 * pw;
         int t_sz = 0;
-        int leaf = -1, leaf_d = 0;
+        int leaf0 = -1, leaf0_d = 0;
+        float leaf0_p = -1.0f;
+        int leaf1 = -1, leaf1_d = 0;
+        float leaf1_p = -1.0f;
+        uint16_t has_child = 0;
         for (int j = 0; j < pw; ++j) {
             const bool active = (j == 0) || (t_par[j] >= 0);
             s_tok[b][j] = (j == 0) ? static_cast<int32_t>(a.markov_anchors[b]) : (active ? t_tok[j] : 0);
@@ -923,84 +1002,222 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
             s_prb[b][j] = (j == 0) ? 1.0f : (active ? __int_as_float(t_prb[j]) : 0.0f);
             if (active) {
                 t_sz = j + 1;
-                if (j >= 1 && s_dep[b][j] > leaf_d) { leaf_d = s_dep[b][j]; leaf = j; }
+                if (j >= 1 && t_par[j] >= 0 && t_par[j] < 16) has_child |= (uint16_t)(1u << t_par[j]);
+            }
+        }
+        for (int j = 1; j < t_sz; ++j) {
+            if (s_par[b][j] < 0) continue;
+            if ((has_child & (uint16_t)(1u << j)) != 0) continue; // true leaf only
+            const int d = s_dep[b][j];
+            const float pr = s_prb[b][j];
+            if (d < 2) continue;
+            if (d > leaf0_d || (d == leaf0_d && pr > leaf0_p)) {
+                leaf1 = leaf0; leaf1_d = leaf0_d; leaf1_p = leaf0_p;
+                leaf0 = j; leaf0_d = d; leaf0_p = pr;
+            } else if (d > leaf1_d || (d == leaf1_d && pr > leaf1_p)) {
+                leaf1 = j; leaf1_d = d; leaf1_p = pr;
             }
         }
         s_psz[b] = t_sz;
-        s_leaf[b] = (leaf >= 0 && leaf_d >= 3) ? leaf : -1;
+        s_leaf[b][0] = (leaf0 >= 0 && leaf0_d >= 2) ? leaf0 : -1;
+        s_leaf[b][1] = (leaf1 >= 0 && leaf1_d >= 3 && leaf1_p >= 0.15f) ? leaf1 : -1;
     }
     __syncthreads();
 
-    // Step 2: Parallel 256-thread N-gram 3-gram suffix search across all B requests (32 lanes/req -> ~3 us!)
+    // Step 2: Parallel 256-thread hierarchical 4-gram / 3-gram / 2-gram suffix search across top-2 leaves!
+    // Reuse all request lanes for each eligible leaf, including single-leaf trees.
     if (a.ngram_ring != nullptr && a.ngram_len != nullptr && max_dep > 5) {
-        const int b = tid >> 5;   // 0..7
-        const int sub = tid & 31; // 0..31
-        if (b < a.B && s_leaf[b] >= 0) {
-            const int leaf = s_leaf[b];
-            const int p1 = s_par[b][leaf];
-            const int p2 = (p1 >= 0) ? s_par[b][p1] : -1;
-            if (p1 >= 0 && p2 >= 0) {
-                const int32_t q0 = s_tok[b][p2], q1 = s_tok[b][p1], q2 = s_tok[b][leaf];
-                const int32_t* ring = a.ngram_ring + b * DSV41_AQL_NGRAM_CAP;
-                const int32_t nlen = a.ngram_len[b];
-                const int avail = (nlen < DSV41_AQL_NGRAM_CAP) ? nlen : DSV41_AQL_NGRAM_CAP;
-                if (avail >= 4) {
-                    const int start_i = nlen - avail;
-                    int best_pos = -1;
-                    for (int pos = (nlen - 4) - sub; pos >= start_i; pos -= 32) {
-                        if (ring[pos & (DSV41_AQL_NGRAM_CAP - 1)] == q0 &&
-                            ring[(pos + 1) & (DSV41_AQL_NGRAM_CAP - 1)] == q1 &&
-                            ring[(pos + 2) & (DSV41_AQL_NGRAM_CAP - 1)] == q2) {
-                            best_pos = pos + 3;
+        const int stride = scan_lanes_per_request(a.B);
+        const int b = tid / stride;
+        const int sub = tid & (stride - 1);
+        if (b < a.B) {
+            const int32_t* ring = a.ngram_ring + b * DSV41_AQL_NGRAM_CAP;
+            const int32_t nlen = a.ngram_len[b];
+            const int avail = (nlen < DSV41_AQL_NGRAM_CAP) ? nlen : DSV41_AQL_NGRAM_CAP;
+            if (avail >= 3) {
+                const int start_i = nlen - avail;
+                for (int ls = 0; ls < 2; ++ls) {
+                    const int leaf = s_leaf[b][ls];
+                    if (leaf < 0) continue;
+                    const int p1 = s_par[b][leaf];
+                    if (p1 < 0) continue;
+                    const int p2 = s_par[b][p1];
+                    const int p3 = (p2 >= 0) ? s_par[b][p2] : -1;
+                    const int32_t t3 = s_tok[b][leaf];
+                    const int32_t t2 = s_tok[b][p1];
+                    const int32_t t1 = (p2 >= 0) ? s_tok[b][p2] : -1;
+                    const int32_t t0 = (p3 >= 0) ? s_tok[b][p3] : -1;
+                    const bool want4 = (p3 >= 0 && avail >= 5);
+                    const bool want3 = (p2 >= 0 && avail >= 4);
+                    const bool want2 = (!ragged && ls == 0 && s_dep[b][leaf] >= 4 && s_prb[b][leaf] >= 0.40f && avail >= 3);
+                    if (!want2 && !want3 && !want4) continue;
+                    int best4 = -1, best3 = -1, best2 = -1;
+                    for (int pos = (nlen - 2) - sub; pos >= start_i + 1; pos -= stride) {
+                        if (ring[pos & (DSV41_AQL_NGRAM_CAP - 1)] != t3) continue;
+                        if (ring[(pos - 1) & (DSV41_AQL_NGRAM_CAP - 1)] != t2) continue;
+                        if (want2 && best2 < 0) best2 = pos + 1;
+                        if (!want3) break;
+                        if (pos >= start_i + 2 &&
+                            ring[(pos - 2) & (DSV41_AQL_NGRAM_CAP - 1)] == t1) {
+                            if (best3 < 0) best3 = pos + 1;
+                            if (!want4) break;
+                            if (pos >= start_i + 3 &&
+                                ring[(pos - 3) & (DSV41_AQL_NGRAM_CAP - 1)] == t0) {
+                                best4 = pos + 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (best4 >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 0], best4);
+                    if (best3 >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 1], best3);
+                    if (best2 >= 0) atomicMax(&s_ngram_hit[b][ls * 3 + 2], best2);
+                }
+                // Also search depth-0 anchor 4-gram / 3-gram from the latest committed tokens in the 16K ring!
+                if (!ragged && avail >= 5) {
+                    constexpr int MASK = DSV41_AQL_NGRAM_CAP - 1;
+                    const int32_t q3 = ring[(nlen - 1) & MASK];
+                    const int32_t q2 = ring[(nlen - 2) & MASK];
+                    const int32_t q1 = ring[(nlen - 3) & MASK];
+                    const int32_t q0 = ring[(nlen - 4) & MASK];
+                    int a4 = -1, a3 = -1;
+                    for (int pos = (nlen - 3) - sub; pos >= start_i + 3; pos -= stride) {
+                        if (ring[pos & MASK] != q3) continue;
+                        if (ring[(pos - 1) & MASK] != q2) continue;
+                        if (ring[(pos - 2) & MASK] != q1) continue;
+                        if (a3 < 0) a3 = pos + 1;
+                        if (ring[(pos - 3) & MASK] == q0) {
+                            a4 = pos + 1;
                             break;
                         }
                     }
-                    if (best_pos >= 0) atomicMax(&s_ngram_hit[b], best_pos);
+                    if (a4 >= 0) atomicMax(&s_anc_hit[b][0], a4);
+                    if (a3 >= 0) atomicMax(&s_anc_hit[b][1], a3);
                 }
             }
         }
     }
     __syncthreads();
 
-    // Append verified 3-gram suffix chain into candidate pool (up to 16 nodes/req!)
-    if (tid < a.B && s_ngram_hit[tid] >= 0) {
+    // Append verified 4/3/2-gram suffix chain into candidate pool (up to 16 nodes/req, depth <= max_dep <= 15!)
+    if (tid < a.B && a.ngram_ring != nullptr && a.ngram_len != nullptr && max_dep > 5) {
         const int b = tid;
-        const int leaf = s_leaf[b];
         const int32_t* ring = a.ngram_ring + b * DSV41_AQL_NGRAM_CAP;
         const int32_t nlen = a.ngram_len[b];
-        int hit_pos = s_ngram_hit[b];
         int t_sz = s_psz[b];
         const int max_pool_b = ragged ? 16 : a.W;
-        int cur_par = leaf;
-        int cur_dep = s_dep[b][leaf];
-        float cur_pr = s_prb[b][leaf];
-        if (!ragged) {
-            // Only pop weakest tail leaves (> leaf, so NEVER ancestors of leaf!) when the verified 3-gram prob beats them!
-            int max_ext = 0;
-            float sim_pr = cur_pr;
-            int sim_dep = cur_dep;
-            int sim_hp = hit_pos;
-            int sim_sz = t_sz;
-            while (sim_dep < max_dep && sim_hp < nlen && max_ext < 6) {
-                sim_pr *= 0.85f;
-                if (sim_sz < max_pool_b) {
-                    ++sim_sz; ++max_ext; ++sim_dep; ++sim_hp;
-                } else if (t_sz - 1 > leaf && s_prb[b][t_sz - 1] < sim_pr) {
-                    --t_sz; ++max_ext; ++sim_dep; ++sim_hp;
-                } else {
-                    break;
+        for (int ls = 0; ls < 2; ++ls) {
+            const int leaf = s_leaf[b][ls];
+            if (leaf < 0 || leaf >= t_sz) continue;
+            int hit_pos = s_ngram_hit[b][ls * 3 + 0];
+            float decay = 0.92f;
+            int ext_cap = 10;
+            bool can_evict = true;
+            if (hit_pos < 0) {
+                hit_pos = s_ngram_hit[b][ls * 3 + 1];
+                decay = 0.85f;
+                ext_cap = 8;
+            }
+            if (hit_pos < 0 && ls == 0 && !ragged) {
+                // 2-gram fallback ONLY fills free slots (NEVER evicts Markov tree branches!)
+                hit_pos = s_ngram_hit[b][ls * 3 + 2];
+                decay = 0.72f;
+                ext_cap = 3;
+                can_evict = false;
+            }
+            if (hit_pos < 0 || hit_pos >= nlen) continue;
+            int cur_par = leaf;
+            int cur_dep = s_dep[b][leaf];
+            float cur_pr = s_prb[b][leaf];
+            if (!ragged && ls == 0 && can_evict) {
+                // Only pop weakest tail leaves (> leaf, so NEVER ancestors of leaf!) when verified 4/3-gram beats them!
+                int max_ext = 0;
+                float sim_pr = cur_pr;
+                int sim_dep = cur_dep;
+                int sim_hp = hit_pos;
+                int sim_sz = t_sz;
+                while (sim_dep < max_dep && sim_hp < nlen && max_ext < ext_cap) {
+                    sim_pr *= decay;
+                    if (sim_sz < max_pool_b) {
+                        ++sim_sz; ++max_ext; ++sim_dep; ++sim_hp;
+                    } else if (t_sz - 1 > leaf && s_prb[b][t_sz - 1] < sim_pr) {
+                        --t_sz; ++max_ext; ++sim_dep; ++sim_hp;
+                    } else {
+                        break;
+                    }
                 }
             }
+            int appended = 0;
+            while (t_sz < max_pool_b && cur_dep < max_dep && hit_pos < nlen && appended < ext_cap) {
+                cur_pr *= decay;
+                if (!ragged && ls > 0 && cur_pr < 0.12f) break;
+                s_tok[b][t_sz] = ring[hit_pos & (DSV41_AQL_NGRAM_CAP - 1)];
+                s_par[b][t_sz] = cur_par;
+                s_dep[b][t_sz] = ++cur_dep;
+                s_prb[b][t_sz] = cur_pr;
+                cur_par = t_sz;
+                ++t_sz;
+                ++hit_pos;
+                ++appended;
+            }
         }
-        while (t_sz < max_pool_b && cur_dep < max_dep && hit_pos < nlen) {
-            cur_pr *= 0.85f;
-            s_tok[b][t_sz] = ring[hit_pos & (DSV41_AQL_NGRAM_CAP - 1)];
-            s_par[b][t_sz] = cur_par;
-            s_dep[b][t_sz] = ++cur_dep;
-            s_prb[b][t_sz] = cur_pr;
-            cur_par = t_sz;
-            ++t_sz;
-            ++hit_pos;
+        // Depth-0 anchor 4-gram / 3-gram prompt-lookup grafting (fills free slots or replaces weak tail leaves!)
+        if (!ragged) {
+            int ahit = s_anc_hit[b][0];
+            float adecay = 0.88f;
+            float astart = 0.85f;
+            int acap = 8;
+            bool aevict = true;
+            if (ahit < 0) {
+                ahit = s_anc_hit[b][1];
+                adecay = 0.78f;
+                astart = 0.65f;
+                acap = 4;
+                aevict = true;
+            }
+            if (ahit >= 0 && ahit < nlen) {
+                // Walk existing tree from root along matching children to avoid duplicate siblings!
+                int cur = 0;
+                int hp = ahit;
+                while (hp < nlen && s_dep[b][cur] < max_dep) {
+                    const int32_t nt = ring[hp & (DSV41_AQL_NGRAM_CAP - 1)];
+                    int child = -1;
+                    for (int v = cur + 1; v < t_sz; ++v) {
+                        if (s_par[b][v] == cur && s_tok[b][v] == nt) { child = v; break; }
+                    }
+                    if (child < 0) break;
+                    cur = child;
+                    ++hp;
+                }
+                int cur_dep = s_dep[b][cur];
+                float cur_pr = (cur == 0) ? astart : fmaxf(s_prb[b][cur], 0.55f);
+                if (aevict && hp < nlen && cur_dep < max_dep) {
+                    int sim_ext = 0, sim_dep = cur_dep, sim_hp = hp, sim_sz = t_sz;
+                    float sim_pr = cur_pr;
+                    while (sim_dep < max_dep && sim_hp < nlen && sim_ext < acap) {
+                        sim_pr *= adecay;
+                        if (sim_sz < max_pool_b) {
+                            ++sim_sz; ++sim_ext; ++sim_dep; ++sim_hp;
+                        } else if (t_sz - 1 > cur && s_prb[b][t_sz - 1] < sim_pr) {
+                            --t_sz; ++sim_ext; ++sim_dep; ++sim_hp;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                int app = 0;
+                while (t_sz < max_pool_b && cur_dep < max_dep && hp < nlen && app < acap) {
+                    cur_pr *= adecay;
+                    if (cur_pr < 0.15f) break;
+                    s_tok[b][t_sz] = ring[hp & (DSV41_AQL_NGRAM_CAP - 1)];
+                    s_par[b][t_sz] = cur;
+                    s_dep[b][t_sz] = ++cur_dep;
+                    s_prb[b][t_sz] = cur_pr;
+                    cur = t_sz;
+                    ++t_sz;
+                    ++hp;
+                    ++app;
+                }
+            }
         }
         s_psz[b] = t_sz;
     }
@@ -1085,6 +1302,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_c2_loc[row] = 0;
                 a.tree_parent_out[row] = -2;
                 a.tv_cand[row] = -2LL;
+                if (a.row_base_out != nullptr) a.row_base_out[row] = row;
             }
         }
         __syncthreads();
@@ -1114,6 +1332,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_loc[row] = sl;
                 a.verify_req[row] = rslot;
                 a.tree_parent_out[row] = par;
+                if (a.row_base_out != nullptr) a.row_base_out[row] = base;
                 // Global parent batch row encoded in upper 8 bits for C2 (`raw_loc_i64 == 0` ragged tree mode!)
                 const int g_par = (par >= 0) ? (base + par) : -1;
                 a.verify_c2_loc[row] = (p & 1) ? (((g_par + 1) << 24) | sl) : 0;
@@ -1170,10 +1389,11 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
         }
     }
     if (tid == 0 && a.burst_step_idx != nullptr) {
-        a.burst_step_idx[0] = a.burst_step_idx[0] + 1;
+        const int nxt = a.burst_step_idx[0] + 1;
+        const int lim = a.burst_step_idx[1];
+        a.burst_step_idx[0] = (lim > 0 && nxt >= lim) ? 0 : nxt;
     }
 }
-
 // 12. Tree Engram Hasher (1 WG x 64T): walks exact tree parent chain for each node's 3 predecessors!
 extern "C" __global__ void __launch_bounds__(64, 1)
 dsv41_aql_tree_compute_engram_hashes_kernel(Dsv41GlueTreeComputeEngramHashesArgs a) {
@@ -1276,6 +1496,7 @@ struct CompiledAqlProgram {
 };
 
 struct Dsv41AqlCtx {
+    int num_gpus = 4;
     hsa_agent_t gpu[NGPU]{};
     hsa_queue_t* q[NGPU]{};
     hsa_signal_t sig[NGPU]{};
@@ -1286,7 +1507,6 @@ struct Dsv41AqlCtx {
     int next_prog_id = 1;
     std::unordered_map<int, std::unique_ptr<CompiledAqlProgram>> progs;
 };
-
 static Dsv41AqlCtx* g_ctx = nullptr;
 
 struct HsaGpuList {
@@ -1367,9 +1587,9 @@ static KernelDesc load_kd(hsa_executable_t exe, hsa_agent_t gpu, const char* sym
     return kd;
 }
 
-static void host_emit_aql_program(
+static uint64_t host_fill_aql_program(
     hsa_queue_t* q, hsa_signal_t comp_sig, const AqlOpDesc* ops, size_t n_ops, int n_steps) {
-    if (!ops || n_ops == 0 || n_steps <= 0) return;
+    if (!ops || n_ops == 0 || n_steps <= 0) return UINT64_MAX;
     const uint64_t total_pkts = uint64_t(n_ops) * uint64_t(n_steps);
     const uint64_t mask = uint64_t(q->size) - 1ULL;
     auto* ring = reinterpret_cast<hsa_kernel_dispatch_packet_t*>(q->base_address);
@@ -1407,11 +1627,16 @@ static void host_emit_aql_program(
             ++idx;
         }
     }
-    hsa_signal_store_screlease(q->doorbell_signal, int64_t(base + total_pkts - 1ULL));
+    return base + total_pkts - 1ULL;
 }
 
-static void free_program_device_mem(CompiledAqlProgram& p) {
-    for (int g = 0; g < NGPU; ++g) {
+static void host_emit_aql_program(
+    hsa_queue_t* q, hsa_signal_t comp_sig, const AqlOpDesc* ops, size_t n_ops, int n_steps) {
+    const uint64_t db = host_fill_aql_program(q, comp_sig, ops, n_ops, n_steps);
+    if (db != UINT64_MAX) hsa_signal_store_screlease(q->doorbell_signal, int64_t(db));
+}
+static void free_program_device_mem(CompiledAqlProgram& p, int num_gpus) {
+    for (int g = 0; g < num_gpus; ++g) {
         if (p.d_ka[g]) {
             (void)hipSetDevice(g);
             (void)hipFree(p.d_ka[g]);
@@ -1427,7 +1652,8 @@ static void free_program_device_mem(CompiledAqlProgram& p) {
 // Public C ABI
 // ============================================================================
 
-extern "C" int dsv41_aql_init(
+extern "C" int dsv41_aql_init_tp(
+    int num_gpus,
     const char* aux_fused_elf,
     const char* compress_index_elf,
     const char* fp8_block32_elf,
@@ -1437,7 +1663,8 @@ extern "C" int dsv41_aql_init(
     const char* markov_draft_elf,
     const char* self_glue_elf,
     void* pinned_guard_u32_32) {
-    if (g_ctx) return 0;
+    if (g_ctx) return (g_ctx->num_gpus == num_gpus) ? 0 : -10;
+    if (num_gpus != 4 && num_gpus != 8) return -11;
 
     hsa_status_t st = hsa_init();
     if (st != HSA_STATUS_SUCCESS) {
@@ -1446,13 +1673,14 @@ extern "C" int dsv41_aql_init(
     }
     HsaGpuList gpus;
     hsa_iterate_agents(find_gpu_cb, &gpus);
-    if (static_cast<int>(gpus.devs.size()) < NGPU) {
-        std::fprintf(stderr, "[dsv41_aql] FATAL: need %d GPUs, found %zu\n", NGPU, gpus.devs.size());
+    if (static_cast<int>(gpus.devs.size()) < num_gpus) {
+        std::fprintf(stderr, "[dsv41_aql] FATAL: need %d GPUs, found %zu\n", num_gpus, gpus.devs.size());
         return -2;
     }
 
     auto ctx = std::make_unique<Dsv41AqlCtx>();
-    for (int g = 0; g < NGPU; ++g) {
+    ctx->num_gpus = num_gpus;
+    for (int g = 0; g < num_gpus; ++g) {
         (void)hipSetDevice(g);
         ctx->gpu[g] = gpus.devs[g];
         // 16384-packet ring accommodates 8-step bursts (~1500 pkts) with huge headroom
@@ -1491,15 +1719,18 @@ extern "C" int dsv41_aql_init(
         lk(DK_AUX_EMBED_XGMI_HC,             e_aux, "_ZN15dsv41_aux_fused26dsv41_embed_xgmi_hc_kernelENS_17EmbedXgmiHcParamsE.kd");
         lk(DK_AUX_ENGRAM_GATHER_LOCAL_FP8,   e_aux, "_ZN15dsv41_aux_fused32dsv41_engram_gather_local_kernelILb0EEEvNS_22EngramGatherXgmiParamsE.kd");
         lk(DK_AUX_ENGRAM_GATHER_LOCAL_FP4,   e_aux, "_ZN15dsv41_aux_fused32dsv41_engram_gather_local_kernelILb1EEEvNS_22EngramGatherXgmiParamsE.kd");
-        lk(DK_AUX_ENGRAM_GATHER_XGMI_FP8,    e_aux, "_ZN15dsv41_aux_fused31dsv41_engram_gather_xgmi_kernelILb0EEEvNS_22EngramGatherXgmiParamsE.kd", 136);
-        lk(DK_AUX_ENGRAM_GATHER_XGMI_FP4,    e_aux, "_ZN15dsv41_aux_fused31dsv41_engram_gather_xgmi_kernelILb1EEEvNS_22EngramGatherXgmiParamsE.kd", 136);
+        const int32_t engram_xgmi_cov5 = (num_gpus == 8) ? 168 : 136;
+        lk(DK_AUX_ENGRAM_GATHER_XGMI_FP8,    e_aux, "_ZN15dsv41_aux_fused31dsv41_engram_gather_xgmi_kernelILb0EEEvNS_22EngramGatherXgmiParamsE.kd", engram_xgmi_cov5);
+        lk(DK_AUX_ENGRAM_GATHER_XGMI_FP4,    e_aux, "_ZN15dsv41_aux_fused31dsv41_engram_gather_xgmi_kernelILb1EEEvNS_22EngramGatherXgmiParamsE.kd", engram_xgmi_cov5);
         lk(DK_AUX_ENGRAM_GATE_XGMI,          e_aux, "_ZN15dsv41_aux_fused29dsv41_engram_gate_xgmi_kernelENS_20EngramGateXgmiParamsE.kd");
         lk(DK_AUX_MHC_COMBINE_RMSNORM,       e_aux, "_ZN15dsv41_aux_fused32dsv41_mhc_combine_rmsnorm_kernelENS_23MhcCombineRmsnormParamsE.kd");
         lk(DK_AUX_DSPARK_COMMIT_KV_M1,       e_aux, "_ZN15dsv41_aux_fused36dsv41_dspark_commit_kv_3stage_kernelILi1EEEvNS_26DsparkCommitKv3StageParamsE.kd");
         lk(DK_AUX_DSPARK_COMMIT_KV_M2,       e_aux, "_ZN15dsv41_aux_fused36dsv41_dspark_commit_kv_3stage_kernelILi2EEEvNS_26DsparkCommitKv3StageParamsE.kd");
         lk(DK_AUX_DSPARK_COMMIT_KV_M3,       e_aux, "_ZN15dsv41_aux_fused36dsv41_dspark_commit_kv_3stage_kernelILi3EEEvNS_26DsparkCommitKv3StageParamsE.kd");
-        lk(DK_AUX_DSPARK_SHARDED_ACCEPT_F32, e_aux, "_ZN15dsv41_aux_fused39dsv41_dspark_sharded_accept_xgmi_kernelILb1EEEvNS_29DsparkShardedAcceptXgmiParamsE.kd", 392);
-        lk(DK_AUX_DSPARK_SHARDED_ACCEPT_BF16,e_aux, "_ZN15dsv41_aux_fused39dsv41_dspark_sharded_accept_xgmi_kernelILb0EEEvNS_29DsparkShardedAcceptXgmiParamsE.kd", 392);
+        // TP8 DsparkShardedAcceptXgmiParams has 8 peer IPC ptrs (424 bytes) vs TP4 4 peer IPC ptrs (392 bytes).
+        const int32_t sharded_accept_cov5 = (num_gpus == 8) ? 424 : 392;
+        lk(DK_AUX_DSPARK_SHARDED_ACCEPT_F32, e_aux, "_ZN15dsv41_aux_fused39dsv41_dspark_sharded_accept_xgmi_kernelILb1EEEvNS_29DsparkShardedAcceptXgmiParamsE.kd", sharded_accept_cov5);
+        lk(DK_AUX_DSPARK_SHARDED_ACCEPT_BF16,e_aux, "_ZN15dsv41_aux_fused39dsv41_dspark_sharded_accept_xgmi_kernelILb0EEEvNS_29DsparkShardedAcceptXgmiParamsE.kd", sharded_accept_cov5);
 
         // 2. dsv41_compress_index.elf
         lk(DK_C1_COMPRESS_M1,        e_cmp, "_ZN20dsv41_compress_index26c1_compress_1launch_kernelILi1EEEvNS_13C1FusedParamsE.kd");
@@ -1508,19 +1739,23 @@ extern "C" int dsv41_aql_init(
         lk(DK_C2_COMPRESS_M1,        e_cmp, "_ZN20dsv41_compress_index26c2_compress_1launch_kernelILi1EEEvNS_13C2FusedParamsE.kd");
         lk(DK_C2_COMPRESS_M2,        e_cmp, "_ZN20dsv41_compress_index26c2_compress_1launch_kernelILi2EEEvNS_13C2FusedParamsE.kd");
         lk(DK_C2_COMPRESS_M3,        e_cmp, "_ZN20dsv41_compress_index26c2_compress_1launch_kernelILi3EEEvNS_13C2FusedParamsE.kd");
-        lk(DK_RAD_1LAUNCH_M1,        e_cmp, "_ZN10rad_idx_v322rad_idx_1launch_kernelILi1EEEvNS_19RadIdx1LaunchParamsE.kd");
+        lk(DK_RAD_1LAUNCH_M1,        e_cmp, "_ZN10rad_idx_v322rad_idx_1launch_kernelILi1EEEvNS_19RadIdx1LaunchParamsE.kd", 224);
         lk(DK_RAD_WQB_QW_M1,         e_cmp, "_ZN10rad_idx_v321rad_idx_wqb_qw_kernelILi1EEEvNS_17RadIdxWqbQwParamsE.kd");
         lk(DK_RAD_WQB_QW_M2,         e_cmp, "_ZN10rad_idx_v321rad_idx_wqb_qw_kernelILi2EEEvNS_17RadIdxWqbQwParamsE.kd");
         lk(DK_RAD_WQB_QW_M3,         e_cmp, "_ZN10rad_idx_v321rad_idx_wqb_qw_kernelILi3EEEvNS_17RadIdxWqbQwParamsE.kd");
-        lk(DK_RAD_LOGITS_FULL_G1,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi1EEEvNS_18RadIdxLogitsParamsE.kd");
-        lk(DK_RAD_LOGITS_FULL_G2,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi2EEEvNS_18RadIdxLogitsParamsE.kd");
-        lk(DK_RAD_LOGITS_FULL_G3,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi3EEEvNS_18RadIdxLogitsParamsE.kd");
-        lk(DK_RAD_LOGITS_FULL_G6,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi6EEEvNS_18RadIdxLogitsParamsE.kd");
-        lk(DK_RAD_LOGITS_CAND_G1,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb1ELi1EEEvNS_18RadIdxLogitsParamsE.kd");
+        lk(DK_RAD_LOGITS_FULL_G1,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi1EEEvNS_18RadIdxLogitsParamsE.kd", 168);
+        lk(DK_RAD_LOGITS_FULL_G2,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi2EEEvNS_18RadIdxLogitsParamsE.kd", 168);
+        lk(DK_RAD_LOGITS_FULL_G3,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi3EEEvNS_18RadIdxLogitsParamsE.kd", 168);
+        lk(DK_RAD_LOGITS_FULL_G6,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi6EEEvNS_18RadIdxLogitsParamsE.kd", 168);
+        lk(DK_RAD_LOGITS_FULL_G12,   e_cmp, "rad_fp4_index_logits_v3_full_g12_kernel.kd", 168);
+        if (!kt[DK_RAD_LOGITS_FULL_G12].obj)
+            lk(DK_RAD_LOGITS_FULL_G12, e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi12EEEvNS_18RadIdxLogitsParamsE.kd", 168);
+        lk(DK_RAD_LOGITS_FULL_G16,   e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb0ELi16EEEvNS_18RadIdxLogitsParamsE.kd", 168);
+        lk(DK_RAD_LOGITS_CAND_G1,    e_cmp, "_ZN10rad_idx_v330rad_fp4_index_logits_v3_kernelILb1ELi1EEEvNS_18RadIdxLogitsParamsE.kd", 168);
         lk(DK_RAD_TOPK_FULL_S1,      e_cmp, "_ZN10rad_idx_v327rad_parallel_topk_v3_kernelILb0ELb0EEEvNS_23RadParallelTopKV3ParamsE.kd");
         lk(DK_RAD_TOPK_CAND_S1,      e_cmp, "_ZN10rad_idx_v327rad_parallel_topk_v3_kernelILb1ELb0EEEvNS_23RadParallelTopKV3ParamsE.kd");
-        lk(DK_RAD_TOPK_FULL_SM,      e_cmp, "_ZN10rad_idx_v327rad_parallel_topk_v3_kernelILb0ELb1EEEvNS_23RadParallelTopKV3ParamsE.kd", 160);
-        lk(DK_RAD_TOPK_CAND_SM,      e_cmp, "_ZN10rad_idx_v327rad_parallel_topk_v3_kernelILb1ELb1EEEvNS_23RadParallelTopKV3ParamsE.kd", 160);
+        lk(DK_RAD_TOPK_FULL_SM,      e_cmp, "_ZN10rad_idx_v327rad_parallel_topk_v3_kernelILb0ELb1EEEvNS_23RadParallelTopKV3ParamsE.kd", 192);
+        lk(DK_RAD_TOPK_CAND_SM,      e_cmp, "_ZN10rad_idx_v327rad_parallel_topk_v3_kernelILb1ELb1EEEvNS_23RadParallelTopKV3ParamsE.kd", 192);
 
         // 3. dsv41_fp8_block32.elf
         lk(DK_FP8_ATTN_FRONT_1280_M1, e_fp8, "_ZN13dsv41_fp8_b3239dsv41_fp8_b32_attn_front_1launch_kernelILi1ELi1280ELi5ELi8ELi5ELb1EEEvNS_20AttnFrontFusedParamsE.kd");
@@ -1573,6 +1808,7 @@ extern "C" int dsv41_aql_init(
         lk(DK_SA_SWA128_4S_P2,     e_sa, "_ZN17dsv41_sparse_attn39dsv41_sparse_attn_swa128_4s_pipe_kernelILi2EEEvNS_6ParamsE.kd");
         lk(DK_SA_SWA128_4S_P3,     e_sa, "_ZN17dsv41_sparse_attn39dsv41_sparse_attn_swa128_4s_pipe_kernelILi3EEEvNS_6ParamsE.kd");
         lk(DK_SA_ASYM_DUAL_B32_S4, e_sa, "_ZN17dsv41_sparse_attn34dsv41_sparse_attn_asym_dual_kernelILb0ELi4EEEvNS_6ParamsE.kd");
+        lk(DK_SA_B1_TREE,          e_sa, "dsv41_sparse_attn_b1_tree_kernel.kd");
         lk(DK_SA_ASYM_DUAL_B16_S8, e_sa, "_ZN17dsv41_sparse_attn34dsv41_sparse_attn_asym_dual_kernelILb1ELi8EEEvNS_6ParamsE.kd");
         lk(DK_SA_ASYM_DUAL_B32_S8, e_sa, "_ZN17dsv41_sparse_attn34dsv41_sparse_attn_asym_dual_kernelILb0ELi8EEEvNS_6ParamsE.kd");
         lk(DK_SA_SWA_1TILE_S8,     e_sa, "_ZN17dsv41_sparse_attn34dsv41_sparse_attn_swa_1tile_kernelILi8EEEvNS_6ParamsE.kd");
@@ -1588,8 +1824,8 @@ extern "C" int dsv41_aql_init(
         lk(DK_SA_STAGE2,           e_sa, "_ZN17dsv41_sparse_attn31dsv41_sparse_attn_stage2_kernelENS_6ParamsE.kd");
 
         // 6. dsv41_tv_w8a16.elf
-        lk(DK_TV_FUSED_M8_NONORM,  e_tv, "_ZN14dsv41_tv_w8a1627dsv41_tv_w8a16_fused_kernelILi8ELi1ELb0ELi4EEEvNS_6ParamsE.kd", 232);
-        lk(DK_TV_FUSED_M16_NONORM, e_tv, "_ZN14dsv41_tv_w8a1627dsv41_tv_w8a16_fused_kernelILi16ELi1ELb0ELi4EEEvNS_6ParamsE.kd", 232);
+        lk(DK_TV_FUSED_M8_NONORM,  e_tv, "_ZN14dsv41_tv_w8a1627dsv41_tv_w8a16_fused_kernelILi8ELi1ELb0ELi4EEEvNS_6ParamsE.kd", 256);
+        lk(DK_TV_FUSED_M16_NONORM, e_tv, "_ZN14dsv41_tv_w8a1627dsv41_tv_w8a16_fused_kernelILi16ELi1ELb0ELi4EEEvNS_6ParamsE.kd", 256);
         lk(DK_TV_S1_M24_NONORM,    e_tv, "_ZN14dsv41_tv_w8a1629dsv41_tv_w8a16_s1_prod_kernelILi24ELi2ELb0ELi2EEEvNS_6ParamsE.kd");
         lk(DK_TV_S1_M32_NONORM,    e_tv, "_ZN14dsv41_tv_w8a1629dsv41_tv_w8a16_s1_prod_kernelILi32ELi2ELb0ELi2EEEvNS_6ParamsE.kd");
         lk(DK_TV_S1_M48_NONORM,    e_tv, "_ZN14dsv41_tv_w8a1629dsv41_tv_w8a16_s1_prod_kernelILi48ELi3ELb0ELi2EEEvNS_6ParamsE.kd");
@@ -1602,21 +1838,22 @@ extern "C" int dsv41_aql_init(
         lk(DK_DRAFT_LMH_W8A8_N3,   e_tv, "_ZN14dsv41_tv_w8a1632dsv41_draft_lmh_w8a8_bf16_kernelILi3EEEvNS_18DraftLmhW8A8ParamsE.kd");
 
         // 7. dsv41_markov_draft.elf
-        lk(DK_MARKOV_BF16_GREEDY_NOSTORE_S1, e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb0ELb1EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_GREEDY_STORE_S1,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb1ELb1EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_SAMP_NOSTORE_S1,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb0ELb1EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_SAMP_STORE_S1,     e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb1ELb1EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_GREEDY_NOSTORE_SM, e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb0ELb0EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_GREEDY_STORE_SM,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb1ELb0EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_SAMP_NOSTORE_SM,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb0ELb0EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_BF16_SAMP_STORE_SM,     e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb1ELb0EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K2_W6,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi6EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K2_W8,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi8EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K2_W12,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi12EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K2_W16,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi16EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K4_W8,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi8EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K4_W12,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi12EEEvNS_17MarkovDraftParamsE.kd", 184);
-        lk(DK_MARKOV_TREE_K4_W16,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi16EEEvNS_17MarkovDraftParamsE.kd", 184);
+        const int32_t mkv_cov5 = (num_gpus == 8) ? 216 : 184;
+        lk(DK_MARKOV_BF16_GREEDY_NOSTORE_S1, e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb0ELb1EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_GREEDY_STORE_S1,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb1ELb1EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_SAMP_NOSTORE_S1,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb0ELb1EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_SAMP_STORE_S1,     e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb1ELb1EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_GREEDY_NOSTORE_SM, e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb0ELb0EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_GREEDY_STORE_SM,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb0ELb1ELb0EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_SAMP_NOSTORE_SM,   e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb0ELb0EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_BF16_SAMP_STORE_SM,     e_mkv, "_ZN18dsv41_markov_draft25dsv41_markov_draft_kernelILb0ELb1ELb1ELb0EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K2_W6,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi6EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K2_W8,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi8EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K2_W12,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi12EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K2_W16,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k2_kernelILi16EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K4_W8,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi8EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K4_W12,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi12EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K4_W16,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi16EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
 
         // 8. dsv41_aql_switch.elf (GPU glue)
         lk(DK_GLUE_BUILD_SWA_IDX,              e_glue, "dsv41_aql_build_swa_idx_kernel.kd", 56);
@@ -1631,7 +1868,11 @@ extern "C" int dsv41_aql_init(
         lk(DK_GLUE_TREE_VERIFY_BRIDGE_AND_COMPACT, e_glue, "dsv41_aql_tree_verify_bridge_and_compact_kernel.kd");
         lk(DK_GLUE_TREE_BURST_ADVANCE,         e_glue, "dsv41_aql_tree_burst_advance_kernel.kd");
         lk(DK_GLUE_TREE_COMPUTE_ENGRAM_HASHES, e_glue, "dsv41_aql_tree_compute_engram_hashes_kernel.kd");
+        lk(DK_GLUE_XGMI_ALLGATHER_RAD_TP8, e_glue, "dsv41_aql_xgmi_allgather_rad_tp8_kernel.kd");
         for (int k = 0; k < DK_KERNEL_COUNT; ++k) {
+            // Older compression modules may lack these two optional variants.
+            // prog_add_op rejects an actual dispatch of an unresolved symbol.
+            if (k == DK_RAD_LOGITS_FULL_G12 || k == DK_RAD_LOGITS_FULL_G16) continue;
             if (kt[k].obj == 0) {
                 std::fprintf(stderr, "[dsv41_aql] FATAL: kernel %d failed to resolve on GPU %d\n", k, g);
                 return -6;
@@ -1643,16 +1884,32 @@ extern "C" int dsv41_aql_init(
     return 0;
 }
 
+extern "C" int dsv41_aql_init(
+    const char* aux_fused_elf,
+    const char* compress_index_elf,
+    const char* fp8_block32_elf,
+    const char* mxfp4_moe_elf,
+    const char* sparse_attn_elf,
+    const char* tv_w8a16_elf,
+    const char* markov_draft_elf,
+    const char* self_glue_elf,
+    void* pinned_guard_u32_32) {
+    return dsv41_aql_init_tp(
+        4, aux_fused_elf, compress_index_elf, fp8_block32_elf, mxfp4_moe_elf,
+        sparse_attn_elf, tv_w8a16_elf, markov_draft_elf, self_glue_elf, pinned_guard_u32_32);
+}
+
 extern "C" void dsv41_aql_shutdown() {
     if (!g_ctx) return;
+    const int n_gpu = g_ctx->num_gpus;
     {
         std::lock_guard<std::mutex> lk(g_ctx->prog_mu);
         for (auto& [_, prog] : g_ctx->progs) {
-            if (prog) free_program_device_mem(*prog);
+            if (prog) free_program_device_mem(*prog, n_gpu);
         }
         g_ctx->progs.clear();
     }
-    for (int g = 0; g < NGPU; ++g) {
+    for (int g = 0; g < n_gpu; ++g) {
         for (auto e : g_ctx->exes[g]) {
             if (e.handle) (void)hsa_executable_destroy(e);
         }
@@ -1668,6 +1925,10 @@ extern "C" int dsv41_aql_is_initialized() {
     return g_ctx != nullptr ? 1 : 0;
 }
 
+extern "C" int dsv41_aql_num_gpus() {
+    return g_ctx ? g_ctx->num_gpus : 0;
+}
+
 extern "C" int dsv41_aql_prog_create() {
     if (!g_ctx) return -1;
     std::lock_guard<std::mutex> lk(g_ctx->prog_mu);
@@ -1681,7 +1942,7 @@ extern "C" void dsv41_aql_prog_destroy(int prog_id) {
     std::lock_guard<std::mutex> lk(g_ctx->prog_mu);
     auto it = g_ctx->progs.find(prog_id);
     if (it != g_ctx->progs.end()) {
-        if (it->second) free_program_device_mem(*it->second);
+        if (it->second) free_program_device_mem(*it->second, g_ctx->num_gpus);
         g_ctx->progs.erase(it);
     }
 }
@@ -1691,7 +1952,7 @@ extern "C" int dsv41_aql_prog_add_op(
     const void* karg_data, int karg_bytes,
     uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wg_x,
     int barrier, int acq_scope, int rel_scope) {
-    if (!g_ctx || g < 0 || g >= NGPU || kid < 0 || kid >= DK_KERNEL_COUNT) return -1;
+    if (!g_ctx || g < 0 || g >= g_ctx->num_gpus || kid < 0 || kid >= DK_KERNEL_COUNT) return -1;
     if (karg_bytes < 0 || karg_bytes > static_cast<int>(sizeof(Dsv41KernArgSlot))) return -2;
 
     std::lock_guard<std::mutex> lk(g_ctx->prog_mu);
@@ -1750,13 +2011,14 @@ extern "C" int dsv41_aql_prog_finalize(int prog_id) {
     auto& prog = *it->second;
     if (prog.finalized) return 0;
 
-    for (int g = 0; g < NGPU; ++g) {
+    const int n_gpu = g_ctx->num_gpus;
+    for (int g = 0; g < n_gpu; ++g) {
         const size_t n = prog.staged_ka[g].size();
         if (n == 0) continue;
         (void)hipSetDevice(g);
         hipError_t e = hipMalloc(&prog.d_ka[g], n * sizeof(Dsv41KernArgSlot));
         if (e != hipSuccess) {
-            free_program_device_mem(prog);
+            free_program_device_mem(prog, n_gpu);
             return -3;
         }
         prog.ka_cap[g] = n;
@@ -1764,7 +2026,7 @@ extern "C" int dsv41_aql_prog_finalize(int prog_id) {
         e = hipMemcpy(prog.d_ka[g], prog.staged_ka[g].data(),
                       n * sizeof(Dsv41KernArgSlot), hipMemcpyHostToDevice);
         if (e != hipSuccess) {
-            free_program_device_mem(prog);
+            free_program_device_mem(prog, n_gpu);
             return -4;
         }
         for (auto& op : prog.h_ops[g]) {
@@ -1796,10 +2058,10 @@ extern "C" int dsv41_aql_prog_launch_async(int prog_id, int n_steps) {
         for (int s = 0; s < n_steps; ++s) {
             for (size_t i = 0; i < n_ops; ++i) {
                 auto ts0 = std::chrono::steady_clock::now();
-                for (int g = 0; g < NGPU; ++g) {
+                for (int g = 0; g < g_ctx->num_gpus; ++g) {
                     host_emit_aql_program(g_ctx->q[g], g_ctx->sig[g], &prog->h_ops[g][i], 1, 1);
                 }
-                for (int g = 0; g < NGPU; ++g) {
+                for (int g = 0; g < g_ctx->num_gpus; ++g) {
                     hsa_signal_wait_scacquire(g_ctx->sig[g], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
                 }
                 if (s == 0) {
@@ -1820,17 +2082,23 @@ extern "C" int dsv41_aql_prog_launch_async(int prog_id, int n_steps) {
         }
         return 0;
     }
-    // Emit all 4 GPUs' AQL packets back-to-back (~3 us total!) so all ranks enter xGMI simultaneously.
-    for (int g = 0; g < NGPU; ++g) {
-        host_emit_aql_program(g_ctx->q[g], g_ctx->sig[g],
-                              prog->h_ops[g].data(), prog->h_ops[g].size(), n_steps);
+    // Fill all GPUs' AQL rings first, then ring all doorbells back-to-back (<0.5 us) for zero start skew!
+    uint64_t doorbells[NGPU]{};
+    for (int g = 0; g < g_ctx->num_gpus; ++g) {
+        doorbells[g] = host_fill_aql_program(g_ctx->q[g], g_ctx->sig[g],
+                                             prog->h_ops[g].data(), prog->h_ops[g].size(), n_steps);
+    }
+    for (int g = 0; g < g_ctx->num_gpus; ++g) {
+        if (doorbells[g] != UINT64_MAX) {
+            hsa_signal_store_screlease(g_ctx->q[g]->doorbell_signal, int64_t(doorbells[g]));
+        }
     }
     return 0;
 }
 
 extern "C" int dsv41_aql_wait() {
     if (!g_ctx) return -1;
-    for (int g = 0; g < NGPU; ++g) {
+    for (int g = 0; g < g_ctx->num_gpus; ++g) {
         hsa_signal_wait_scacquire(g_ctx->sig[g], HSA_SIGNAL_CONDITION_EQ, 0,
                                   UINT64_MAX, HSA_WAIT_STATE_ACTIVE);
     }

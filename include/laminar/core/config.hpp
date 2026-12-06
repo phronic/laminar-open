@@ -22,6 +22,7 @@ struct LaminarConfig {
     std::string reasoning_parser;         // Empty = model package default; "none" = disabled; else registered parser name
     std::string tool_call_parser;         // Empty = model package default; "none" = disabled; else registered parser name
     int tp_size = 4;
+    int dp_size = 1;
     std::string arch = "gfx942";
     int max_seq_len = 131072;
     int max_num_seqs = 64;
@@ -51,6 +52,9 @@ struct LaminarConfig {
     int piggyback_max_tokens = 1024;      // Max total prefill tokens piggybacked onto a single batched decode step
     int piggyback_max_decode_seqs = 32;   // Max active decode seqs eligible for piggybacking
     int spec_burst_steps = 4;
+    float spec_accept_margin = 0.0f;      // Logit margin for tree-aware near-tie spec verify (0 = bit-exact greedy)
+    int moe_active_topk = 0;              // 0 = full model topk; 1..5 = keep top-N routed experts (renormalized)
+    int moe_prune_threshold = 100;        // 1..99 = keep tail experts >= pct% of top-1 router score; 100 = hard cap at moe_active_topk
     bool enable_speculative = true;       // Enable model package's native speculative decoder (if present)
     bool adaptive_spec = true;            // Dynamically adapt speculative block size K(B)
     int spec_block_size = 0;              // 0 = auto adaptive, or explicit fixed verify width W
@@ -64,7 +68,7 @@ struct LaminarConfig {
     bool lam_write_on_miss = true;        // Automatically save `.lam` files on cache miss when lam_cache_dir is set
     std::string host = "0.0.0.0";
     int port = 8080;
-    int http_threads = 64;                // Bounded HTTP connection worker pool size (default 64)
+    int http_threads = 16;                // Multi-threaded epoll async reactor count (default 16; multiplexes thousands of conns)
     int max_waiting_requests = 1024;      // Queue backpressure limit (0 = unlimited; excess -> HTTP 503 + Retry-After)
     int default_request_timeout_ms = 0;   // Default per-request deadline in ms (0 = unlimited)
     std::string api_key;

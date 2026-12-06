@@ -29,16 +29,17 @@ DSV41_HIPFLAGS := -O3 -shared -fPIC -std=c++17 --offload-arch=$(ARCH) \
 
 DSV41_ATTN_KERNELS := aux_fused compress_index markov_draft sparse_attn tv_w8a16
 DSV41_MOE_KERNELS  := fp8_block32 mxfp4_moe
-DSV41_TP8_KERNELS  := aux_fused markov_draft tv_w8a16 fp8_block32
+DSV41_TP8_KERNELS  := aux_fused markov_draft tv_w8a16 fp8_block32 sparse_attn mxfp4_moe
 DSV41_AQL_ELFS     := aux_fused compress_index fp8_block32 mxfp4_moe sparse_attn tv_w8a16 markov_draft aql_switch
+DSV41_AQL_TP8_ELFS := aux_fused fp8_block32 mxfp4_moe sparse_attn tv_w8a16 markov_draft
 
 DSV41_KERNEL_SOS := \
     $(patsubst %,$(DSV41_KOUT)/libdsv41_%.so,$(DSV41_ATTN_KERNELS) $(DSV41_MOE_KERNELS)) \
     $(patsubst %,$(DSV41_KOUT)/libdsv41_%_tp8.so,$(DSV41_TP8_KERNELS)) \
     $(DSV41_KOUT)/libdsv41_aql_switch.so
 DSV41_KERNEL_ELFS := \
-    $(patsubst %,$(DSV41_KOUT)/dsv41_%.elf,$(DSV41_AQL_ELFS))
-
+    $(patsubst %,$(DSV41_KOUT)/dsv41_%.elf,$(DSV41_AQL_ELFS)) \
+    $(patsubst %,$(DSV41_KOUT)/dsv41_%_tp8.elf,$(DSV41_AQL_TP8_ELFS))
 DSV41_HDR_DEPS := \
     $(DSV41_KSRC)/attention/megakernel_model_spec.cuh \
     $(DSV41_KSRC)/attention/megakernel_model_spec_tp4.cuh \
@@ -101,6 +102,12 @@ $(DSV41_KOUT)/libdsv41_tv_w8a16_tp8.so: $(DSV41_KSRC)/attention/dsv41_tv_w8a16.h
 	$(HIPCC) $(DSV41_HIPFLAGS) -DFURNACE_TILE_TP=8 -I$(DSV41_KSRC)/attention $< -o $@
 
 $(DSV41_KOUT)/libdsv41_fp8_block32_tp8.so: $(DSV41_KSRC)/moe/dsv41_fp8_block32.hip $(DSV41_HDR_DEPS) | $(DSV41_KOUT)
+	$(HIPCC) $(DSV41_HIPFLAGS) -DFURNACE_TILE_TP=8 -I$(DSV41_KSRC)/attention $< -o $@
+
+$(DSV41_KOUT)/libdsv41_sparse_attn_tp8.so: $(DSV41_KSRC)/attention/dsv41_sparse_attn.hip $(DSV41_HDR_DEPS) | $(DSV41_KOUT)
+	$(HIPCC) $(DSV41_HIPFLAGS) -DFURNACE_TILE_TP=8 -I$(DSV41_KSRC)/attention $< -o $@
+
+$(DSV41_KOUT)/libdsv41_mxfp4_moe_tp8.so: $(DSV41_KSRC)/moe/dsv41_mxfp4_moe.hip $(DSV41_HDR_DEPS) | $(DSV41_KOUT)
 	$(HIPCC) $(DSV41_HIPFLAGS) -DFURNACE_TILE_TP=8 -I$(DSV41_KSRC)/attention $< -o $@
 
 # Zero-Graph 4-GPU HSA/AQL packet engine & GPU-resident glue kernels

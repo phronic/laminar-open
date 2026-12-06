@@ -19,6 +19,8 @@
 #include "megakernel_model_spec.cuh"
 #include "megakernel_tile_tp.cuh"
 #include "megakernel_tile_guard.cuh"
+#define LAMINAR_DSV41_MHC_DEVICE
+#include "../../../../include/laminar/models/deepseek_v41/dsv41_gpu_ops.hpp"
 
 namespace mimo_prefill_ar {
 
@@ -77,13 +79,17 @@ struct Params {
   int fused_op;              // 0 = plain AR, 1 = AR + add_residual, 2 = AR + add_residual + rmsnorm,
                              // 3 = AR + (opt resid) + rmsnorm + per-row FP8 (opt BF16 out if out!=null),
                              // 4 = AR + add_residual + rmsnorm + BF16 out + blk128 FP8-eo (out_fp8=xq_eo, out_fp8_s=xs_eo)
-  int in_is_f16_x4;          // 1 = input `x` is FP16 scaled by 0.25 (from V17 atomic_mode=4 acc_f16): decode *4.0f & zero in-place!
+  int in_is_f16_x4;          // 0: BF16; 1: consume and clear quarter-scaled FP16; 2 (DSV41 mHC): read-only FP32.
   void* out_fp8;             // fused_op==3: uint8_t[M, H] per-row FP8; fused_op==4: uint32_t[M, H/128, 32] blk128 FP8-eo
   float* out_fp8_s;          // fused_op==3: float[M] per-row scales;   fused_op==4: float[M, H/128] blk128 scales
   int routing_mode;          // 0 = uniform; 1 = AID-first RS; 2 = experimental link-local RS + staged AG
   int xcc_peer_map[8];       // Physical XCC -> remote peer rank (-1 = local AID)
 };
 static_assert(sizeof(Params) == (TP == 4 ? 176 : 208), "PrefillArParams size mismatch");
+
+using MhcParams = laminar::dsv41::ops::Dsv41PrefillArMhcParams<Params>;
+static_assert(sizeof(MhcParams) == sizeof(Params) + 72);
+namespace mhc = laminar::dsv41::ops::mhc_device;
 
 __device__ __forceinline__ int rs_cursor_base(unsigned ep) { return 16 + (ep & 1u) * TP; }
 __device__ __forceinline__ int ag_cursor_base(unsigned ep) { return rs_cursor_base(ep) + 2 * TP; }
@@ -188,9 +194,13 @@ __device__ __forceinline__ unsigned atomic_inc_llc(unsigned* ptr) {
   return old;
 }
 
-__device__ __attribute__((noinline, cold)) void trip(const Params& p, unsigned line) {
+__device__ __forceinline__ void record_trip(const Params& p, unsigned line) {
   atomicAdd(p.ctl + 63, 1u);
   tile_guard::trip(tile_guard::XGPU, line);
+}
+
+__device__ __attribute__((noinline, cold)) void trip(const Params& p, unsigned line) {
+  record_trip(p, line);
 }
 
 // Partition total_blks cleanly across TP ranks (supports non-multiple-of-TP block counts!).
@@ -411,7 +421,19 @@ __device__ __forceinline__ void load_bf16_16(const uint16_t* base, size_t elem_o
   }
 }
 
+template<bool MHC = false>
 __device__ __forceinline__ void load_input_16(const uint16_t* base, size_t elem_off, float v[16], int is_f16_x4) {
+  if constexpr (MHC) {
+    if (is_f16_x4 == 2) {
+      const auto* x = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + elem_off);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float4 q = x[i];
+        v[4*i] = q.x; v[4*i+1] = q.y; v[4*i+2] = q.z; v[4*i+3] = q.w;
+      }
+      return;
+    }
+  }
   const v4i p0 = *reinterpret_cast<const v4i*>(base + elem_off);
   const v4i p1 = *reinterpret_cast<const v4i*>(base + elem_off + 8);
   if (is_f16_x4) {
@@ -450,6 +472,9 @@ __device__ __forceinline__ void store_bf16_16(uint16_t* base, size_t elem_off, c
   *reinterpret_cast<v4i*>(base + elem_off + 8) = p1;
 }
 
+// The monolithic TP8 mHC fallback would otherwise reserve an 80-byte
+// private call frame even when the timeout is never taken.
+template<bool INLINE_GUARD = false>
 __device__ __forceinline__ void poll_peer_flag(
     const Params& p,
     __amdgpu_buffer_rsrc_t r_flg,
@@ -459,7 +484,8 @@ __device__ __forceinline__ void poll_peer_flag(
   unsigned f = (unsigned)BLD1(r_flg, flg_off, A_SYS);
   for (int spin = 0; f != ep; spin++) {
     if (spin > (1 << 23)) {
-      trip(p, line);
+      if constexpr (INLINE_GUARD) record_trip(p, line);
+      else trip(p, line);
       break;
     }
     asm volatile("" ::: "memory");
@@ -664,10 +690,14 @@ __device__ __forceinline__ void store_add_resid_16(
 // (e.g. a CU mask), another link may steal; never wait for an absent XCC.
 // The claim is uniformly broadcast before any wave enters a tile barrier.
 __device__ __forceinline__ int claim(const Params& p, unsigned* cursor, int peer,
-                                     bool preferred, volatile int& shared_tile) {
+                                     bool preferred, volatile int& shared_tile, int cap = 0) {
   if (threadIdx.x == 0) {
-    shared_tile = (!preferred && BLD1(rsrc(p.ctl), (4 + peer) * 4, A_SC1))
-                      ? MAX_TILES : (int)atomic_inc_llc(cursor);
+    // A small row-aligned slice has tens of claims and hundreds of workers.
+    // Once a monotone cursor reaches its cap, a coherent load can decline
+    // work without another contended atomic. A stale *low* read is harmless.
+    const bool exhausted = cap && int(BLD1(rsrc(cursor), 0, A_SC1)) >= cap;
+    shared_tile = exhausted || (!preferred && BLD1(rsrc(p.ctl), (4 + peer) * 4, A_SC1))
+                    ? MAX_TILES : (int)atomic_inc_llc(cursor);
   }
   bar();
   return __builtin_amdgcn_readfirstlane(shared_tile);
@@ -675,7 +705,7 @@ __device__ __forceinline__ int claim(const Params& p, unsigned* cursor, int peer
 
 // Issue both rows' reads before packing/forwarding either. Only a tail
 // shorter than two WG strips uses N=1. All stores are retired at tile release.
-template <int MODE, bool AG, int N>
+template <int MODE, bool AG, int N, bool MHC>
 __device__ __forceinline__ void push_strips(const Params& p,
     __amdgpu_buffer_rsrc_t local, __amdgpu_buffer_rsrc_t dst,
     int start_blk, int lb, int lane8) {
@@ -701,14 +731,14 @@ __device__ __forceinline__ void push_strips(const Params& p,
 #pragma unroll
     for (int i = 0; i < N; ++i) {
       const size_t elem = (size_t)(start_blk + lb + i * 32) * BLK + lane8 * 16;
-      load_input_16(p.x, elem, v[i], p.in_is_f16_x4);
+      load_input_16<MHC>(p.x, elem, v[i], p.in_is_f16_x4);
     }
 #pragma unroll
     for (int i = 0; i < N; ++i) quant_and_store_16<MODE>(v[i], dst, lb + i * 32, lane8);
   }
 }
 
-template <int MODE, bool AG, bool STAGED>
+template <int MODE, bool AG, bool STAGED, bool MHC>
 __device__ __forceinline__ void drain_peer(
     const Params& p, int peer, bool preferred, unsigned ep, size_t stage_base,
     int total_units, int blks_per_row, int n_wgs, volatile int& claimed_tile) {
@@ -724,7 +754,8 @@ __device__ __forceinline__ void drain_peer(
     // RS-only scheduling claims adjacent pairs: one cursor op and one
     // release barrier publishes both tiles. The receiver's ABI is unchanged.
     constexpr int batch = STAGED ? 1 : 2;
-    const int tile = batch * claim(p, cursor, peer, !STAGED || preferred, claimed_tile);
+    const int tile = batch * claim(p, cursor, peer, !STAGED || preferred, claimed_tile,
+                                   MHC ? (n_wgs + batch - 1)/batch : 0);
     if (tile >= n_wgs) {
       bar();  // All waves must consume this claim before reusing LDS for another peer.
       break;
@@ -745,9 +776,9 @@ __device__ __forceinline__ void drain_peer(
     int lb = beg * blks_per_row + (tid >> 3);
     const int limit = end * blks_per_row;
     for (; lb + 32 < limit; lb += 64)
-      push_strips<MODE, AG, 2>(p, local, dst, start * blks_per_row, lb, lane8);
+      push_strips<MODE, AG, 2, MHC>(p, local, dst, start * blks_per_row, lb, lane8);
     if (lb < limit)
-      push_strips<MODE, AG, 1>(p, local, dst, start * blks_per_row, lb, lane8);
+      push_strips<MODE, AG, 1, MHC>(p, local, dst, start * blks_per_row, lb, lane8);
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();  // All waves' payloads (if any) are visible before publishing the tile.
     if (tid < batch && tile + tid < n_wgs)
@@ -755,14 +786,14 @@ __device__ __forceinline__ void drain_peer(
   }
 }
 
-template <int MODE, bool AG, bool STAGED>
+template <int MODE, bool AG, bool STAGED, bool CAPPED = false>
 __device__ __forceinline__ void drain_links(const Params& p, int preferred, unsigned ep,
     size_t stage_base, int total_units, int blks_per_row, int n_wgs, volatile int& tile) {
   const int first = preferred >= 0 ? preferred : (p.rank + 1 + blockIdx.x % (TP - 1)) & (TP - 1);
 #pragma unroll 1
   for (int d = 0; d < TP; ++d) {
     const int peer = (first + d) & (TP - 1);
-    if (peer != p.rank) drain_peer<MODE, AG, STAGED>(p, peer, peer == preferred, ep,
+    if (peer != p.rank) drain_peer<MODE, AG, STAGED, CAPPED>(p, peer, peer == preferred, ep,
         stage_base, total_units, blks_per_row, n_wgs, tile);
   }
 }
@@ -781,16 +812,85 @@ __device__ __forceinline__ void store_ag(const Params& p, size_t slot, bool rout
   }
 }
 
+struct MhcRowStorage {
+  // Exchange 16-element AR lane packets for the epilogue's 8-element loads.
+  alignas(32) uint16_t sub[5120];
+  mhc::RowScratch scratch;
+};
+
+template<bool STAGED>
+__device__ __forceinline__ void publish_ag(const Params& p, size_t slot, int tile, unsigned ep) {
+  if (threadIdx.x == 0) {
+#pragma unroll 1
+    for (int d = STAGED ? 0 : 1; d < (STAGED ? 1 : TP); ++d) {
+      const int dst = (p.rank + d) & (TP-1);
+      BST1(int(ep), rsrc(p.ipc[dst] + slot), int(FLG_OFF) + tile*64, A_SYS);
+    }
+  }
+}
+
+template<bool OWN, bool STAGED>
+__device__ __forceinline__ void reduce_mhc_row(const Params& p, const MhcParams& a,
+    MhcRowStorage& local, int row, int slice_row, uint8_t* src_bank, size_t ag_slot,
+    int release_tile = -1, unsigned epoch = 0) {
+  const int tid = threadIdx.x, lane8 = tid & 7;
+  for (int group = tid; group < 320; group += THREADS) {
+    const int lb = slice_row * 40 + (group >> 3);
+    float acc[16];
+    if constexpr (OWN) {
+      load_input_16<true>(p.x, size_t(row)*5120 + group*16, acc, p.in_is_f16_x4);
+#pragma unroll 1
+      for (int d = 1; d < TP; ++d) {
+        const int peer = (p.rank + d) & (TP-1);
+        dequant_16<2,true>(acc, rsrc(src_bank + size_t(peer)*PEER_STRIDE), lb, lane8);
+      }
+      v4i pk;
+      float sc;
+      int lo;
+      quant_pack_16<2>(acc, pk, lo, sc);
+      store_ag<2>(p, ag_slot, STAGED, lb, lane8, pk, lo, sc);
+    } else {
+      dequant_16<2,false>(acc, rsrc(src_bank), lb, lane8);
+    }
+    // Own slice uses the un-requantized sum; remote slices use the gathered
+    // FP8. Match the plain collective's BF16 rounding at this boundary.
+    store_bf16_16(local.sub, size_t(group)*16, acc);
+  }
+  if constexpr (OWN) {
+    if (release_tile >= 0) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  }
+  bar();
+  if constexpr (OWN) {
+    // Peers consume only the packed AR result; do not put this row's
+    // Sinkhorn, normalization or output stores on their critical path.
+    if (release_tile >= 0) publish_ag<STAGED>(p,ag_slot,release_tile,epoch);
+  }
+  const mhc::RowArgs args{p.resid,p.gamma,p.out_resid,p.out,static_cast<uint8_t*>(p.out_fp8),p.out_fp8_s,
+      a.res_rsqrt_out,a.xq_eo_out,a.xs_eo_out,a.mixes_raw,a.res_rsqrt_in,a.hc_scale,a.hc_base,
+      nullptr,nullptr,nullptr,a.pre_out_save,a.sinkhorn_iters,p.eps,a.hc_eps};
+  mhc::row<THREADS>(args,row,5120,reinterpret_cast<const mhc::B8*>(local.sub),local.scratch);
+  bar();  // All waves must retire their reads before reusing the LDS row.
+}
+
+// No rank sends its own slice to itself. Preserve owner BF16 values in the
+// two otherwise unused self payloads, without allocating a BF16 gather.
+__device__ __forceinline__ uint16_t* mhc_owner_packet(uint8_t* self_rs, int lb, int lane8) {
+  constexpr int half = MAX_SLICE_BLKS/2;
+  return reinterpret_cast<uint16_t*>(self_rs + (lb >= half ? STAGE_BYTES : 0))
+      + (lb & (half-1))*128 + lane8*16;
+}
+
 // ============================================================================
 // Single-Launch Fused 2-Stage RS + AG Kernel (Production Multi-GPU Path)
 // MODE: 0 = INT8, 1 = INT10, 2 = FP8 E4M3FNUZ
 // FUSED: 0 = plain AR, 1 = AR + add_residual, 2 = AR + add_residual + rmsnorm
 // ============================================================================
-template <int MODE, int FUSED, bool ROUTED, bool STAGED = false>
-__device__ __forceinline__ void rs_ag(const Params& p) {
+template <int MODE, int FUSED, bool ROUTED, bool STAGED = false, bool MHC_GATHER = false>
+__device__ __forceinline__ void rs_ag(const Params& p, const MhcParams* mh = nullptr,
+                                      MhcRowStorage* mh_row = nullptr) {
+  static_assert(!MHC_GATHER || (MODE == 2 && FUSED == 0 && !STAGED));
   const int tid = threadIdx.x;
   const int wg = blockIdx.x;
-  const int n_wgs = gridDim.x;
   const int blk_in_wg = tid >> 3;  // 0..31 (32 blk128 blocks per WG iteration)
   const int lane8 = tid & 7;       // 0..7  (16 elements per lane -> 128 elements per block)
 
@@ -806,8 +906,11 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
   constexpr int tp = TP;  // validated by both launch entry points
 
   // Row-aligned partitioning when FUSED >= 2 (each row is owned by one rank & one WG).
-  const int blks_per_row = FUSED >= 3 ? 32 : FUSED == 2 ? (p.hidden >> 7) : 1;
+  const int blks_per_row = FUSED == 5 ? 40 : FUSED >= 3 ? 32 : FUSED == 2 ? (p.hidden >> 7) : 1;
   const int total_units = (FUSED >= 2) ? (total_blks / blks_per_row) : total_blks;
+  // FUSED=5 sends only nonempty row tiles. The grid may be much larger
+  // than one rank's slice: it is also consuming TP-1 slices in stage 2B.
+  const int n_wgs = FUSED == 5 ? min(int(gridDim.x), total_units / tp) : int(gridDim.x);
   uint16_t* const out_res = (p.out_resid != nullptr) ? p.out_resid : const_cast<uint16_t*>(p.resid);
   // --------------------------------------------------------------------------
   // STAGE 1A: Quantize & Push remote peers' slices (RS Scatter)
@@ -827,12 +930,12 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
         if (tid == 0) BST1(1, rsrc(p.ctl), (4 + preferred) * 4, A_SC1);
       }
     }
-    drain_links<MODE, false, STAGED>(p, preferred, ep, rs_base, total_units, blks_per_row, n_wgs, claimed_tile);
+    drain_links<MODE, false, STAGED, FUSED == 5 || MHC_GATHER>(p, preferred, ep, rs_base, total_units, blks_per_row, n_wgs, claimed_tile);
   } else
 #else
   constexpr bool aid_routing = false;
 #endif
-  {
+  if (FUSED != 5 || wg < n_wgs) {
     const int base_u = total_units / tp;
     const int rem_u = total_units - base_u * tp;
     const int max_s_units = base_u + (rem_u > 0 ? 1 : 0);
@@ -854,7 +957,7 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
         if (lb < b_end) {
           const size_t g_elem = (size_t)(s_start + lb) * 128ull + (size_t)lane8 * 16ull;
           float v[16];
-          load_input_16(p.x, g_elem, v, p.in_is_f16_x4);
+          load_input_16<FUSED == 5 || MHC_GATHER>(p.x, g_elem, v, p.in_is_f16_x4);
           const auto r_dst = rsrc(p.ipc[peer] + rs_base + (size_t)rank * PEER_STRIDE);
           quant_and_store_16<MODE>(v, r_dst, lb, lane8);
         }
@@ -884,7 +987,7 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
     // An advertised RS link has a resident producer that drains it before
     // polling anything. All reduction tiles must in turn be claimed before
     // any AG forwarder can poll the self-slot: no grid-wide rendezvous.
-    const int tile = aid_routing ? claim(p, p.ctl + rs_cursor_base(ep) + rank, rank, true, claimed_tile) : wg;
+    const int tile = aid_routing ? claim(p, p.ctl + rs_cursor_base(ep) + rank, rank, true, claimed_tile, FUSED == 5 ? n_wgs : 0) : wg;
     if (tile >= n_wgs) {
       bar();
       break;
@@ -898,13 +1001,17 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
       int src = rank + 1 + tid;
       if (src >= tp) src -= tp;
       const int foff = src * (int)PEER_STRIDE + (int)FLG_OFF + tile * 64;
-      poll_peer_flag(p, r_loc_rs, foff, ep, __LINE__);
+      poll_peer_flag<FUSED == 5 && TP == 8 && !STAGED>(p, r_loc_rs, foff, ep, __LINE__);
     }
     bar();
 
     uint8_t* loc_rs_bank = p.ipc[rank] + rs_base;
 
-    if constexpr (FUSED >= 2) {
+    if constexpr (FUSED == 5) {
+      for (int ur = u_beg; ur < u_end; ++ur)
+        reduce_mhc_row<true,STAGED>(p,*mh,*mh_row,my_u_start+ur,ur,loc_rs_bank,ag_slot,
+                                   ur+1 == u_end ? tile : -1,ep);
+    } else if constexpr (FUSED >= 2) {
       if (FUSED >= 3 || p.hidden == 4096) {
         // Fast path: 1 row = 32 blk128 = 256 threads * 16 elems, all in registers!
         const v4i g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
@@ -991,7 +1098,7 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
       for (int lb = b_beg + blk_in_wg; lb < b_end; lb += 32) {
         const size_t g_elem = (size_t)(my_start + lb) * 128ull + (size_t)lane8 * 16ull;
         float acc[16];
-        load_input_16(p.x, g_elem, acc, p.in_is_f16_x4);
+        load_input_16<MHC_GATHER>(p.x, g_elem, acc, p.in_is_f16_x4);
 
 #pragma clang loop unroll_count((MODE == 2 && TP == 4) ? 3 : 1)
         for (int d = 1; d < tp; d++) {
@@ -1003,6 +1110,8 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
 
         if constexpr (FUSED == 1) {
           store_add_resid_16(acc, p.resid, out_res, p.out, g_elem);
+        } else if constexpr (MHC_GATHER) {
+          store_bf16_16(mhc_owner_packet(loc_rs_bank + size_t(rank)*PEER_STRIDE,lb,lane8),0,acc);
         } else {
           store_bf16_16(p.out, g_elem, acc);
         }
@@ -1016,50 +1125,64 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
       }
     }
 
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    bar();
-    if (tid == 0) {
-#pragma unroll 1
-      for (int d = aid_routing ? 0 : 1; d < (aid_routing ? 1 : tp); d++) {
-        const int peer = (rank + d) & (TP - 1);
-        const auto r_ag = rsrc(p.ipc[peer] + ag_slot);
-        BST1((int)ep, r_ag, (int)FLG_OFF + tile * 64, A_SYS);
-      }
+    if constexpr (FUSED != 5) {
+      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+      bar();
+      publish_ag<aid_routing>(p,ag_slot,tile,ep);
+    } else if (u_beg == u_end) {
+      publish_ag<aid_routing>(p,ag_slot,tile,ep);
     }
     if (!aid_routing) break;
   }
   if (aid_routing) {
-    drain_links<MODE, true, true>(p, preferred, ep, ag_base, total_units, blks_per_row, n_wgs, claimed_tile);
+    drain_links<MODE, true, true, FUSED == 5>(p, preferred, ep, ag_base, total_units, blks_per_row, n_wgs, claimed_tile);
   }
 
   // --------------------------------------------------------------------------
   // STAGE 2B: Poll AG flags & Dequantize remote peers' reduced slices into `out`
   // (with optional fused residual add / RMSNorm!)
   // --------------------------------------------------------------------------
-  {
+  if constexpr (MHC_GATHER) {
+    // The epilogue reads AG directly: wait once per transport tile, not
+    // once per output row. Do not materialize any remote BF16 rows.
+    if (tid < TP-1) {
+      const int src = (rank + tid + 1) & (TP-1);
+      poll_peer_flag(p,rsrc(p.ipc[rank]+ag_base),
+          int(FLG_OFF) + src*int(PEER_STRIDE) + wg*64,ep,__LINE__);
+    }
+  } else {
     uint8_t* loc_ag_bank = p.ipc[rank] + ag_base;
     v4i g0 = {0, 0, 0, 0}, g1 = {0, 0, 0, 0};
-    if constexpr (FUSED >= 2) {
+    if constexpr (FUSED >= 2 && FUSED != 5) {
       if (FUSED >= 3 || p.hidden == 4096) {
         g0 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull);
         g1 = *reinterpret_cast<const v4i*>(p.gamma + (size_t)tid * 16ull + 8ull);
       }
     }
+    // Every gather worker consumes only the tile owned by itself or by a
+    // lower-numbered reducer. Never advance to a yet-unadmitted reducer on
+    // a spatially constrained grid. Different workers share its TP-1 peers.
+    const int tile = FUSED == 5 ? wg % n_wgs : wg;
+    const int peers_per_stride = FUSED == 5 ? 1 + (int(gridDim.x)-1-tile)/n_wgs : 1;
 #pragma unroll 1
-    for (int d = 1; d < tp; d++) {
+    for (int d = FUSED == 5 ? (wg < n_wgs ? peers_per_stride : wg/n_wgs) : 1;
+         d < tp; d += peers_per_stride) {
       int src = rank + d;
       if (src >= tp) src -= tp;
       int su_start, su_n, u_beg, u_end;
       rank_slice(total_units, tp, src, su_start, su_n);
-      wg_chunk(su_n, n_wgs, wg, u_beg, u_end);
+      wg_chunk(su_n, n_wgs, tile, u_beg, u_end);
 
       const auto r_src = rsrc(loc_ag_bank + (size_t)src * PEER_STRIDE);
       if (tid == 0) {
-        poll_peer_flag(p, r_src, (int)FLG_OFF + wg * 64, ep, __LINE__);
+        poll_peer_flag<FUSED == 5 && TP == 8 && !STAGED>(p, r_src, (int)FLG_OFF + tile * 64, ep, __LINE__);
       }
       bar();
 
-      if constexpr (FUSED >= 2) {
+      if constexpr (FUSED == 5) {
+        for (int ur = u_beg; ur < u_end; ++ur)
+          reduce_mhc_row<false,STAGED>(p,*mh,*mh_row,su_start+ur,ur,loc_ag_bank + size_t(src)*PEER_STRIDE,0);
+      } else if constexpr (FUSED >= 2) {
         if (FUSED >= 3 || p.hidden == 4096) {
           for (int ur = u_beg; ur < u_end; ur++) {
             const int lb = ur * 32 + blk_in_wg;
@@ -1131,7 +1254,7 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
   bar();
   if (tid == 0) {
     const unsigned prev = atomic_inc_llc(p.ctl + 1);
-    if (prev + 1u == (unsigned)n_wgs) {
+    if (prev + 1u == gridDim.x) {
       const auto r_ctl = rsrc(p.ctl);
       BST1(0, r_ctl, 4, A_SC1);
 #if defined(__gfx942__)
@@ -1152,6 +1275,165 @@ __device__ __forceinline__ void rs_ag(const Params& p) {
       BST1((int)(ep + 1u), r_ctl, 0, A_SC1);
     }
   }
+}
+
+template<bool ROUTED, bool STAGED>
+__global__ void __launch_bounds__(THREADS) dsv41_ar_mhc_kernel(MhcParams p) {
+  __shared__ MhcRowStorage local;
+  rs_ag<2,5,ROUTED,STAGED>(p.ar,&p,&local);
+}
+
+// One WG on every rank follows the same row through both hops. Adjacent
+// WGs rotate the reducing rank (not its arithmetic order), so all links
+// have producers even at the start of the grid. No local claim, relay,
+// or inter-WG flag is needed. Flags remain in the existing parity bank.
+template<int T, bool EARLY>
+__device__ __forceinline__ void dsv41_ar_mhc_rows_body(const MhcParams& a) {
+  __shared__ MhcRowStorage local;
+  const Params& p = a.ar;
+  const int tid = threadIdx.x, lane8 = tid & 7;
+  const unsigned ep = __builtin_amdgcn_readfirstlane(unsigned(BLD1(rsrc(p.ctl),0,A_SC1)));
+  const size_t bank = (ep & 1u) * BANK_BYTES;
+  const int id = blockIdx.x;
+  const int owner = id & (TP-1), ur = id / TP;
+  const int row = owner * (int(gridDim.x) / TP) + ur;
+  const size_t off = size_t(row) * 5120;
+  const size_t ag = bank + STAGE_BYTES + owner * PEER_STRIDE;
+  const int flag = int(FLG_OFF) + ur * 64;
+  // For early loads, keep the owner's own input in registers across the RS
+  // wait instead of putting a cold HBM load on the critical path to AG.
+  constexpr int strips = (320 + T - 1) / T;
+  float input[EARLY ? strips : 1][16];
+  if constexpr (EARLY) {
+    for (int i = 0; i < strips; ++i) {
+      const int g = tid + i*T;
+      if (g < 320) load_input_16<true>(p.x, off + g*16, input[i], p.in_is_f16_x4);
+    }
+  }
+  if (owner != p.rank) {
+    const auto dst = rsrc(p.ipc[owner] + bank + p.rank * PEER_STRIDE);
+    for (int i = 0; i < strips; ++i) {
+      const int g = tid + i*T;
+      if (g >= 320) continue;
+      float (&v)[16] = input[EARLY ? i : 0];
+      if constexpr (!EARLY)
+        load_input_16<true>(p.x, off + g*16, v, p.in_is_f16_x4);
+      quant_and_store_16<2>(v, dst, ur*40 + (g>>3), lane8);
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();
+    if (!tid) BST1(int(ep), dst, flag, A_SYS);
+  }
+
+  // Sinkhorn depends on the residual, not the collective. Wave 0
+  // computes it while wave 1 waits for this row's RS or AG packet.
+  if (tid < 16)
+    mhc::sinkhorn(a.mixes_raw + row*24, a.res_rsqrt_in[row], a.hc_scale, a.hc_base,
+                  local.scratch.hc, a.pre_out_save ? a.pre_out_save + row*4 : nullptr,
+                  a.sinkhorn_iters, a.hc_eps);
+  if (owner == p.rank) {
+    if (tid >= 64 && tid < 64 + TP-1) {
+      const int src = (owner + 1 + tid) & (TP-1);
+      poll_peer_flag(p, rsrc(p.ipc[owner] + bank), flag + src*int(PEER_STRIDE), ep, __LINE__);
+    }
+    bar();
+    for (int i = 0; i < strips; ++i) {
+      const int g = tid + i*T;
+      if (g >= 320) continue;
+      float (&acc)[16] = input[EARLY ? i : 0];
+      const int lb = ur*40 + (g>>3);
+      if constexpr (!EARLY)
+        load_input_16<true>(p.x, off + g*16, acc, p.in_is_f16_x4);
+#pragma clang loop unroll_count((TP == 4) ? 3 : 1)
+      for (int d = 1; d < TP; ++d) {
+        const int peer = (owner+d) & (TP-1);
+        dequant_16<2,true>(acc, rsrc(p.ipc[owner] + bank + peer*PEER_STRIDE), lb, lane8);
+      }
+      v4i pk;
+      int lo;
+      float sc;
+      quant_pack_16<2>(acc, pk, lo, sc);
+      store_ag<2>(p, ag, false, lb, lane8, pk, lo, sc);
+      store_bf16_16(local.sub, g*16, acc);
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    bar();
+    publish_ag<false>(p, ag, ur, ep);
+  } else {
+    const auto src = rsrc(p.ipc[p.rank] + ag);
+    if (tid == 64) poll_peer_flag(p, src, flag, ep, __LINE__);
+    bar();
+    for (int g = tid; g < 320; g += T) {
+      float v[16];
+      dequant_16<2,false>(v, src, ur*40 + (g>>3), lane8);
+      store_bf16_16(local.sub, g*16, v);
+    }
+    bar();
+  }
+
+  // Rebase optional outputs so row(0) can use the precomputed LDS
+  // pre/post/comb vectors without recomputing or round-tripping them.
+  const mhc::RowArgs args{
+      p.resid + 4*off, p.gamma, p.out_resid + 4*off, p.out ? p.out + off : nullptr,
+      p.out_fp8 ? static_cast<uint8_t*>(p.out_fp8) + off : nullptr,
+      p.out_fp8_s ? p.out_fp8_s + row : nullptr,
+      a.res_rsqrt_out ? a.res_rsqrt_out + row : nullptr,
+      a.xq_eo_out ? a.xq_eo_out + off/4 : nullptr, a.xs_eo_out ? a.xs_eo_out + row*40 : nullptr,
+      nullptr, nullptr, nullptr, nullptr, local.scratch.hc+4, local.scratch.hc+8, local.scratch.hc,
+      nullptr, 0, p.eps, a.hc_eps};
+  mhc::row<T>(args, 0, 5120, reinterpret_cast<const mhc::B8*>(local.sub), local.scratch);
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  bar();
+  if (!tid && atomic_inc_llc(p.ctl+1)+1 == gridDim.x) {
+    const auto ctl = rsrc(p.ctl);
+    BST1(0,ctl,4,A_SC1);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    BST1(int(ep+1),ctl,0,A_SC1);
+  }
+}
+
+template<int T>
+// Four resident 320-thread WGs need five waves/SIMD. Crossing the
+// 96-VGPR allocation boundary loses that occupancy on gfx942.
+__global__ __attribute__((amdgpu_num_vgpr(96))) void __launch_bounds__(T) dsv41_ar_mhc_rows(MhcParams a) {
+  dsv41_ar_mhc_rows_body<T, TP == 8>(a);
+}
+
+#if FURNACE_TILE_TP == 8
+template<bool ROUTED>
+__global__ void __launch_bounds__(THREADS) dsv41_ar_mhc_transport(Params p) {
+  rs_ag<2,0,ROUTED,false,true>(p);
+}
+
+__global__ void __launch_bounds__(320) dsv41_ar_mhc_gather(MhcParams a) {
+  __shared__ MhcRowStorage local;
+  const Params& p = a.ar;
+  const int row = blockIdx.x, g = threadIdx.x, slice = gridDim.x/TP;
+  const int owner = row/slice, lb = (row-owner*slice)*40 + (g>>3);
+  // Transport advanced its epoch. Stream order protects the local bank;
+  // peers cannot reuse it until all ranks participate in the next RS.
+  const unsigned ep = __builtin_amdgcn_readfirstlane(unsigned(BLD1(rsrc(p.ctl),0,A_SC1))) - 1;
+  auto* slot = p.ipc[p.rank] + (ep & 1u)*BANK_BYTES + owner*PEER_STRIDE;
+  if (owner == p.rank) {
+    const auto* v = reinterpret_cast<const v4i*>(mhc_owner_packet(slot,lb,g&7));
+    auto* dst = reinterpret_cast<v4i*>(local.sub + g*16);
+    dst[0] = v[0]; dst[1] = v[1];
+  } else {
+    float v[16];
+    dequant_16<2,false>(v,rsrc(slot+STAGE_BYTES),lb,g&7);
+    store_bf16_16(local.sub,g*16,v);
+  }
+  bar();
+  const mhc::RowArgs args{p.resid,p.gamma,p.out_resid,p.out,static_cast<uint8_t*>(p.out_fp8),p.out_fp8_s,
+      a.res_rsqrt_out,a.xq_eo_out,a.xs_eo_out,a.mixes_raw,a.res_rsqrt_in,a.hc_scale,a.hc_base,
+      nullptr,nullptr,nullptr,a.pre_out_save,a.sinkhorn_iters,p.eps,a.hc_eps};
+  mhc::row<320>(args,row,5120,reinterpret_cast<const mhc::B8*>(local.sub),local.scratch);
+}
+#endif
+
+template<int T>
+__global__ void __launch_bounds__(T) dsv41_ar_mhc_rows_preload(MhcParams a) {
+  dsv41_ar_mhc_rows_body<T, true>(a);
 }
 
 template <int MODE, int FUSED>
@@ -1870,6 +2152,70 @@ static inline int validate_params(const mimo_prefill_ar::Params& p) {
     if (p.fused_op == 4 && p.out == nullptr) return -10;
   }
   return 0;
+}
+
+extern "C" int dsv41_prefill_ar_mhc_params_size() { return sizeof(mimo_prefill_ar::MhcParams); }
+
+extern "C" int dsv41_prefill_ar_mhc_launch(const void* params_ptr, void* stream) {
+  using namespace mimo_prefill_ar;
+  if (!params_ptr) return -1;
+  const auto& a = *static_cast<const MhcParams*>(params_ptr);
+  const auto& p = a.ar;
+  // Plain AR partitions blocks, not rows. Without this divisibility, some
+  // blocks would silently change reducing rank (and FP8 rounding).
+  if (p.numel <= 0 || p.numel > MAX_ELEMS || p.numel % (TP*5120) || p.hidden != 5120 ||
+      p.tp != TP || unsigned(p.rank) >= TP || p.mode != 2 || p.fused_op != 5) return -2;
+  if (!p.ctl || !p.x || !p.resid || !p.out_resid || !a.mixes_raw || !a.res_rsqrt_in ||
+      !a.hc_scale || !a.hc_base || bool(p.out_fp8) != bool(p.out_fp8_s) ||
+      bool(a.xq_eo_out) != bool(a.xs_eo_out) || ((!p.gamma) && (p.out_fp8 || a.xq_eo_out))) return -3;
+  for (auto base : p.ipc) if (!base) return -3;
+  const int wgs = compute_grid_wgs(p);
+  const bool route = wgs >= TP && (wgs & (TP-1)) == 0;
+  (void)hipGetLastError();
+  const int rows = p.numel / 5120;
+  static_assert(768 / TP <= MAX_TILES, "one flag per row of a rank slice");
+  if (p.routing_mode != 2 && wgs >= 256 && rows >= 256 && rows <= 768) {
+    // gfx942 fits two 640-thread or four 256/320-thread row WGs per CU
+    // (10,464 bytes LDS each). Keep wide WGs for a short grid; TP4 also
+    // benefits from the wider epilogue through its second resident row.
+    if constexpr (TP == 4) {
+      if (rows <= MAX_TILES) {
+        dsv41_ar_mhc_rows_preload<640><<<rows,640,0,(hipStream_t)stream>>>(a);
+      } else if (rows <= 2*MAX_TILES) {
+        dsv41_ar_mhc_rows<640><<<rows,640,0,(hipStream_t)stream>>>(a);
+      } else {
+        dsv41_ar_mhc_rows<320><<<rows,320,0,(hipStream_t)stream>>>(a);
+      }
+    } else {
+      // Real 8-GPU xGMI sweep: <640> wins M=384/512 (2 WGs/CU), <320> wins M=256 and M>=640 (4 WGs/CU).
+      if (rows > MAX_TILES && rows <= 2*MAX_TILES) {
+        dsv41_ar_mhc_rows<640><<<rows,640,0,(hipStream_t)stream>>>(a);
+      } else {
+        dsv41_ar_mhc_rows<320><<<rows,320,0,(hipStream_t)stream>>>(a);
+      }
+    }
+#if FURNACE_TILE_TP == 8
+  } else if (p.routing_mode != 2 && wgs >= 256 && rows > 768) {
+    // Rate-limit system-scope writes independently of the wide mHC grid.
+    // TP8 gfx942: the longer 4K+ routed slices benefit from 128 producers;
+    // shorter routed slices and uniform scatter saturate earlier.
+    if (p.routing_mode == 1) {
+      const int transport_wgs = rows >= 4096 ? 128 : 80;
+      dsv41_ar_mhc_transport<true><<<transport_wgs,THREADS,0,(hipStream_t)stream>>>(p);
+    } else {
+      dsv41_ar_mhc_transport<false><<<80,THREADS,0,(hipStream_t)stream>>>(p);
+    }
+    const auto rc = hipGetLastError();
+    if (rc != hipSuccess) return rc;
+    dsv41_ar_mhc_gather<<<rows,320,0,(hipStream_t)stream>>>(a);
+#endif
+  } else if (route && p.routing_mode == 2)
+    dsv41_ar_mhc_kernel<true,true><<<wgs,THREADS,0,(hipStream_t)stream>>>(a);
+  else if (route && p.routing_mode == 1)
+    dsv41_ar_mhc_kernel<true,false><<<wgs,THREADS,0,(hipStream_t)stream>>>(a);
+  else
+    dsv41_ar_mhc_kernel<false,false><<<wgs,THREADS,0,(hipStream_t)stream>>>(a);
+  return (int)hipGetLastError();
 }
 
 #define DISPATCH_MODE_FUSED_ONE(KERNEL_FN, MODE_V, FUSED_C, WGS, STREAM, P)                  \

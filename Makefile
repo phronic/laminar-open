@@ -29,7 +29,7 @@ OBJ      := $(BUILD)/obj
 # Auto-detect XGrammar C++ headers & shared runtime (zero Python runtime dependency!)
 XGRAMMAR_DIR ?= $(firstword $(wildcard /root/furnace-test/.venv/lib/python*/site-packages/xgrammar /opt/venv/lib/python*/site-packages/xgrammar))
 TVM_FFI_DIR  ?= $(firstword $(wildcard /root/furnace-test/.venv/lib/python*/site-packages/tvm_ffi/lib /opt/venv/lib/python*/site-packages/tvm_ffi/lib))
-ifneq ($(strip $(XGRAMMAR_DIR)),)
+ifneq ($(strip $(wildcard $(XGRAMMAR_DIR)/include/xgrammar/xgrammar.h)),)
   XG_CXXFLAGS := -DLAMINAR_USE_XGRAMMAR=1 -I$(XGRAMMAR_DIR)/include
   XG_LDFLAGS  := $(XGRAMMAR_DIR)/libxgrammar_bindings.so -L$(TVM_FFI_DIR) -Wl,--no-as-needed -ltvm_ffi -Wl,--as-needed \
                  -Wl,-rpath,$(XGRAMMAR_DIR) -Wl,-rpath,$(TVM_FFI_DIR)
@@ -66,7 +66,8 @@ CORE_CPP_SRCS := \
     src/runtime/lam_cache.cpp \
     src/runtime/gpu_runtime.cpp \
     src/models/model_package.cpp \
-    src/server/http_server.cpp
+    src/server/http_server.cpp \
+    src/server/dp_proxy.cpp
 CORE_HIP_SRCS := \
     src/runtime/gpu_ops.hip
 

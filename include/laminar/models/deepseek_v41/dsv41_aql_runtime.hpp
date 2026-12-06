@@ -13,14 +13,14 @@
 
 namespace laminar::dsv41 {
 
-static constexpr int DSV41_AQL_MAX_GPUS = 4;
+static constexpr int DSV41_AQL_MAX_GPUS = 8;
 static constexpr int DSV41_AQL_MAX_BURST_STEPS = 8;
 static constexpr int DSV41_AQL_MAX_BATCH = 16;       // up to B=16 (W=3 -> M=48), B=8 (W=3..6), B=4 (W=4..6), B=1 (W=8 Tree)
 static constexpr int DSV41_AQL_MAX_VERIFY_ROWS = 48; // B * W <= 48
 static constexpr int DSV41_AQL_DRAFT_BLOCK = 5;
 static constexpr int DSV41_AQL_VERIFY_W = 6;
 static constexpr int DSV41_AQL_MAX_ACC_STRIDE = 16;  // supports Tree + N-gram suffix extension up to depth 15!
-static constexpr int DSV41_AQL_NGRAM_CAP = 1024;     // per-request GPU token history ring for O(1) suffix match!
+static constexpr int DSV41_AQL_NGRAM_CAP = 16384;    // 16K per-request GPU token ring (covers full 12K prompts!)
 static constexpr int DSV41_AQL_ENGRAM_COLS = 24;
 static constexpr int DSV41_AQL_ENGRAM_LAYERS = 2;
 // Exact kernel IDs loaded from the 8 HSACO .elf modules (7 Furnace kernels + self glue .elf).
@@ -113,6 +113,7 @@ enum Dsv41AqlKernelId : int {
     DK_SA_ASYM_DUAL_B32_S4,
     DK_SA_ASYM_DUAL_B16_S8,
     DK_SA_ASYM_DUAL_B32_S8,
+    DK_SA_B1_TREE,
     DK_SA_SWA_1TILE_S8,
     DK_SA_SWA_1TILE_S12,
     DK_SA_TILE16_FUSED_S8,
@@ -169,6 +170,9 @@ enum Dsv41AqlKernelId : int {
     DK_GLUE_TREE_VERIFY_BRIDGE_AND_COMPACT,
     DK_GLUE_TREE_BURST_ADVANCE,
     DK_GLUE_TREE_COMPUTE_ENGRAM_HASHES,
+    DK_GLUE_XGMI_ALLGATHER_RAD_TP8,
+    DK_RAD_LOGITS_FULL_G12,
+    DK_RAD_LOGITS_FULL_G16,
 
     DK_KERNEL_COUNT
 };
@@ -361,6 +365,7 @@ struct Dsv41GlueTreeBurstAdvanceArgs {
     float prune_thr;                 // ragged tree global min prob threshold (0 => disabled)
     int pool_w;                      // per-request candidate tree stride from markov_tree_k2/k4 (e.g. 8 or 12)
     int B, W, tree_tmp_base, max_tree_acc;
+    int32_t* row_base_out = nullptr; // optional [B * W] per-row base offset for ragged tree RAD
 };
 struct Dsv41GlueTreeComputeEngramHashesArgs {
     const int32_t* verify_ids;       // [B * W]
@@ -377,6 +382,12 @@ struct Dsv41GlueTreeComputeEngramHashesArgs {
     const int32_t* active_w;         // optional [B] ragged tree row len
     int B, W, vocab_size, pad_token_id, pad_comp_id, image_token_id;
 };
+struct Dsv41GlueXgmiAllgatherRadTp8Args {
+    int32_t* idx_peers[8];           // [8] gpus_[r].idx_page_indices
+    int32_t* cand_peers[8];          // [8] gpus_[r].idx_cand_blocks (or nullptr when cand_cols == 0)
+    uint32_t* flg_peers[8];          // [8] dedicated peer-visible 136 uint32_t zero-init flags per rank
+    int32_t rank, M, idx_cols, cand_cols;
+};
 
 // HSA fence scopes (matches hsa_fence_scope_t without pulling <hsa/hsa.h> into model headers)
 static constexpr int DSV41_FENCE_NONE   = 0;
@@ -389,6 +400,18 @@ extern "C" {
 // Initialize 4-GPU HSA queues, load all 8 HSACO .elf code objects on each GPU,
 // resolve all kernel descriptors, and bind `pinned_guard_u32_32` into every loaded
 // code object's `_ZN10tile_guardL5g_recE` global symbol!
+int dsv41_aql_init_tp(
+    int num_gpus,
+    const char* aux_fused_elf,
+    const char* compress_index_elf,
+    const char* fp8_block32_elf,
+    const char* mxfp4_moe_elf,
+    const char* sparse_attn_elf,
+    const char* tv_w8a16_elf,
+    const char* markov_draft_elf,
+    const char* self_glue_elf,
+    void* pinned_guard_u32_32);
+
 int dsv41_aql_init(
     const char* aux_fused_elf,
     const char* compress_index_elf,
@@ -402,7 +425,7 @@ int dsv41_aql_init(
 
 void dsv41_aql_shutdown();
 int  dsv41_aql_is_initialized();
-
+int  dsv41_aql_num_gpus();
 // Program lifecycle (supports arbitrary cached programs by opaque handle >= 0!):
 //   - Create a cached program handle; ops & kernargs live in persistent HBM3e slots.
 //   - Zero hipGraph capture, zero warmup pass — ready on the very first step!

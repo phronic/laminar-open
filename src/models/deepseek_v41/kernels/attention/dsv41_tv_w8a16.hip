@@ -55,7 +55,9 @@ constexpr int IPC_OFF_ZD = 0;
 constexpr int IPC_OFF_LB = 512;
 constexpr int IPC_OFF_VOTE_DATA = 3584;
 constexpr int IPC_OFF_VOTE_FLAG = 6656;
-constexpr size_t IPC_SLOT_BYTES = 8192;
+constexpr int IPC_OFF_NEAR_DATA = 8192;
+constexpr int IPC_OFF_NEAR_FLAG = 11264;
+constexpr size_t IPC_SLOT_BYTES = 12800;
 constexpr size_t IPC_BYTES = (size_t)IPC_SLOTS * IPC_SLOT_BYTES;
 
 struct VocabMeta8 {
@@ -98,6 +100,10 @@ struct Params {
   int skip_ar;                  // 1: skip xGMI all-reduce (TP=1 / single-GPU)
   int cand_shift;               // 0: row m uses cand[m]; 1: row m uses cand[m+1] (last row blind)
   float eps;                    // RMSNorm eps (1e-6f)
+  float accept_margin;          // >=0: when exact argmax misses all tree children, accept highest-logit child within margin
+  const int32_t* tree_parent;   // optional [tree_w] parent array for tree-aware near-tie check
+  const int32_t* tree_ids;      // optional [tree_w] token IDs for tree-aware near-tie check
+  int tree_w;                   // tree width (>0 enables tree-aware near-tie check when accept_margin > 0)
 };
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* p) {
@@ -139,6 +145,11 @@ __device__ __forceinline__ uint64_t lmh_encode_cand(float val, int global_idx) {
 
 __device__ __forceinline__ int lmh_decode_idx(uint64_t enc) {
   return (enc == 0ull) ? 0 : (int)(~(uint32_t)(enc & 0xffffffffull));
+}
+__device__ __forceinline__ float lmh_decode_val(uint64_t enc) {
+  const uint32_t ord = (uint32_t)(enc >> 32);
+  const uint32_t u = (ord & 0x80000000u) ? (ord & 0x7fffffffu) : ~ord;
+  return __uint_as_float(u);
 }
 
 template <int AUX>
@@ -665,9 +676,9 @@ __device__ __forceinline__ void run_reducer_body(
     if (tid == 0 && do_ar) {
       const uint64_t zd_pk = ((uint64_t)__float_as_uint(z_draft) << 32) | (uint64_t)epoch;
       const int zd_off = ipc_base + IPC_OFF_ZD + m * 8;
-#pragma nounroll
-      for (int peer = 0; peer < p.tp; peer++) {
-        if (peer != p.rank) st64_aux<AUX_SYS>(zd_pk, rsrc(p.ipc[peer]), zd_off);
+#pragma unroll
+      for (int peer = 0; peer < 8; peer++) {
+        if (peer < p.tp && peer != p.rank) st64_aux<AUX_SYS>(zd_pk, rsrc(p.ipc[peer]), zd_off);
       }
     }
   } else if (dtok_local == -2 && do_ar) {
@@ -704,7 +715,7 @@ __device__ __forceinline__ void run_reducer_body(
       if constexpr (POLL_PRODUCERS) {
         for (int spin = 0; __any(((uint32_t)v[3] & 0xffu) != e16); spin++) {
           if (spin > (1 << 22)) { if (lane == 0) trip_tv(p.ctl, __LINE__); break; }
-          __builtin_amdgcn_s_sleep(2);
+          if (spin >= 32) __builtin_amdgcn_s_sleep(1);
           if (((uint32_t)v[3] & 0xffu) != e16) v = BLD(rp, tid * 16, AUX_SC1);
         }
       }
@@ -718,7 +729,7 @@ __device__ __forceinline__ void run_reducer_body(
       if constexpr (POLL_PRODUCERS) {
         for (int spin = 0; __any(((uint32_t)v[3] & 0xffu) != e16); spin++) {
           if (spin > (1 << 22)) { if (lane == 0) trip_tv(p.ctl, __LINE__); break; }
-          __builtin_amdgcn_s_sleep(2);
+          if (spin >= 32) __builtin_amdgcn_s_sleep(1);
           if (((uint32_t)v[3] & 0xffu) != e16) v = BLD(rp, i * 16, AUX_SC1);
         }
       }
@@ -755,29 +766,34 @@ __device__ __forceinline__ void run_reducer_body(
     }
   }
   if (do_ar) {
-    if (tid == 0) {
-      float g_lb = best_lb;
+    if (wave == 0) {
       const uint64_t lb_pk = ((uint64_t)__float_as_uint(best_lb) << 32) | (uint64_t)epoch;
       const int lb_off = ipc_base + IPC_OFF_LB + (p.rank * MMAX_TV + m) * 8;
-#pragma nounroll
-      for (int peer = 0; peer < p.tp; peer++) {
-        if (peer != p.rank) st64_aux<AUX_SYS>(lb_pk, rsrc(p.ipc[peer]), lb_off);
+      if (lane == 0) {
+#pragma unroll
+        for (int peer = 0; peer < 8; peer++) {
+          if (peer < p.tp && peer != p.rank) st64_aux<AUX_SYS>(lb_pk, rsrc(p.ipc[peer]), lb_off);
+        }
       }
-      const auto r_self = rsrc(p.ipc[p.rank]);
-      for (int src = 0; src < p.tp; src++) {
-        if (src == p.rank) continue;
-        const int soff = ipc_base + IPC_OFF_LB + (src * MMAX_TV + m) * 8;
+      float plb = best_lb;
+      if (lane < p.tp && lane != p.rank) {
+        const auto r_self = rsrc(p.ipc[p.rank]);
+        const int soff = ipc_base + IPC_OFF_LB + (lane * MMAX_TV + m) * 8;
         uint64_t pv = ld64_aux<AUX_SYS>(r_self, soff);
         for (int spin = 0; (uint32_t)pv != epoch; spin++) {
           if (spin > (1 << 22)) { trip_tv(p.ctl, __LINE__); break; }
-          __builtin_amdgcn_s_sleep(1);
+          if (spin >= 32) __builtin_amdgcn_s_sleep(1);
           asm volatile("" ::: "memory");
           pv = ld64_aux<AUX_SYS>(r_self, soff);
         }
-        const float plb = __uint_as_float((uint32_t)(pv >> 32));
-        if (!(plb <= g_lb)) g_lb = plb;
+        plb = __uint_as_float((uint32_t)(pv >> 32));
       }
-      sm.g_best_lb = g_lb;
+#pragma unroll
+      for (int sh = 1; sh < 8; sh <<= 1) {
+        const float olb = __shfl_xor(plb, sh);
+        if (!(olb <= plb)) plb = olb;
+      }
+      if (lane == 0) sm.g_best_lb = plb;
     }
     bar();
   }
@@ -942,36 +958,150 @@ __device__ __forceinline__ void run_reducer_body(
     p.dbg_surv[m * 2 + 1] = 0;
   }
 
-  if (tid == 0) {
-    uint64_t final_best = loc_best;
+  uint64_t final_best = loc_best;
+  if (wave == 0) {
     if (do_ar) {
       const int data_off = ipc_base + IPC_OFF_VOTE_DATA + (p.rank * MMAX_TV + m) * 8;
       const int flag_off = ipc_base + IPC_OFF_VOTE_FLAG + (p.rank * MMAX_TV + m) * 4;
-#pragma nounroll
-      for (int peer = 0; peer < p.tp; peer++) {
-        if (peer != p.rank) st64_aux<AUX_SYS>(loc_best, rsrc(p.ipc[peer]), data_off);
+      if (lane == 0) {
+#pragma unroll
+        for (int peer = 0; peer < 8; peer++) {
+          if (peer < p.tp && peer != p.rank) st64_aux<AUX_SYS>(loc_best, rsrc(p.ipc[peer]), data_off);
+        }
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#pragma unroll
+        for (int peer = 0; peer < 8; peer++) {
+          if (peer < p.tp && peer != p.rank) BST1((int)epoch, rsrc(p.ipc[peer]), flag_off, AUX_SYS);
+        }
       }
-      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-#pragma nounroll
-      for (int peer = 0; peer < p.tp; peer++) {
-        if (peer != p.rank) BST1((int)epoch, rsrc(p.ipc[peer]), flag_off, AUX_SYS);
-      }
-      const auto r_self = rsrc(p.ipc[p.rank]);
-      for (int src = 0; src < p.tp; src++) {
-        if (src == p.rank) continue;
-        const int s_foff = ipc_base + IPC_OFF_VOTE_FLAG + (src * MMAX_TV + m) * 4;
+      const uint64_t bcast_loc =
+          ((uint64_t)(uint32_t)__shfl((int)(uint32_t)(loc_best >> 32), 0) << 32) |
+          (uint64_t)(uint32_t)__shfl((int)(uint32_t)loc_best, 0);
+      uint64_t pv = (lane == p.rank) ? bcast_loc : 0ull;
+      if (lane < p.tp && lane != p.rank) {
+        const auto r_self = rsrc(p.ipc[p.rank]);
+        const int s_foff = ipc_base + IPC_OFF_VOTE_FLAG + (lane * MMAX_TV + m) * 4;
         unsigned fv = (unsigned)BLD1(r_self, s_foff, AUX_SYS);
         for (int spin = 0; fv != epoch; spin++) {
           if (spin > (1 << 22)) { trip_tv(p.ctl, __LINE__); break; }
-          __builtin_amdgcn_s_sleep(1);
+          if (spin >= 32) __builtin_amdgcn_s_sleep(1);
           asm volatile("" ::: "memory");
           fv = (unsigned)BLD1(r_self, s_foff, AUX_SYS);
         }
-        const int s_doff = ipc_base + IPC_OFF_VOTE_DATA + (src * MMAX_TV + m) * 8;
-        const uint64_t pv = ld64_aux<AUX_SYS>(r_self, s_doff);
-        if (pv > final_best) final_best = pv;
+        const int s_doff = ipc_base + IPC_OFF_VOTE_DATA + (lane * MMAX_TV + m) * 8;
+        pv = ld64_aux<AUX_SYS>(r_self, s_doff);
+      }
+#pragma unroll
+      for (int sh = 1; sh < 8; sh <<= 1) {
+        const uint32_t lo = (uint32_t)pv, hi = (uint32_t)(pv >> 32);
+        const uint64_t ov = ((uint64_t)(uint32_t)__shfl_xor((int)hi, sh) << 32) | (uint64_t)(uint32_t)__shfl_xor((int)lo, sh);
+        if (ov > pv) pv = ov;
+      }
+      final_best = pv;
+    }
+  }
+  const bool check_tree_near =
+      (p.accept_margin > 0.f && p.tree_parent != nullptr && p.tree_ids != nullptr &&
+       p.tree_w > 0 && p.M == p.tree_w && m < p.tree_w);
+  if (check_tree_near) {
+    if (wave == 0 && lane == 0) sm.best_cand[0] = final_best;
+    bar();
+    if (tid == 0) {
+      const int win_t = lmh_decode_idx(sm.best_cand[0]);
+      int n_ch = 0, exact_hit = 0;
+      int8_t sub_d[16];
+      for (int v = p.tree_w - 1; v > m; --v) sub_d[v] = 0;
+      for (int v = p.tree_w - 1; v > m; --v) {
+        const int par_v = p.tree_parent[v];
+        if (par_v > m && par_v < v) {
+          const int8_t d1 = (int8_t)(sub_d[v] + 1);
+          if (d1 > sub_d[par_v]) sub_d[par_v] = d1;
+        }
+      }
+      for (int v = m + 1; v < p.tree_w; ++v) {
+        if (p.tree_parent[v] == m) {
+          const int cid = p.tree_ids[v];
+          if (cid == win_t) { exact_hit = 1; break; }
+          if (n_ch < 8) {
+            sm.wlb_idx[n_ch] = cid;
+            sm.wlb[n_ch] = (float)sub_d[v];
+            n_ch++;
+          }
+        }
+      }
+      sm.surv_cnt = exact_hit ? -1 : n_ch;
+    }
+    bar();
+    const int n_ch = sm.surv_cnt;
+    if (n_ch > 0) {
+      const float z_max = lmh_decode_val(sm.best_cand[0]);
+      const float z_thr = z_max - p.accept_margin;
+      uint64_t my_near = 0ull;
+      if (wave < n_ch) {
+        const int cid = sm.wlb_idx[wave];
+        if (cid >= p.vocab_start && cid < p.vocab_start + p.nvalid) {
+          const int loc_c = cid - p.vocab_start;
+          const float zv = (loc_c == dtok_local)
+              ? z_draft
+              : exact_bf16_dot_wave<DOT_AUX>(p.w_bf16 + (size_t)loc_c * H, x_row, lane);
+          // Rank qualifying near-tie children (zv >= z_max - accept_margin) by deepest subtree first,
+          // then highest target logit (every qualifying child strictly obeys the exact margin bound!).
+          if (zv >= z_thr) my_near = lmh_encode_cand(zv + sm.wlb[wave] * 64.0f, cid);
+        }
+      }
+      if (lane == 0) sm.best_cand[wave] = my_near;
+      bar();
+      if (wave == 0) {
+        uint64_t loc_near = 0ull;
+        if (lane == 0) {
+#pragma unroll
+          for (int w = 0; w < 8; ++w) if (sm.best_cand[w] > loc_near) loc_near = sm.best_cand[w];
+        }
+        const uint64_t bcast_near =
+            ((uint64_t)(uint32_t)__shfl((int)(uint32_t)(loc_near >> 32), 0) << 32) |
+            (uint64_t)(uint32_t)__shfl((int)(uint32_t)loc_near, 0);
+        uint64_t g_near = bcast_near;
+        if (do_ar) {
+          const int nd_off = ipc_base + IPC_OFF_NEAR_DATA + (p.rank * MMAX_TV + m) * 8;
+          const int nf_off = ipc_base + IPC_OFF_NEAR_FLAG + (p.rank * MMAX_TV + m) * 4;
+          if (lane == 0) {
+#pragma unroll
+            for (int peer = 0; peer < 8; peer++) {
+              if (peer < p.tp && peer != p.rank) st64_aux<AUX_SYS>(bcast_near, rsrc(p.ipc[peer]), nd_off);
+            }
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#pragma unroll
+            for (int peer = 0; peer < 8; peer++) {
+              if (peer < p.tp && peer != p.rank) BST1((int)epoch, rsrc(p.ipc[peer]), nf_off, AUX_SYS);
+            }
+          }
+          uint64_t pv = (lane == p.rank) ? bcast_near : 0ull;
+          if (lane < p.tp && lane != p.rank) {
+            const auto r_self = rsrc(p.ipc[p.rank]);
+            const int s_foff = ipc_base + IPC_OFF_NEAR_FLAG + (lane * MMAX_TV + m) * 4;
+            unsigned fv = (unsigned)BLD1(r_self, s_foff, AUX_SYS);
+            for (int spin = 0; fv != epoch; spin++) {
+              if (spin > (1 << 22)) { trip_tv(p.ctl, __LINE__); break; }
+              if (spin >= 32) __builtin_amdgcn_s_sleep(1);
+              asm volatile("" ::: "memory");
+              fv = (unsigned)BLD1(r_self, s_foff, AUX_SYS);
+            }
+            const int s_doff = ipc_base + IPC_OFF_NEAR_DATA + (lane * MMAX_TV + m) * 8;
+            pv = ld64_aux<AUX_SYS>(r_self, s_doff);
+          }
+#pragma unroll
+          for (int sh = 1; sh < 8; sh <<= 1) {
+            const uint32_t lo = (uint32_t)pv, hi = (uint32_t)(pv >> 32);
+            const uint64_t ov = ((uint64_t)(uint32_t)__shfl_xor((int)hi, sh) << 32) | (uint64_t)(uint32_t)__shfl_xor((int)lo, sh);
+            if (ov > pv) pv = ov;
+          }
+          g_near = pv;
+        }
+        if (g_near > 0ull) final_best = g_near;
       }
     }
+  }
+  if (wave == 0 && lane == 0) {
     int win_tok = lmh_decode_idx(final_best);
     if (p.vocab_size > 0 && (int64_t)win_tok >= p.vocab_size) win_tok = (int)(p.vocab_size - 1);
     p.argmax_out[m] = (int64_t)win_tok;

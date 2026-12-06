@@ -4,9 +4,13 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace laminar {
 
@@ -28,6 +32,66 @@ void append_utf8(std::string& out, uint32_t cp) {
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
+}
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static size_t scan_json_str_avx2(const char* p, size_t n, size_t i) {
+    const __m256i v_quote = _mm256_set1_epi8('"');
+    const __m256i v_bs = _mm256_set1_epi8('\\');
+    while (i + 32 <= n) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i cmp = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_quote), _mm256_cmpeq_epi8(v, v_bs));
+        const uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(cmp));
+        if (mask != 0u) return i + static_cast<size_t>(__builtin_ctz(mask));
+        i += 32;
+    }
+    while (i < n && p[i] != '"' && p[i] != '\\') ++i;
+    return i;
+}
+__attribute__((target("avx2")))
+static size_t scan_escape_str_avx2(const char* p, size_t n, size_t i) {
+    const __m256i v_quote = _mm256_set1_epi8('"');
+    const __m256i v_bs = _mm256_set1_epi8('\\');
+    const __m256i v_low = _mm256_set1_epi8(0x20);
+    const __m256i v_zero = _mm256_setzero_si256();
+    while (i + 32 <= n) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i is_nonascii = _mm256_cmpgt_epi8(v_zero, v);
+        const __m256i is_ctrl = _mm256_cmpgt_epi8(v_low, v);
+        const __m256i is_special = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_quote), _mm256_cmpeq_epi8(v, v_bs));
+        const uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(is_nonascii, is_ctrl), is_special)));
+        if (mask != 0u) return i + static_cast<size_t>(__builtin_ctz(mask));
+        i += 32;
+    }
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') break;
+        ++i;
+    }
+    return i;
+}
+#endif
+
+static inline size_t scan_json_str(const char* p, size_t n, size_t i) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2 && n - i >= 32) return scan_json_str_avx2(p, n, i);
+#endif
+    while (i < n && p[i] != '"' && p[i] != '\\') ++i;
+    return i;
+}
+
+static inline size_t scan_escape_str(const char* p, size_t n, size_t i) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2 && n - i >= 32) return scan_escape_str_avx2(p, n, i);
+#endif
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') break;
+        ++i;
+    }
+    return i;
 }
 
 struct Parser {
@@ -64,13 +128,23 @@ struct Parser {
     std::string parse_string() {
         if (pos >= s.size() || s[pos] != '"') throw std::runtime_error("JSON: expected '\"'");
         ++pos;
+        const char* const base = s.data();
+        const size_t n = s.size();
+        size_t i = scan_json_str(base, n, pos);
+        if (i < n && base[i] == '"') {
+            std::string out(base + pos, i - pos);
+            pos = i + 1;
+            return out;
+        }
         std::string out;
-        while (pos < s.size()) {
-            char c = s[pos++];
+        if (i > pos) out.append(base + pos, i - pos);
+        pos = i;
+        while (pos < n) {
+            char c = base[pos++];
             if (c == '"') return out;
             if (c == '\\') {
-                if (pos >= s.size()) throw std::runtime_error("JSON: unterminated escape");
-                char e = s[pos++];
+                if (pos >= n) throw std::runtime_error("JSON: unterminated escape");
+                char e = base[pos++];
                 switch (e) {
                     case '"': out.push_back('"'); break;
                     case '\\': out.push_back('\\'); break;
@@ -83,7 +157,7 @@ struct Parser {
                     case 'u': {
                         uint32_t cp = parse_hex4();
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (pos + 2 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                            if (pos + 2 <= n && base[pos] == '\\' && base[pos + 1] == 'u') {
                                 pos += 2;
                                 uint32_t lo = parse_hex4();
                                 if (lo >= 0xDC00 && lo <= 0xDFFF) {
@@ -98,43 +172,54 @@ struct Parser {
                         throw std::runtime_error("JSON: invalid escape character");
                 }
             } else {
-                out.push_back(c);
+                size_t span_start = pos - 1;
+                pos = scan_json_str(base, n, pos);
+                out.append(base + span_start, pos - span_start);
             }
         }
         throw std::runtime_error("JSON: unterminated string");
     }
 
     Json parse_number() {
+        const char* const base = s.data();
+        const size_t n = s.size();
         size_t start = pos;
-        if (pos < s.size() && s[pos] == '-') ++pos;
+        if (pos < n && base[pos] == '-') ++pos;
         bool is_float = false;
-        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
-        if (pos < s.size() && s[pos] == '.') {
+        while (pos < n && base[pos] >= '0' && base[pos] <= '9') ++pos;
+        if (pos < n && base[pos] == '.') {
             is_float = true;
             ++pos;
-            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            while (pos < n && base[pos] >= '0' && base[pos] <= '9') ++pos;
         }
-        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+        if (pos < n && (base[pos] == 'e' || base[pos] == 'E')) {
             is_float = true;
             ++pos;
-            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
-            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            if (pos < n && (base[pos] == '+' || base[pos] == '-')) ++pos;
+            while (pos < n && base[pos] >= '0' && base[pos] <= '9') ++pos;
         }
-        std::string_view num = s.substr(start, pos - start);
+        const size_t len = pos - start;
         if (!is_float) {
             int64_t v = 0;
-            auto res = std::from_chars(num.data(), num.data() + num.size(), v);
-            if (res.ec == std::errc{} && res.ptr == num.data() + num.size()) {
+            auto res = std::from_chars(base + start, base + pos, v);
+            if (res.ec == std::errc{} && res.ptr == base + pos) {
                 return Json(v);
             }
         }
-        std::string tmp(num);
-        char* endp = nullptr;
-        double dv = std::strtod(tmp.c_str(), &endp);
-        if (endp != tmp.c_str() + tmp.size()) {
-            throw std::runtime_error("JSON: invalid number '" + tmp + "'");
+        char fbuf[64];
+        if (len < sizeof(fbuf)) {
+            std::memcpy(fbuf, base + start, len);
+            fbuf[len] = '\0';
+            char* endp = nullptr;
+            double dv = std::strtod(fbuf, &endp);
+            if (endp == fbuf + len) return Json(dv);
+        } else {
+            std::string tmp(base + start, len);
+            char* endp = nullptr;
+            double dv = std::strtod(tmp.c_str(), &endp);
+            if (endp == tmp.c_str() + tmp.size()) return Json(dv);
         }
-        return Json(dv);
+        throw std::runtime_error("JSON: invalid number '" + std::string(base + start, len) + "'");
     }
 
     Json parse_array() {
@@ -212,30 +297,34 @@ struct Parser {
 
 void escape_string(std::string& out, const std::string& s) {
     out.push_back('"');
+    const char* const p = s.data();
     const size_t n = s.size();
-    for (size_t i = 0; i < n; ) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t i = 0;
+    while (i < n) {
+        const size_t span = i;
+        i = scan_escape_str(p, n, i);
+        if (i > span) out.append(p + span, i - span);
+        if (i >= n) break;
+        unsigned char c = static_cast<unsigned char>(p[i]);
         if (c < 0x80) {
             switch (c) {
-                case '"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20) {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                        out += buf;
-                    } else {
-                        out.push_back(static_cast<char>(c));
-                    }
+                case '"': out.append("\\\"", 2); break;
+                case '\\': out.append("\\\\", 2); break;
+                case '\b': out.append("\\b", 2); break;
+                case '\f': out.append("\\f", 2); break;
+                case '\n': out.append("\\n", 2); break;
+                case '\r': out.append("\\r", 2); break;
+                case '\t': out.append("\\t", 2); break;
+                default: {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    char buf[6] = {'\\', 'u', '0', '0', kHex[(c >> 4) & 0xF], kHex[c & 0xF]};
+                    out.append(buf, 6);
+                    break;
+                }
             }
             ++i;
         } else {
-            // Validate UTF-8 multibyte sequence; replace truncated/invalid bytes (e.g. mid-char max_tokens cut) with U+FFFD
+            // Validate UTF-8 multibyte sequence; replace truncated/invalid bytes with U+FFFD
             size_t seq_len = 0;
             if ((c & 0xE0) == 0xC0 && c >= 0xC2) seq_len = 2;
             else if ((c & 0xF0) == 0xE0) seq_len = 3;
@@ -243,14 +332,14 @@ void escape_string(std::string& out, const std::string& s) {
             bool ok = (seq_len > 0 && i + seq_len <= n);
             if (ok) {
                 for (size_t k = 1; k < seq_len; ++k) {
-                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { ok = false; break; }
+                    if ((static_cast<unsigned char>(p[i + k]) & 0xC0) != 0x80) { ok = false; break; }
                 }
             }
             if (ok) {
-                out.append(s, i, seq_len);
+                out.append(p + i, seq_len);
                 i += seq_len;
             } else {
-                out += "\xEF\xBF\xBD";
+                out.append("\xEF\xBF\xBD", 3);
                 ++i;
             }
         }
@@ -260,19 +349,22 @@ void escape_string(std::string& out, const std::string& s) {
 
 void dump_impl(std::string& out, const Json& v, int indent, int depth) {
     if (v.is_null()) {
-        out += "null";
+        out.append("null", 4);
     } else if (v.is_bool()) {
-        out += v.as_bool() ? "true" : "false";
+        if (v.as_bool()) out.append("true", 4);
+        else out.append("false", 5);
     } else if (v.is_int()) {
-        out += std::to_string(v.as_int());
+        char buf[32];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.as_int());
+        if (ec == std::errc{}) out.append(buf, static_cast<size_t>(ptr - buf));
     } else if (v.is_float()) {
         double d = v.as_double();
         if (!std::isfinite(d)) {
-            out += "null";
+            out.append("null", 4);
         } else {
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.17g", d);
-            out += buf;
+            int len = std::snprintf(buf, sizeof(buf), "%.17g", d);
+            if (len > 0) out.append(buf, static_cast<size_t>(len));
         }
     } else if (v.is_string()) {
         escape_string(out, v.as_string());

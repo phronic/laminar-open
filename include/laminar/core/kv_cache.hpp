@@ -418,6 +418,11 @@ struct KVCacheStats {
     CpuKVCacheStats cpu_cache;
     StateCacheStats state_cache;
 };
+struct KVSlotCounts {
+    int total_slots = 0;
+    int free_slots = 0;
+    int active_slots = 0;
+};
 
 /// Result of allocating KV (GPU L1 + optional Furnace layer-wise H2D L2 load-back)
 /// + optional tandem recurrent/hybrid State for a request.
@@ -485,10 +490,19 @@ public:
     HiCacheWritePolicy write_policy() const { return write_policy_; }
     int total_usable_slots() const { return num_slots_ - 1; }
     int num_free_slots() const { return static_cast<int>(free_.size()); }
+    KVSlotCounts fast_slot_counts() const {
+        return {num_slots_ - 1,
+                atomic_free_slots_.load(std::memory_order_relaxed),
+                atomic_active_slots_.load(std::memory_order_relaxed)};
+    }
     int num_cached_slots() const;
     int available_slots() const { return num_free_slots() + num_cached_slots(); }
+    bool has_available_slots(int needed) const {
+        if (needed <= 0) return true;
+        if (atomic_free_slots_.load(std::memory_order_relaxed) >= needed) return true;
+        return available_slots() >= needed;
+    }
     bool host_cache_enabled() const { return host_alloc_ != nullptr && kv_backend_ != nullptr; }
-
     KVTransferBackend* kv_backend() const { return kv_backend_.get(); }
     TandemStateCacheManager* state_cache() { return state_mgr_.get(); }
     const TandemStateCacheManager* state_cache() const { return state_mgr_.get(); }
@@ -634,9 +648,24 @@ private:
                             RadixNode* start_root = nullptr);
     int count_evictable_rec(const RadixNode* node) const;
     int count_host_duplicates_rec(const RadixNode* node) const;
-    void remove_tree_slot_ref(int32_t slot);
+    inline void inc_slot_ref(int32_t s) {
+        if (s > 0 && s < num_slots_) {
+            if (slot_refcount_[static_cast<size_t>(s)]++ == 0) ++active_slot_count_;
+        }
+    }
+    inline void dec_slot_ref(int32_t s) {
+        if (s > 0 && s < num_slots_) {
+            auto& rc = slot_refcount_[static_cast<size_t>(s)];
+            if (rc > 0 && --rc == 0) --active_slot_count_;
+        }
+    }
+    inline void remove_tree_slot_ref(int32_t slot) {
+        if (slot > 0 && slot < num_slots_) {
+            auto& rc = tree_slot_refcount_[static_cast<size_t>(slot)];
+            if (rc > 0) --rc;
+        }
+    }
     void maybe_return_slot_locked(int32_t slot);
-
     int num_slots_ = 0;
     bool enable_prefix_cache_ = true;
     ModelCacheSpec spec_;
@@ -648,15 +677,15 @@ private:
     uint64_t next_op_id_ = 1;
     uint64_t access_clock_ = 1;
 
-    std::deque<int32_t> free_;
-    std::unordered_set<int32_t> in_free_set_;
+    std::vector<int32_t> free_;
+    std::vector<uint8_t> in_free_set_;
     std::unique_ptr<RadixNode> root_;
     std::unordered_map<std::string, std::unique_ptr<RadixNode>> salted_roots_;
     std::unordered_map<std::string, std::vector<int32_t>> active_reqs_;
     std::unordered_map<std::string, std::vector<RadixNode*>> pinned_nodes_;
-    std::unordered_map<int32_t, int> slot_refcount_;      // Active request GPU slot refs
-    std::unordered_map<int32_t, int> tree_slot_refcount_; // Radix tree GPU slot refs (O(1))
-
+    std::vector<int32_t> slot_refcount_;      // O(1) flat active request GPU slot refcounts
+    std::vector<int32_t> tree_slot_refcount_; // O(1) flat radix tree GPU slot refcounts
+    int active_slot_count_ = 0;
     // Furnace-modeled L2 Host Pool + Async Transfer Ack Queues (zero extra background threads!)
     std::shared_ptr<KVTransferBackend> kv_backend_;
     std::unique_ptr<HostKVPoolAllocator> host_alloc_;
@@ -675,6 +704,16 @@ private:
     int64_t load_back_tokens_ = 0;
     int64_t host_evicted_tokens_ = 0;
     int64_t duplicate_reclaimed_tokens_ = 0;
+    void sync_slot_atomics_locked() {
+        atomic_free_slots_.store(static_cast<int>(free_.size()), std::memory_order_relaxed);
+        atomic_active_slots_.store(active_slot_count_, std::memory_order_relaxed);
+    }
+    struct SlotAtomicSync {
+        PagedKVCacheManager& mgr;
+        ~SlotAtomicSync() { mgr.sync_slot_atomics_locked(); }
+    };
+    std::atomic<int> atomic_free_slots_{0};
+    std::atomic<int> atomic_active_slots_{0};
 };
 
 }  // namespace laminar

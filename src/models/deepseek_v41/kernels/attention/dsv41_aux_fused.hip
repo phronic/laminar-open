@@ -1915,14 +1915,13 @@ dsv41_engram_gate_xgmi_kernel(EngramGateXgmiParams p) {
     const int wg_idx = m * HC_MULT + hc;
     if (tid == 0) {
       const int foff = slot * ENG_SLOT_BYTES + p.rank * ENG_PEER_STRIDE + ENG_FLAG_OFF + wg_idx * 64;
-#pragma nounroll
-      for (int peer = 0; peer < p.tp; peer++) {
-        if (peer != p.rank) {
+#pragma unroll
+      for (int peer = 0; peer < TP; peer++) {
+        if (peer < p.tp && peer != p.rank) {
           BST1((int)ep, rsrc(p.ipc[peer] + ENG_IPC_OFF), foff, A_SYS);
         }
       }
     }
-    // Wait on all 4 hc flags from every remote peer (covers remote slice hc + all 4 quarters of slice 4!)
     if (tid < p.tp * HC_MULT) {
       const int peer = tid >> 2;
       const int wait_hc = tid & 3;
@@ -1968,18 +1967,24 @@ dsv41_engram_gate_xgmi_kernel(EngramGateXgmiParams p) {
           vs0[i] = bf2f(vu & 0xFFFFu);
           vs1[i] = bf2f(vu >> 16);
         }
+        v4i kpk_all[TP], vpk_all[TP];
 #pragma unroll
         for (int src = 0; src < TP; src++) {
           if (src < p.tp && src != p.rank) {
             const int base = slot * ENG_SLOT_BYTES + src * ENG_PEER_STRIDE + m * 5 * H_dim * 2;
-            const v4i kpk = BLD(r_loc, base + (hc * H_dim + col) * 2, A_SYS);
-            const v4i vpk = BLD(r_loc, base + (4 * H_dim + col) * 2, A_SYS);
+            kpk_all[src] = BLD(r_loc, base + (hc * H_dim + col) * 2, A_SYS);
+            vpk_all[src] = BLD(r_loc, base + (4 * H_dim + col) * 2, A_SYS);
+          }
+        }
+#pragma unroll
+        for (int src = 0; src < TP; src++) {
+          if (src < p.tp && src != p.rank) {
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-              ks0[i] += bf2f((uint32_t)kpk[i] & 0xFFFFu);
-              ks1[i] += bf2f((uint32_t)kpk[i] >> 16);
-              vs0[i] += bf2f((uint32_t)vpk[i] & 0xFFFFu);
-              vs1[i] += bf2f((uint32_t)vpk[i] >> 16);
+              ks0[i] += bf2f((uint32_t)kpk_all[src][i] & 0xFFFFu);
+              ks1[i] += bf2f((uint32_t)kpk_all[src][i] >> 16);
+              vs0[i] += bf2f((uint32_t)vpk_all[src][i] & 0xFFFFu);
+              vs1[i] += bf2f((uint32_t)vpk_all[src][i] >> 16);
             }
           }
         }

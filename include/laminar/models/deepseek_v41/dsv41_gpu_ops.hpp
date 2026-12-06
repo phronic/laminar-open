@@ -7,6 +7,18 @@
 
 namespace laminar::dsv41::ops {
 
+/// Accumulate routed expert contributions into an initialized FP32 shared-expert
+/// output [M,5120]. inter_q is BF16 [M*topk,2304/tp]; w2_p uses the grouped
+/// W2 V4 layout for tp=4 or 8. Slots in each group (stride 16) are token*topk+k.
+/// Activation quantization is internal; no scale buffer or workspace is required.
+void dsv41_grouped_dn_10wg_f32_atomic(
+    const uint16_t* inter_q, const uint8_t* w2_p, const float* tw,
+    const int32_t* grp_exp, const int32_t* grp_cnt, const int32_t* grp_slots,
+    const int32_t* num_grps, float* out_f32, int M, int topk, int tp, hipStream_t stream);
+
+/// Bit-exact BF16 -> FP32 widening of n elements, including an incomplete vector tail.
+void copy_bf16_to_f32(const uint16_t* src_bf16, float* dst_f32, size_t n, hipStream_t stream);
+
 /// Convert OCP FP8 E4M3FN weights `[N, K]` + UE8M0 scales `[N/32, K/32]` into
 /// gfx942 FP8 E4M3FNUZ (`bias=8`, `0x80->0x00`) + FP32 scales (`2 * 2^(e-127)`)
 /// and pack directly into `dsv41_fp8_block32` layout `[N/16, K_pad/128, 2, 4, 16, 2, 2, 4]`!
@@ -65,11 +77,45 @@ void inv_rope_and_quant_woa_fp8(
     const uint16_t* attn_out, const float* freqs_real, const int32_t* positions,
     uint8_t* g0_fp8, float* g0_s, uint8_t* g1_fp8, float* g1_s,
     int M, hipStream_t stream);
+/// Fused inverse RoPE on `attn_out[M, 8, 512]` + per-row E4M3FNUZ quant for TP8's 1 local group `[M, 4096]`!
+void inv_rope_and_quant_woa_fp8_tp8(
+    const uint16_t* attn_out, const float* freqs_real, const int32_t* positions,
+    uint8_t* g0_fp8, float* g0_s, int M, hipStream_t stream);
+
+/// Quantize contiguous BF16 [M,1024] to E4M3FNUZ with one FP32 scale per row.
+/// Input and output have at least 16- and 8-byte alignment, respectively.
+void quant_per_token_fp8_fnuz_fast(const uint16_t* x, uint8_t* out, float* scale, int M, hipStream_t stream);
+
 /// Concatenate `[M, 1024]` + `[M, 1024]` BF16 -> per-row E4M3FNUZ `[M, 2048]` + `[M]` scale in ONE pass!
 void concat_quant_2x1024_to_fp8(
     const uint16_t* z0, const uint16_t* z1,
     uint8_t* out_fp8, float* out_scale, int M, hipStream_t stream);
 
+
+// res[M,20480] * fn[24,20480]^T -> raw[M,24], optionally also computing
+// rsqrt(mean(res^2)+eps) per row. Workspace is caller-owned, nonaliasing;
+// this capacity covers all M <= max_rows (including unaligned tail batches).
+constexpr size_t mhc_mix_workspace_floats(int max_rows) { return size_t(max_rows) * 40 * 25; }
+void mhc_mix_gemm_bf16_f32(const uint16_t* res, const uint16_t* fn,
+    float* raw, float* workspace, float* res_rsqrt_out, int M, float eps, hipStream_t stream);
+
+// Append-only extension of the MiMo prefill AR argument block, not a change
+// to its ABI. resid/out_resid are the four-channel residuals; out, gamma,
+// out_fp8 and out_fp8_s describe the optional normalized outputs. Requires
+// mode=2, fused_op=5, H=5120 and M divisible by the compiled TP. Raw mixes,
+// input rsqrt, scales, bases and both residual pointers are mandatory.
+// pre_out_save, res_rsqrt_out and the paired EO outputs are optional;
+// res_rsqrt_in and res_rsqrt_out may alias.
+template<class ArParams>
+struct Dsv41PrefillArMhcParams {
+    ArParams ar;
+    const float *mixes_raw, *res_rsqrt_in, *hc_scale, *hc_base;
+    float *pre_out_save, *res_rsqrt_out;
+    uint32_t* xq_eo_out;
+    float* xs_eo_out;
+    int sinkhorn_iters;
+    float hc_eps;
+};
 
 /// Fused mHC `post` + `pre_norm` + optional per-row E4M3FNUZ quant of `norm_out` + optional next `res_rsqrt`!
 void mhc_post_pre_norm_quant_fp8(
@@ -79,7 +125,16 @@ void mhc_post_pre_norm_quant_fp8(
     uint16_t* res_out, uint16_t* norm_out,
     uint8_t* norm_fp8_out, float* norm_fp8_s_out,
     int M, int H, float eps, hipStream_t stream,
-    float* res_rsqrt_out = nullptr);
+    float* res_rsqrt_out = nullptr,
+    uint32_t* xq_eo_out = nullptr,
+    float* xs_eo_out = nullptr,
+    const float* mixes_raw = nullptr,
+    const float* res_rsqrt_in = nullptr,
+    const float* hc_scale = nullptr,
+    const float* hc_base = nullptr,
+    float* pre_out_save = nullptr,
+    int sinkhorn_iters = 20,
+    float hc_eps = 1e-6f);
 
 /// Fast 1-wave64 `rcpf` Sinkhorn(20) using pre-computed `res_rsqrt[M]` (eliminates 168 MB residual re-read!).
 void mhc_mix_sinkhorn_from_rsqrt_f32(
@@ -141,6 +196,13 @@ void store_index_k_fp4_bf16(
     uint8_t* index_k_cache,      // [num_pages, idx_page_stride]
     int M, int idx_page_size, int idx_page_stride,
     hipStream_t stream);
+
+/// Normalize and rotate idx_k[M,128] and rotate latent[M,512] in place, then
+/// store index FP4 (slot > 0) and compressed V4 (slot >= 0) in one launch.
+void kv_src_norm_rope_store_v4_fp4(uint16_t* idx_k, const float* idx_norm_w,
+    uint16_t* latent, const float* freqs, const int32_t* pos, const int32_t* slots,
+    uint8_t* idx_cache, uint8_t* kv_cache, int M, int idx_page_size, int idx_page_stride,
+    int page_size, int page_stride, float eps, hipStream_t stream);
 
 /// Exact mHC `mix_stats + Sinkhorn(20)` for arbitrary M (prefill chunks of any size):
 /// `x_hc[M, 4, 5120]` BF16, `hc_fn[24, 20480]` FP32, `hc_scale[3]` FP32, `hc_base[24]` FP32 ->
@@ -352,6 +414,13 @@ void xgmi_allgather_i32_tp4_prefill(
     int32_t* const idx_ptrs[4], int32_t* const cand_ptrs[4],
     uint32_t* const flg_ptrs[4], int rank, int M, int slice_m,
     int idx_cols, int cand_cols, uint32_t epoch, hipStream_t stream);
+void xgmi_allreduce_bf16_tp8_prefill(
+    uint16_t* const in_ptrs[8], uint16_t* const out_ptrs[8],
+    uint32_t* const flg_ptrs[8], int rank, int total_elems, uint32_t epoch, hipStream_t stream);
+void xgmi_allgather_i32_tp8_prefill(
+    int32_t* const idx_ptrs[8], int32_t* const cand_ptrs[8],
+    uint32_t* const flg_ptrs[8], int rank, int M, int slice_m,
+    int idx_cols, int cand_cols, uint32_t epoch, hipStream_t stream);
 void gather_rows_bf16(
     const uint16_t* src, const int32_t* indices, uint16_t* out, int rows, int H, hipStream_t stream);
 void p2p_allreduce_bf16_tp8(
@@ -378,4 +447,268 @@ void compute_engram_hashes_batch(
     int B, int W, int vocab_size, int pad_token_id, int pad_comp_id, int image_token_id,
     hipStream_t stream);
 
+/// Fixed-width verify trees: row b*W+j has a request-local parent (-1 for root).
+/// Prefix indices come from the request table; speculative indices only from ancestors.
+void build_hb_tree_swa_indices_i32(
+    const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
+    const int32_t* tree_parent, const int32_t* req_to_token, int32_t* out_indices,
+    int B, int W, int topk, int window_size, int req_stride, hipStream_t stream);
+void build_hb_tree_comp_idx_short_i32(
+    const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
+    const int32_t* tree_parent, const int32_t* req_to_tbl, int32_t* out_indices,
+    int B, int W, int topk, int ratio, int req_stride, hipStream_t stream);
+void compute_hb_tree_engram_hashes(
+    const int32_t* verify_ids, const int32_t* verify_pos, const int32_t* tree_parent,
+    const int32_t* engram_hist_b4, const int32_t* token_map, const int64_t* mult,
+    const int64_t* primes, const int64_t* offsets, int64_t* out_l1, int64_t* out_l14,
+    int B, int W, int vocab_size, int pad_id, int comp_pad_id, int image_token_id, hipStream_t stream);
+
+/// Stage every node's [kv(512), score(512)] in FP32 without modifying committed ring state.
+void c2_prefill_pool_tree_fast(
+    const uint16_t* kv_score, const float* norm_w_f32, const int32_t* positions,
+    const int32_t* req_ids, const int32_t* tree_parent, const float* state_kv_score,
+    float* c2_scratch_out, uint16_t* out_latent, int32_t* out_valid,
+    int B, int W, int ring_size, float eps, hipStream_t stream);
+
+/// Packed verify trees launch M_total rows. row_base[m] is the flat root row
+/// and tree_parent[m] is local to that root. For Engram, row_req_idx[m] indexes
+/// the batch's B history records (it is not a cache request ID).
+/// Passing null row_base selects the original B * W layout.
+void build_hb_tree_swa_indices_i32(
+    const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
+    const int32_t* tree_parent, const int32_t* req_to_token, int32_t* out_indices,
+    int B, int W, int topk, int window_size, int req_stride, hipStream_t stream,
+    const int32_t* row_base, int M_total);
+void build_hb_tree_comp_idx_short_i32(
+    const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
+    const int32_t* tree_parent, const int32_t* req_to_tbl, int32_t* out_indices,
+    int B, int W, int topk, int ratio, int req_stride, hipStream_t stream,
+    const int32_t* row_base, int M_total);
+void compute_hb_tree_engram_hashes(
+    const int32_t* verify_ids, const int32_t* verify_pos, const int32_t* tree_parent,
+    const int32_t* engram_hist_b4, const int32_t* token_map, const int64_t* mult,
+    const int64_t* primes, const int64_t* offsets, int64_t* out_l1, int64_t* out_l14,
+    int B, int W, int vocab_size, int pad_id, int comp_pad_id, int image_token_id, hipStream_t stream,
+    const int32_t* row_base, const int32_t* row_req_idx, int M_total);
+void c2_prefill_pool_tree_fast(
+    const uint16_t* kv_score, const float* norm_w_f32, const int32_t* positions,
+    const int32_t* req_ids, const int32_t* tree_parent, const float* state_kv_score,
+    float* c2_scratch_out, uint16_t* out_latent, int32_t* out_valid,
+    int B, int W, int ring_size, float eps, hipStream_t stream,
+    const int32_t* row_base, int M_total);
+
+struct HbTreeCompactPools {
+    uint8_t* swa[40];
+    uint8_t* comp[4];
+    uint8_t* idx[4];
+    float* c2_state[3];
+    const float* c2_scratch[3];
+};
+
+/// keep_* describe accepted rows in commit order; later rows win on state-ring wrap.
+/// Slots refer to disjoint scratch/canonical physical slots (unshifted, matching store_kv_v4/store_index_k).
+void compact_hb_tree_kv_batch(
+    const HbTreeCompactPools& pools, const int32_t* keep_row, const int32_t* keep_src_slot,
+    const int32_t* keep_dst_slot, const int32_t* keep_pos, const int32_t* keep_req,
+    int n_keep, int kv_page_size, int kv_page_stride, int idx_page_size, int idx_page_stride,
+    int c2_ring_size, hipStream_t stream);
+
 }  // namespace laminar::dsv41::ops
+
+#if defined(LAMINAR_DSV41_MHC_DEVICE)
+// Shared by the standalone epilogue and the in-collective LDS row consumer.
+namespace laminar::dsv41::ops::mhc_device {
+using B8 = uint16_t __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ float unpack(uint16_t x) { return __uint_as_float(uint32_t(x) << 16); }
+__device__ __forceinline__ uint16_t pack(float x) {
+    uint32_t u = __float_as_uint(x);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+
+// Use DPP quad broadcasts for row sums; only column broadcasts cross quads.
+template<int Mask, int Index>
+__device__ __forceinline__ float broadcast(float x) {
+    if constexpr (Mask == 28)
+        return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), Index*0x55, 15, 15, false));
+    else
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), Mask | (Index << 5)));
+}
+__device__ __forceinline__ void sinkhorn(const float* raw, float rsq, const float* scale,
+    const float* base, float* hc, float* pre_save, int iters, float eps) {
+    const int lane = threadIdx.x;
+    if (lane < 8) {
+        const float v = __builtin_amdgcn_rcpf(1.f + __expf(-(scale[lane >> 2] * (raw[lane] * rsq) + base[lane])));
+        hc[lane] = lane < 4 ? v : 2.f * v;
+        if (pre_save && lane < 4) pre_save[lane] = v;
+    }
+    if (lane < 16) {
+        float v = __expf(scale[2] * (raw[8 + lane] * rsq) + base[8 + lane]);
+        float ir = __builtin_amdgcn_rcpf(eps + broadcast<28,0>(v) + broadcast<28,1>(v)
+                                           + broadcast<28,2>(v) + broadcast<28,3>(v));
+        for (int i = 0;;) {
+            // In the scalar reference clang contracts the normalized column
+            // sum as three FMAs, seeded by its second row's rounded product.
+            const float r = v * ir;
+            float sum = fmaf(broadcast<19,0>(v), broadcast<19,0>(ir), broadcast<19,4>(r));
+            sum = fmaf(broadcast<19,8>(v), broadcast<19,8>(ir), sum);
+            sum = fmaf(broadcast<19,12>(v), broadcast<19,12>(ir), sum);
+            const float prev = v;
+            v = r * __builtin_amdgcn_rcpf(sum + eps);
+            if (++i >= iters || (i > 1 && !__ballot(v != prev))) break;
+            ir = __builtin_amdgcn_rcpf(broadcast<28,0>(v) + broadcast<28,1>(v)
+                                     + broadcast<28,2>(v) + broadcast<28,3>(v) + eps);
+        }
+        hc[8 + lane] = v;
+    }
+}
+
+struct RowScratch { float hc[24], sq[10], rsq[10], amax[10]; };
+struct RowArgs {
+    const uint16_t *res, *gamma;
+    uint16_t *res_out, *norm;
+    uint8_t* fp8;
+    float *fp8_s, *rsqrt_out;
+    uint32_t* eo;
+    float* eo_s;
+    const float *raw, *rsqrt_in, *scale, *base, *post, *comb, *pre;
+    float* pre_save;
+    int iters;
+    float eps, hc_eps;
+};
+
+// One WG owns all 5120 columns. AR supplies its local BF16-rounded row
+// through LDS, while the separate launch supplies a pointer into global sub.
+template<int T>
+__device__ __forceinline__ void row(const RowArgs& a, int m, int H, const B8* sub, RowScratch& s) {
+    constexpr int Iter = (640 + T - 1) / T;
+    const int tid = threadIdx.x, n8 = H / 8;
+    const size_t row8 = size_t(m) * n8;
+    // Issue the first payload reads before wave 0 enters Sinkhorn. The other
+    // waves otherwise arrive at the barrier without an outstanding HBM load.
+    B8 first_sub{}, first_res[4]{};
+    if (tid < n8) {
+        first_sub = sub[tid];
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            first_res[h] = reinterpret_cast<const B8*>(a.res)[4*row8 + h*n8 + tid];
+    }
+    if (a.raw) {
+        if (tid < 16)
+            sinkhorn(a.raw + m * 24, a.rsqrt_in[m], a.scale, a.base, s.hc,
+                     a.pre_save ? a.pre_save + m * 4 : nullptr, a.iters, a.hc_eps);
+    } else if (tid < 24) {
+        s.hc[tid] = tid < 4 ? (a.pre ? a.pre[m * 4 + tid] : float(tid == 0))
+                  : tid < 8 ? a.post[m * 4 + tid - 4] : a.comb[m * 16 + tid - 8];
+    }
+    __syncthreads();
+    B8 cached[Iter];
+    // Fixed logical 512-column sums make AR+epilogue and the standalone
+    // epilogue bit-identical even when launched with different WG sizes.
+#pragma unroll
+    for (int t = 0; t < Iter; ++t) {
+        const int i = tid + T * t;
+        float sq = 0, channel_sq[4]{};
+        if (i < n8) {
+            B8 rv[4], y[4], cb;
+            const B8 sv = t == 0 ? first_sub : sub[i];
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                rv[h] = t == 0 ? first_res[h] : reinterpret_cast<const B8*>(a.res)[4 * row8 + h * n8 + i];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float f[4];
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    y[h][k] = pack(s.hc[4+h] * unpack(sv[k]) + s.hc[8+h] * unpack(rv[0][k])
+                        + s.hc[12+h] * unpack(rv[1][k]) + s.hc[16+h] * unpack(rv[2][k]) + s.hc[20+h] * unpack(rv[3][k]));
+                    f[h] = unpack(y[h][k]);
+                    if (a.rsqrt_out) channel_sq[h] = fmaf(f[h], f[h], channel_sq[h]);
+                }
+                cb[k] = pack(s.hc[0]*f[0] + s.hc[1]*f[1] + s.hc[2]*f[2] + s.hc[3]*f[3]);
+                sq = fmaf(unpack(cb[k]), unpack(cb[k]), sq);
+            }
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                reinterpret_cast<B8*>(a.res_out)[4 * row8 + h * n8 + i] = y[h];
+            cached[t] = cb;
+        }
+        float rsq = (channel_sq[0] + channel_sq[1]) + (channel_sq[2] + channel_sq[3]);
+#pragma unroll
+        for (int d = 32; d; d >>= 1) {
+            sq += __shfl_xor(sq, d);
+            if (a.rsqrt_out) rsq += __shfl_xor(rsq, d);
+        }
+        if (!(tid & 63) && i < 640) { s.sq[i >> 6] = sq; s.rsq[i >> 6] = rsq; }
+    }
+    __syncthreads();
+    float sum = 0, rsum = 0;
+#pragma unroll
+    for (int w = 0; w < 10; ++w) {
+        sum += s.sq[w];
+        if (a.rsqrt_out) rsum += s.rsq[w];
+    }
+    if (!tid && a.rsqrt_out) a.rsqrt_out[m] = rsqrtf(rsum / float(4 * H) + a.eps);
+    const float inv = rsqrtf(sum / float(H) + a.eps);
+    float am = 0;
+#pragma unroll
+    for (int t = 0; t < Iter; ++t) {
+        const int i = tid + T * t;
+        if (i < n8) {
+            B8 y = cached[t];
+            if (a.gamma) {
+                const B8 w = reinterpret_cast<const B8*>(a.gamma)[i];
+                float kam = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    y[k] = pack(unpack(y[k]) * inv * unpack(w[k]));
+                    kam = fmaxf(kam, fabsf(unpack(y[k])));
+                }
+                am = fmaxf(am, kam);
+                cached[t] = y;
+                if (a.eo) {
+#pragma unroll
+                    for (int d = 1; d < 16; d <<= 1) kam = fmaxf(kam, __shfl_xor(kam,d));
+                    const float scale = fmaxf(kam, 1e-10f) * (1.f / 240.f);
+                    const int l = i & 15;
+                    if (!l) a.eo_s[(row8 + i) >> 4] = scale;
+                    const float ki = __builtin_amdgcn_rcpf(scale);
+                    uint32_t even = 0, odd = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        uint32_t q = __builtin_amdgcn_cvt_pk_fp8_f32(unpack(y[2*k])*ki, unpack(y[2*k+1])*ki, 0, false);
+                        even |= (q & 255) << (8*k); odd |= ((q >> 8) & 255) << (8*k);
+                    }
+                    reinterpret_cast<uint2*>(a.eo)[row8 + (i & ~15) + (l & 3)*4 + (l >> 2)] = make_uint2(even,odd);
+                }
+            }
+            if (a.norm) reinterpret_cast<B8*>(a.norm)[row8 + i] = y;
+        }
+    }
+    if (a.fp8 && a.gamma) {
+#pragma unroll
+        for (int d = 32; d; d >>= 1) am = fmaxf(am, __shfl_xor(am,d));
+        if (!(tid & 63)) s.amax[tid >> 6] = am;
+        __syncthreads();
+        am = 1e-10f;
+#pragma unroll
+        for (int w = 0; w < T/64; ++w) am = fmaxf(am, s.amax[w]);
+        if (!tid) a.fp8_s[m] = am * (1.f / 240.f);
+        const float qi = 240.f / am;
+#pragma unroll
+        for (int t = 0; t < Iter; ++t) {
+            const int i = tid + T*t;
+            if (i < n8) {
+                const B8 y = cached[t];
+                uint32_t q[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    int lo = __builtin_amdgcn_cvt_pk_fp8_f32(unpack(y[k*4])*qi,unpack(y[k*4+1])*qi,0,false);
+                    q[k] = __builtin_amdgcn_cvt_pk_fp8_f32(unpack(y[k*4+2])*qi,unpack(y[k*4+3])*qi,lo,true);
+                }
+                reinterpret_cast<uint2*>(a.fp8)[row8 + i] = make_uint2(q[0],q[1]);
+            }
+        }
+    }
+}
+} // namespace laminar::dsv41::ops::mhc_device
+#endif

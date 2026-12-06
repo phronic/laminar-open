@@ -1389,7 +1389,7 @@ __global__ void __launch_bounds__(WAVES_P1 * 64, 2) dsv41_fp8_b32_attn_front_1la
   constexpr int TOTAL_WGS = Q_WGS + KV_WGS; // 280 (qr=1280) or 256 (qr=1536)
   constexpr int N1 = QR + 512;
   constexpr int NCH_K2 = QR / 128;          // 10 (qr=1280) or 12 (qr=1536)
-  constexpr int N2 = 8192;
+  constexpr int N2 = (64 / TP_MAX) * 512;   // 8192 (TP4) or 4096 (TP8)
   constexpr int A_SC1_LOC = 16;
 
   const int b = blockIdx.x;
@@ -1916,8 +1916,8 @@ __global__ void __launch_bounds__(WAVES_P1 * 64, 2) dsv41_fp8_b32_attn_front_1la
 
   // WGs 256..279 (qr=1280 KV Phase 1a WGs) exit immediately after publishing KV_DONE
   // (dedicated spare WGs b >= 280 run q_norm & kv_norm_store in parallel!).
-  if constexpr (TOTAL_WGS > 256) {
-    if (b >= 256) return;
+  if constexpr (TOTAL_WGS > (N2 / 32)) {
+    if (b >= (N2 / 32)) return;
   }
 
   // --------------------------------------------------------------------------
