@@ -839,15 +839,6 @@ int PagedKVCacheManager::count_evictable_rec(const RadixNode* node) const {
     return total;
 }
 
-int PagedKVCacheManager::count_host_duplicates_rec(const RadixNode* node) const {
-    int total = 0;
-    for (const auto& [_, child] : node->children) {
-        if (child->is_settled_host_duplicate()) ++total;
-        total += count_host_duplicates_rec(child.get());
-    }
-    return total;
-}
-
 int PagedKVCacheManager::num_cached_slots() const {
     std::lock_guard<std::mutex> lk(mu_);
     int total = count_evictable_rec(root_.get());
@@ -1002,19 +993,9 @@ int PagedKVCacheManager::reclaim_host_duplicates(int needed) {
 
     // Collect all settled host-duplicate nodes (present on BOTH GPU L1 and Host L2, zero DMA/host lock)
     std::vector<RadixNode*> dups;
-    std::vector<RadixNode*> stack;
-    for (auto& [_, c] : root_->children) stack.push_back(c.get());
-    for (auto& [_, sr] : salted_roots_) {
-        for (auto& [_, c] : sr->children) stack.push_back(c.get());
-    }
-    while (!stack.empty()) {
-        RadixNode* n = stack.back();
-        stack.pop_back();
-        if (n->is_settled_host_duplicate() && n->host_lock_ref == 0) {
-            dups.push_back(n);
-        }
-        for (auto& [_, c] : n->children) stack.push_back(c.get());
-    }
+    for_each_radix_node_locked([&](RadixNode* n) {
+        if (n->is_settled_host_duplicate() && n->host_lock_ref == 0) dups.push_back(n);
+    });
 
     // Furnace 2-pass rule: pass 1 spares imminent GPU D-leaves (about to demote for free!), pass 2 takes them.
     for (int pass = 0; pass < 2 && freed < needed; ++pass) {
@@ -1055,22 +1036,14 @@ int PagedKVCacheManager::evict_host_lru(int needed) {
     // Evict LRU unlocked H-leaves (host leaves with host_lock_ref == 0 && no in-flight DMA)
     while (freed < needed) {
         RadixNode* best_hleaf = nullptr;
-        std::vector<RadixNode*> stack;
-        for (auto& [_, c] : root_->children) stack.push_back(c.get());
-        for (auto& [_, sr] : salted_roots_) {
-            for (auto& [_, c] : sr->children) stack.push_back(c.get());
-        }
-        while (!stack.empty()) {
-            RadixNode* n = stack.back();
-            stack.pop_back();
+        for_each_radix_node_locked([&](RadixNode* n) {
             if (is_host_leaf(n) && n->host_lock_ref == 0 &&
                 n->write_through_pending_id == 0 && n->load_back_pending_id == 0) {
                 if (!best_hleaf || n->last_access_tick < best_hleaf->last_access_tick) {
                     best_hleaf = n;
                 }
             }
-            for (auto& [_, c] : n->children) stack.push_back(c.get());
-        }
+        });
         if (!best_hleaf) break;
 
         int n_tok = static_cast<int>(best_hleaf->host_slots.size());
@@ -1196,25 +1169,16 @@ void PagedKVCacheManager::proactive_backup_cold_tail_locked() {
 
     std::vector<RadixNode*> unbacked_dleaves;
     int ready_or_inflight_tokens = 0;
-    std::vector<RadixNode*> stack;
-    for (auto& [_, c] : root_->children) stack.push_back(c.get());
-    for (auto& [_, sr] : salted_roots_) {
-        for (auto& [_, c] : sr->children) stack.push_back(c.get());
-    }
-    while (!stack.empty()) {
-        RadixNode* n = stack.back();
-        stack.pop_back();
-        if (is_device_leaf(n)) {
-            if (n->has_host() && n->write_through_pending_id == 0 && n->device_lock_ref == 0) {
-                ready_or_inflight_tokens += static_cast<int>(n->device_slots.size());
-            } else if (n->write_through_pending_id != 0) {
-                ready_or_inflight_tokens += static_cast<int>(n->device_slots.size());
-            } else if (!n->has_host() && n->device_lock_ref == 0 && !n->device_slots.empty()) {
-                unbacked_dleaves.push_back(n);
-            }
+    for_each_radix_node_locked([&](RadixNode* n) {
+        if (!is_device_leaf(n)) return;
+        if (n->has_host() && n->write_through_pending_id == 0 && n->device_lock_ref == 0) {
+            ready_or_inflight_tokens += static_cast<int>(n->device_slots.size());
+        } else if (n->write_through_pending_id != 0) {
+            ready_or_inflight_tokens += static_cast<int>(n->device_slots.size());
+        } else if (!n->has_host() && n->device_lock_ref == 0 && !n->device_slots.empty()) {
+            unbacked_dleaves.push_back(n);
         }
-        for (auto& [_, c] : n->children) stack.push_back(c.get());
-    }
+    });
 
     const int target_runway_tokens = std::max(spec_.page_size, usable / 5);  // 20% instant-evict runway
     if (ready_or_inflight_tokens >= target_runway_tokens || unbacked_dleaves.empty()) return;
@@ -1373,24 +1337,12 @@ int PagedKVCacheManager::evict_device_lru(int needed) {
     while (freed < needed) {
         RadixNode* best_backed_dleaf = nullptr;
         RadixNode* best_any_dleaf = nullptr;
-        std::vector<RadixNode*> stack;
-        for (auto& [_, c] : root_->children) stack.push_back(c.get());
-        for (auto& [_, sr] : salted_roots_) {
-            for (auto& [_, c] : sr->children) stack.push_back(c.get());
-        }
-        while (!stack.empty()) {
-            RadixNode* n = stack.back();
-            stack.pop_back();
+        for_each_radix_node_locked([&](RadixNode* n) {
             if (is_device_leaf(n) && n->device_lock_ref == 0 && n->write_through_pending_id == 0) {
-                if (colder_victim(n, best_any_dleaf)) {
-                    best_any_dleaf = n;
-                }
-                if (n->has_host() && colder_victim(n, best_backed_dleaf)) {
-                    best_backed_dleaf = n;
-                }
+                if (colder_victim(n, best_any_dleaf)) best_any_dleaf = n;
+                if (n->has_host() && colder_victim(n, best_backed_dleaf)) best_backed_dleaf = n;
             }
-            for (auto& [_, c] : n->children) stack.push_back(c.get());
-        }
+        });
         // Prefer an already RAM-mirrored cold D-leaf for instant O(1) zero-stall demotion when its
         // popularity is not strictly hotter than the coldest unbacked leaf (or always under WriteBack
         // so eviction never blocks on synchronous D2H when a mirrored runway exists!).
@@ -1977,7 +1929,11 @@ KVCacheStats PagedKVCacheManager::stats() const {
         }
         st.cpu_cache.ongoing_write_throughs = static_cast<int>(ack_write_queue_.size());
         st.cpu_cache.ongoing_load_backs = static_cast<int>(ack_load_queue_.size());
-        st.cpu_cache.host_duplicate_nodes = count_host_duplicates_rec(root_.get());
+        int host_dups = 0;
+        for_each_radix_node_locked([&](const RadixNode* n) {
+            if (n->is_settled_host_duplicate()) ++host_dups;
+        });
+        st.cpu_cache.host_duplicate_nodes = host_dups;
         st.cpu_cache.write_through_tokens = write_through_tokens_;
         st.cpu_cache.write_back_demoted_tokens = write_back_demoted_tokens_;
         st.cpu_cache.load_back_tokens = load_back_tokens_;

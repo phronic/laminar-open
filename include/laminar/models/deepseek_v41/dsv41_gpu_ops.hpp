@@ -528,19 +528,6 @@ void copy_swa_slots_batch(
     const int32_t* src_slots, const int32_t* dst_slots, int n_slots,
     int page_size, int page_stride, hipStream_t stream);
 
-/// Pack/unpack arbitrary KVLayout.V4 (584 B/slot) and Index-K FP4 (68 B/slot) GPU slots <-> contiguous flat buffer.
-void gather_kv_v4_slots_to_flat(
-    const uint8_t* pool, const int32_t* slots, uint8_t* flat_out, int n_slots,
-    int page_size, int page_stride, hipStream_t stream);
-void scatter_flat_to_kv_v4_slots(
-    const uint8_t* flat_in, const int32_t* slots, uint8_t* pool, int n_slots,
-    int page_size, int page_stride, hipStream_t stream);
-void gather_idxk_slots_to_flat(
-    const uint8_t* pool, const int32_t* slots, uint8_t* flat_out, int n_slots,
-    int page_size, int page_stride, hipStream_t stream);
-void scatter_flat_to_idxk_slots(
-    const uint8_t* flat_in, const int32_t* slots, uint8_t* pool, int n_slots,
-    int page_size, int page_stride, hipStream_t stream);
 }  // namespace laminar::dsv41::ops
 
 #if defined(LAMINAR_DSV41_MHC_DEVICE)

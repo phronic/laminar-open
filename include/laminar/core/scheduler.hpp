@@ -96,6 +96,10 @@ private:
 
     void worker_loop();
     bool step_once();
+    struct StepContext;
+    bool try_run_decode_step(const StepContext& sc);
+    bool try_run_prefill_batch_step(const StepContext& sc, bool& split_wave_body);
+    bool run_single_prefill_chunk_step(const StepContext& sc, bool split_wave_body);
     void maybe_log_stats();
     void admit_waiting();
     void poll_pending_restores();

@@ -59,12 +59,14 @@ CORE_CPP_SRCS := \
     src/core/kv_cache.cpp \
     src/core/sampler.cpp \
     src/core/scheduler.cpp \
+    src/core/scheduler_metrics.cpp \
     src/tokenizer/bpe_tokenizer.cpp \
     src/parsers/parsers.cpp \
     src/media/media.cpp \
     src/runtime/safetensors.cpp \
     src/runtime/hf_hub.cpp \
     src/runtime/lam_cache.cpp \
+    src/runtime/hsa_sdma.cpp \
     src/runtime/gpu_runtime.cpp \
     src/models/model_package.cpp \
     src/server/http_server.cpp \

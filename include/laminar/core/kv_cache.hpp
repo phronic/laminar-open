@@ -178,9 +178,6 @@ public:
     /// Blocking host sync for full H2D `handle` (fallback when model doesn't use per-layer waits).
     virtual void sync_h2d(const LayerTransferHandle& handle) = 0;
 
-    /// Drain any in-flight D2H/H2D kernels on auxiliary transfer streams before launching
-    /// full-chip persistent cooperative kernels (which require all 304 CUs to avoid WG starvation deadlock).
-    virtual void sync_all_streams() {}
 protected:
     void* default_host_pool_ = nullptr;
     size_t default_slot_bytes_ = 0;
@@ -211,7 +208,6 @@ public:
     virtual uint64_t submit_state_h2d_async(const void* host_buf, int32_t dst_state_slot) = 0;
     virtual bool poll_state_h2d_done(uint64_t ack_id) = 0;
     virtual void sync_state_h2d(uint64_t ack_id) = 0;
-    virtual void sync_all_streams() {}
 };
 
 // ============================================================================
@@ -665,7 +661,20 @@ private:
                             size_t count,
                             RadixNode* start_root = nullptr);
     int count_evictable_rec(const RadixNode* node) const;
-    int count_host_duplicates_rec(const RadixNode* node) const;
+    template <class Fn>
+    void for_each_radix_node_locked(Fn&& fn) const {
+        std::vector<RadixNode*> stack;
+        for (const auto& [_, c] : root_->children) stack.push_back(c.get());
+        for (const auto& [_, sr] : salted_roots_) {
+            for (const auto& [_, c] : sr->children) stack.push_back(c.get());
+        }
+        while (!stack.empty()) {
+            RadixNode* n = stack.back();
+            stack.pop_back();
+            fn(n);
+            for (const auto& [_, c] : n->children) stack.push_back(c.get());
+        }
+    }
     inline void inc_slot_ref(int32_t s) {
         if (s > 0 && s < num_slots_) {
             if (slot_refcount_[static_cast<size_t>(s)]++ == 0) ++active_slot_count_;

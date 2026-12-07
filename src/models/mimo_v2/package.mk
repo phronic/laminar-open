@@ -13,6 +13,7 @@ MIMO_V2_KOUT     := $(KDIR)/mimo_v2
 MIMO_V2_CPP_SRCS := \
     $(MIMO_V2_DIR)/mimo_runtime.cpp \
     $(MIMO_V2_DIR)/multimodal_gpu.cpp \
+    $(MIMO_V2_DIR)/mimo_kv_transfer.cpp \
     $(MIMO_V2_DIR)/mimo_model.cpp
 
 MIMO_V2_HIP_SRCS := \

@@ -14,8 +14,11 @@ DSV41_CPP_SRCS := \
     $(DSV41_DIR)/dsv41_frontend.cpp \
     $(DSV41_DIR)/dsv41_runtime.cpp \
     $(DSV41_DIR)/dsv41_vision_gpu.cpp \
+    $(DSV41_DIR)/dsv41_kv_transfer.cpp \
     $(DSV41_DIR)/dsv41_model_load.cpp \
-    $(DSV41_DIR)/dsv41_model_exec.cpp
+    $(DSV41_DIR)/dsv41_aql_builder.cpp \
+    $(DSV41_DIR)/dsv41_prefill.cpp \
+    $(DSV41_DIR)/dsv41_decode.cpp
 DSV41_HIP_SRCS := \
     $(DSV41_DIR)/dsv41_gpu_ops.hip
 
