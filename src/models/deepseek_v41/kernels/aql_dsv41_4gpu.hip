@@ -1458,6 +1458,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_loc[row] = sl;
                 if (a.verify_swa_loc != nullptr) a.verify_swa_loc[row] = a.swa_tree_tmp_base + row;
                 a.verify_req[row] = rslot;
+                a.tree_parent_out[row] = par;
                 if (a.row_base_out != nullptr) a.row_base_out[row] = base;
                 // Global parent batch row encoded in upper 8 bits for C2 (`raw_loc_i64 == 0` ragged tree mode!)
                 const int g_par = (par >= 0) ? (base + par) : -1;
@@ -1492,6 +1493,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_loc[row] = sl;
                 if (a.verify_swa_loc != nullptr) a.verify_swa_loc[row] = active ? (swa_slot_base + j) : -1;
                 a.verify_req[row] = rslot;
+                a.tree_parent_out[row] = par;
                 a.verify_c2_loc[row] = (active && (p & 1)) ? (((par + 1) << 24) | sl) : 0;
                 int64_t cand = active ? -1LL : -2LL;
                 if (active) {
