@@ -593,6 +593,10 @@ void HttpServer::Response::start_sse(std::string_view req_id, bool close_conn) {
     } else {
         out.append("Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n");
     }
+    // Immediately flush an SSE comment chunk so reverse proxies (Cloudflare/nginx) observe active streaming
+    // bytes right away and don't trigger idle-origin read timeouts while long prefills run.
+    static constexpr std::string_view kSseKeepaliveChunk = "d\r\n: keepalive\n\n\r\n";
+    out.append(kSseKeepaliveChunk);
 }
 
 void HttpServer::Response::sse_data(std::string_view payload) {
@@ -808,14 +812,14 @@ SamplingParams parse_sampling_params(const Json& body) {
                     if (!v.is_number()) throw std::invalid_argument("`max_completion_tokens` must be an integer");
                     int64_t mt = v.as_int(1024);
                     if (mt < 1) throw std::invalid_argument("`max_completion_tokens` must be >= 1");
-                    sp.max_tokens = static_cast<int>(std::min<int64_t>(mt, 1048576));
+                    sp.max_tokens = static_cast<int>(std::min<int64_t>(mt, std::numeric_limits<int>::max()));
                     has_max_completion_tokens = true;
                 } else if (k == "max_tokens") {
                     if (!has_max_completion_tokens) {
                         if (!v.is_number()) throw std::invalid_argument("`max_tokens` must be an integer");
                         int64_t mt = v.as_int(1024);
                         if (mt < 1) throw std::invalid_argument("`max_tokens` must be >= 1");
-                        sp.max_tokens = static_cast<int>(std::min<int64_t>(mt, 1048576));
+                        sp.max_tokens = static_cast<int>(std::min<int64_t>(mt, std::numeric_limits<int>::max()));
                     }
                 } else if (k == "min_p") {
                     if (!v.is_number()) throw std::invalid_argument("`min_p` must be a number");
@@ -826,7 +830,7 @@ SamplingParams parse_sampling_params(const Json& body) {
                     if (!v.is_number()) throw std::invalid_argument("`min_tokens` must be an integer");
                     int64_t mnt = v.as_int(0);
                     if (mnt < 0) throw std::invalid_argument("`min_tokens` must be >= 0");
-                    sp.min_tokens = static_cast<int>(std::min<int64_t>(mnt, 1048576));
+                    sp.min_tokens = static_cast<int>(std::min<int64_t>(mnt, std::numeric_limits<int>::max()));
                 }
                 break;
             case 'n':
@@ -1764,6 +1768,15 @@ struct HttpServer::Reactor {
                         (!c.output.empty() && loop_now - c.last_write >= std::chrono::seconds(kSocketSendTimeoutSec))) {
                         drop(c);
                         continue;
+                    }
+                    if (c.phase == Connection::Serving && c.streaming && c.output.empty() &&
+                        loop_now - c.last_write >= std::chrono::seconds(15)) {
+                        static constexpr std::string_view kSseKeepaliveChunk = "d\r\n: keepalive\n\n\r\n";
+                        c.append_no_ts(kSseKeepaliveChunk);
+                        c.last_write = loop_now;
+                        const size_t prev_sz = active_fds.size();
+                        service(c.id, 0, false, false);
+                        if (active_fds.size() < prev_sz) continue;
                     }
                     if (loop_now >= c.deadline) {
                         const size_t prev_sz = active_fds.size();
@@ -2745,6 +2758,7 @@ void HttpServer::handle_chat_completions(const HttpRequest& req, Response& respo
             append_i64_dec(greq->request_id, ci);
         }
         greq->prompt_token_ids = (ci + 1 == n_choices) ? std::move(prep.prompt_token_ids) : prep.prompt_token_ids;
+        greq->cache_token_ids = (ci + 1 == n_choices) ? std::move(prep.cache_token_ids) : prep.cache_token_ids;
         greq->sampling = sp;
         if (sp.seed.has_value() && ci > 0) {
             greq->sampling.seed = *sp.seed + static_cast<uint64_t>(ci);
@@ -3440,6 +3454,7 @@ void HttpServer::handle_audio_transcriptions(const HttpRequest& req, Response& r
     auto greq = std::make_shared<GenerationRequest>();
     greq->request_id = req_id;
     greq->prompt_token_ids = std::move(prep.prompt_token_ids);
+    greq->cache_token_ids = std::move(prep.cache_token_ids);
     greq->sampling.temperature = temperature;
     greq->sampling.max_tokens = std::max(1, max_cap - static_cast<int>(greq->prompt_token_ids.size()));
     greq->sampling.enable_thinking = false;

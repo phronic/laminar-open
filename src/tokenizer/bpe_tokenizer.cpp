@@ -219,6 +219,45 @@ void BpeTokenizer::load_from_file(const std::string& tokenizer_json_path) {
     // Longest-first order so e.g. `<|mimo_audio_start|>` matches before any shorter prefix
     std::sort(added_tokens_.begin(), added_tokens_.end(),
               [](const AddedToken& a, const AddedToken& b) { return a.content.size() > b.content.size(); });
+    // Build compact prefix trie + first-byte table for O(N) earliest-longest added_token scanning
+    // (replaces O(M * K * N) repeated std::string_view::find over 1,283+ added tokens).
+    added_first_byte_.fill(0);
+    added_trie_root_.fill(-1);
+    added_trie_.clear();
+    added_trie_.emplace_back();  // node 0 = root
+    for (int32_t idx = 0; idx < static_cast<int32_t>(added_tokens_.size()); ++idx) {
+        const std::string& s = added_tokens_[static_cast<size_t>(idx)].content;
+        if (s.empty()) continue;
+        const uint8_t b0 = static_cast<uint8_t>(s[0]);
+        added_first_byte_[b0] = 1;
+        int32_t node = added_trie_root_[b0];
+        if (node < 0) {
+            node = static_cast<int32_t>(added_trie_.size());
+            added_trie_.emplace_back();
+            added_trie_root_[b0] = node;
+        }
+        for (size_t k = 1; k < s.size(); ++k) {
+            const uint8_t ch = static_cast<uint8_t>(s[k]);
+            int32_t next = -1;
+            for (const auto& [edge_b, child] : added_trie_[static_cast<size_t>(node)].children) {
+                if (edge_b == ch) { next = child; break; }
+            }
+            if (next < 0) {
+                next = static_cast<int32_t>(added_trie_.size());
+                added_trie_.emplace_back();
+                added_trie_[static_cast<size_t>(node)].children.emplace_back(ch, next);
+            }
+            node = next;
+        }
+        if (added_trie_[static_cast<size_t>(node)].match_idx < 0) {
+            added_trie_[static_cast<size_t>(node)].match_idx = idx;
+        }
+    }
+    // Direct single-byte -> token ID table to avoid per-byte hash lookups in bpe_encode_chunk.
+    for (int b = 0; b < 256; ++b) {
+        auto it = piece_to_id_.find(byte_to_utf8_[b]);
+        byte_to_id_[b] = (it != piece_to_id_.end()) ? it->second : -1;
+    }
     // Pre-decode every token ID once at load time -> O(1) memcpy per token during streaming/batched decode!
     id_to_raw_bytes_.assign(id_to_piece_.size(), "");
     id_is_special_.assign(id_to_piece_.size(), 0);
@@ -619,21 +658,21 @@ void BpeTokenizer::bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>
     if (chunk.empty()) return;
 
     // Fast path: whole byte-encoded piece directly in vocab (e.g. common words)
-    std::string bpiece;
-    bpiece.reserve(chunk.size() * 2);
+    thread_local std::string bpiece;
+    bpiece.clear();
+    if (bpiece.capacity() < chunk.size() * 2) bpiece.reserve(chunk.size() * 2);
     for (unsigned char b : chunk) bpiece += byte_to_utf8_[b];
     if (auto it = piece_to_id_.find(bpiece); it != piece_to_id_.end()) {
         out.push_back(it->second);
         return;
     }
 
-    std::vector<int32_t> syms;
-    syms.reserve(chunk.size());
+    thread_local std::vector<int32_t> syms;
+    syms.clear();
+    if (syms.capacity() < chunk.size()) syms.reserve(chunk.size());
     for (unsigned char b : chunk) {
-        auto it = piece_to_id_.find(byte_to_utf8_[b]);
-        if (it != piece_to_id_.end()) {
-            syms.push_back(it->second);
-        }
+        int32_t tid = byte_to_id_[b];
+        if (tid >= 0) syms.push_back(tid);
     }
 
     while (syms.size() >= 2) {
@@ -652,21 +691,20 @@ void BpeTokenizer::bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>
         }
         if (best_merged < 0) break;
 
-        // Merge all non-overlapping occurrences of the winning pair
+        // Merge all non-overlapping occurrences of the winning pair in-place
         int32_t a = syms[best_idx];
         int32_t b = syms[best_idx + 1];
-        std::vector<int32_t> next;
-        next.reserve(syms.size() - 1);
+        size_t w = 0;
         for (size_t i = 0; i < syms.size();) {
             if (i + 1 < syms.size() && syms[i] == a && syms[i + 1] == b) {
-                next.push_back(best_merged);
+                syms[w++] = best_merged;
                 i += 2;
             } else {
-                next.push_back(syms[i]);
+                syms[w++] = syms[i];
                 ++i;
             }
         }
-        syms.swap(next);
+        syms.resize(w);
     }
 
     out.insert(out.end(), syms.begin(), syms.end());
@@ -675,34 +713,57 @@ void BpeTokenizer::bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>
 std::vector<int32_t> BpeTokenizer::encode(std::string_view text) const {
     std::vector<int32_t> out;
     if (text.empty()) return out;
+    out.reserve(text.size() / 3 + 16);
 
-    // Split on added/special tokens first (exact longest match at earliest occurrence)
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t earliest = std::string::npos;
-        const AddedToken* matched = nullptr;
-        for (const auto& at : added_tokens_) {
-            size_t found = text.find(at.content, pos);
-            if (found != std::string::npos) {
-                if (earliest == std::string::npos || found < earliest ||
-                    (found == earliest && at.content.size() > matched->content.size())) {
-                    earliest = found;
-                    matched = &at;
-                }
-            }
-        }
-        if (!matched) {
-            auto chunks = pretokenize(text.substr(pos));
-            for (const auto& c : chunks) bpe_encode_chunk(c, out);
-            break;
-        }
-        if (earliest > pos) {
-            auto chunks = pretokenize(text.substr(pos, earliest - pos));
-            for (const auto& c : chunks) bpe_encode_chunk(c, out);
-        }
-        out.push_back(matched->id);
-        pos = earliest + matched->content.size();
+    auto encode_plain = [&](std::string_view span) {
+        if (span.empty()) return;
+        auto chunks = pretokenize(span);
+        for (const auto& c : chunks) bpe_encode_chunk(c, out);
+    };
+
+    if (added_tokens_.empty()) {
+        encode_plain(text);
+        return out;
     }
+
+    // Single-pass O(N) earliest-longest added-token scanner using first-byte filter + prefix trie.
+    const char* const data = text.data();
+    const size_t n = text.size();
+    size_t seg_start = 0;
+    size_t pos = 0;
+    while (pos < n) {
+        const uint8_t b0 = static_cast<uint8_t>(data[pos]);
+        if (!added_first_byte_[b0]) {
+            ++pos;
+            continue;
+        }
+        int32_t node = added_trie_root_[b0];
+        int32_t best_idx = added_trie_[static_cast<size_t>(node)].match_idx;
+        size_t k = pos + 1;
+        while (k < n) {
+            const uint8_t ch = static_cast<uint8_t>(data[k]);
+            int32_t next = -1;
+            for (const auto& [edge_b, child] : added_trie_[static_cast<size_t>(node)].children) {
+                if (edge_b == ch) { next = child; break; }
+            }
+            if (next < 0) break;
+            node = next;
+            if (added_trie_[static_cast<size_t>(node)].match_idx >= 0) {
+                best_idx = added_trie_[static_cast<size_t>(node)].match_idx;
+            }
+            ++k;
+        }
+        if (best_idx >= 0) {
+            if (pos > seg_start) encode_plain(text.substr(seg_start, pos - seg_start));
+            const auto& at = added_tokens_[static_cast<size_t>(best_idx)];
+            out.push_back(at.id);
+            pos += at.content.size();
+            seg_start = pos;
+        } else {
+            ++pos;
+        }
+    }
+    if (seg_start < n) encode_plain(text.substr(seg_start, n - seg_start));
     return out;
 }
 

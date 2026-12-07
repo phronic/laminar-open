@@ -5,6 +5,7 @@
 #include "laminar/core/config.hpp"
 #include "laminar/core/cli.hpp"
 #include "laminar/core/grammar.hpp"
+#include "laminar/core/host_memory.hpp"
 #include "laminar/core/json.hpp"
 #include "laminar/core/kv_cache.hpp"
 #include "laminar/core/sampler.hpp"
@@ -725,7 +726,85 @@ void test_swa_ring_wraparound_and_prefix_cache() {
     assert(st.swa_ring_decoupled == true);
     assert(st.swa_ring_stride == RING_STRIDE);
 
-    std::printf("  [PASS] test_swa_ring_wraparound_and_prefix_cache (wraparound, COW ring isolation, exact non-aligned prefix hit)\n");
+    // 3. Exact-checkpoint mode (`swa_ring_require_exact_ckpt = true`, DeepSeek-V4.1):
+    //    An arbitrary mid-prefix split (no SWA checkpoint at or near split) MUST clamp to the deepest
+    //    exact SWA checkpoint rather than rolling back into a zeroed SWA ring!
+    {
+        ModelCacheSpec exact_spec = spec;
+        exact_spec.page_size = 64;
+        exact_spec.swa_ring_require_exact_ckpt = true;
+        auto kv_be2 = std::make_shared<MockKVTransferBackend>(1024, 64);
+        auto st_be2 = std::make_shared<MockStateTransferBackend>(16, 256);
+        PagedKVCacheManager emgr(1024, true, exact_spec,
+                                 /*cpu_kv_bytes=*/64 * 512, kv_be2,
+                                 HiCacheWritePolicy::WriteThrough, /*threshold=*/1,
+                                 /*gpu_state_slots=*/8, /*cpu_state_bytes=*/256 * 16, st_be2);
+        std::vector<int32_t> ep1(317);
+        for (int i = 0; i < 317; ++i) ep1[i] = 40000 + i;
+        auto ea1 = emgr.allocate_hybrid_for_request("ex_1", ep1, 16);
+        assert(ea1.cached_prefix_len == 0);
+        st_be2->write_state_tag(ea1.state.active_state_slot, 0x5A);
+        assert(emgr.checkpoint_request_state("ex_1", ep1, 128));
+        st_be2->write_state_tag(ea1.state.active_state_slot, 0x7B);
+        assert(emgr.checkpoint_request_state("ex_1", ep1, 317));
+        emgr.release_request("ex_1", &ep1, true);
+        emgr.flush_async_offloads();
+
+        // Exact non-page-aligned turn continuation (317 % 64 != 0) MUST hit full 317 with host RAM cache enabled!
+        std::vector<int32_t> ep1_next = ep1;
+        for (int i = 0; i < 25; ++i) ep1_next.push_back(65000 + i);
+        auto ea1b = emgr.allocate_hybrid_for_request("ex_1b", ep1_next, 16);
+        emgr.wait_allocation_ready(ea1b);
+        assert(ea1b.cached_prefix_len == 317);
+        assert(ea1b.state.matched_prefix_len == 317);
+        assert(st_be2->read_state_tag(ea1b.state.active_state_slot) == 0x7B);
+        emgr.release_request("ex_1b", nullptr, false);
+
+        // Diverge at token 260 (between checkpoints 128 and 317): must clamp to exact checkpoint 128 (tag 0x5A)!
+        std::vector<int32_t> ep2(ep1.begin(), ep1.begin() + 260);
+        for (int i = 0; i < 30; ++i) ep2.push_back(70000 + i);
+        auto ea2 = emgr.allocate_hybrid_for_request("ex_2", ep2, 16);
+        emgr.wait_allocation_ready(ea2);
+        assert(ea2.cached_prefix_len == 128);
+        assert(ea2.state.matched_prefix_len == 128);
+        assert(st_be2->read_state_tag(ea2.state.active_state_slot) == 0x5A);
+        emgr.release_request("ex_2", nullptr, false);
+
+        // Diverge at token 90 (before first checkpoint 128): must clamp to 0 (no approximate fallback)!
+        std::vector<int32_t> ep3(ep1.begin(), ep1.begin() + 90);
+        for (int i = 0; i < 20; ++i) ep3.push_back(80000 + i);
+        auto ea3 = emgr.allocate_hybrid_for_request("ex_3", ep3, 16);
+        emgr.wait_allocation_ready(ea3);
+        assert(ea3.cached_prefix_len == 0);
+        assert(ea3.state.matched_prefix_len == 0);
+        emgr.release_request("ex_3", nullptr, false);
+
+        // Content-hashed multimodal keys (negative sentinels < 0) hit on identical image & miss on different image!
+        std::vector<int32_t> mm_a = {10, 20, -11111, -22222, -33333, 30, 40, 50};
+        auto ma1 = emgr.allocate_hybrid_for_request("mm_1", mm_a, 16);
+        assert(ma1.cached_prefix_len == 0);
+        st_be2->write_state_tag(ma1.state.active_state_slot, 0xC3);
+        assert(emgr.checkpoint_request_state("mm_1", mm_a, static_cast<int>(mm_a.size())));
+        emgr.release_request("mm_1", &mm_a, true);
+
+        // Turn 2 with same image + follow-up text -> exact hit on full mm_a (8 tokens, tag 0xC3)!
+        std::vector<int32_t> mm_a2 = mm_a;
+        mm_a2.push_back(60); mm_a2.push_back(70);
+        auto ma2 = emgr.allocate_hybrid_for_request("mm_2", mm_a2, 16);
+        emgr.wait_allocation_ready(ma2);
+        assert(ma2.cached_prefix_len == 8);
+        assert(st_be2->read_state_tag(ma2.state.active_state_slot) == 0xC3);
+        emgr.release_request("mm_2", nullptr, false);
+
+        // Turn 2 with DIFFERENT image at same positions -> diverges at token 2 (0 hit because no ckpt at 2)!
+        std::vector<int32_t> mm_b = {10, 20, -99991, -99992, -99993, 30, 40, 50, 60};
+        auto mb1 = emgr.allocate_hybrid_for_request("mm_3", mm_b, 16);
+        emgr.wait_allocation_ready(mb1);
+        assert(mb1.cached_prefix_len == 0);
+        emgr.release_request("mm_3", nullptr, false);
+    }
+
+    std::printf("  [PASS] test_swa_ring_wraparound_and_prefix_cache (wraparound, COW ring isolation, exact non-aligned prefix hit, exact-ckpt SWA clamp, multimodal sentinel keys)\n");
 }
 
 void test_tokenizer_and_media() {
@@ -752,6 +831,32 @@ void test_tokenizer_and_media() {
         std::printf("  [PASS] test_tokenizer_and_media (exact MiMo BPE ID match [785,6722,315,9625,374]!)\n");
     } else {
         std::printf("  [PASS] test_tokenizer_and_media (media only)\n");
+    }
+    std::string dsv_tok_file = "/root/furnace-test/models/DeepSeek-V4.1-Flash-1017/tokenizer.json";
+    if (std::filesystem::exists(dsv_tok_file)) {
+        BpeTokenizer dtok;
+        dtok.load_from_file(dsv_tok_file);
+        // Verify exact special/added token splitting (longest-match + mixed DSML/User/Assistant/think tags)
+        // AND verify O(N) throughput on a 250-turn ~800KB multi-turn agentic transcript (~1,750 special tokens).
+        std::string turn =
+            "<\xef\xbd\x9cUser\xef\xbd\x9c>Read file src/foo.cpp\n"
+            "int x = compute_value(a, b, c);\n"
+            "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c><think>Checking.</think>"
+            "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls><\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke name=\"read\">"
+            "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke></\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>"
+            "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>";
+        auto single = dtok.encode(turn);
+        assert(!single.empty() && single.front() == 128803 && single.back() == 1);
+        assert(dtok.decode(single, /*skip_special_tokens=*/false) == turn);
+        std::string big = "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>";
+        big.reserve(turn.size() * 250 + 64);
+        for (int i = 0; i < 250; ++i) big += turn;
+        auto t0 = std::chrono::steady_clock::now();
+        auto big_ids = dtok.encode(big);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        assert(big_ids.size() == 1 + single.size() * 250);
+        assert(ms < 1000.0);  // Was ~25,700 ms before O(N) trie; now < 100 ms!
+        std::printf("  [PASS] test_tokenizer_dsv41_fast_trie (%zu tokens, 250 turns in %.1f ms)\n", big_ids.size(), ms);
     }
 }
 
@@ -4821,6 +4926,42 @@ void test_production_kv_scheduler_and_http_features() {
         // Verify completion_tokens_details.reasoning_tokens is present in usage
         assert(Json::parse(p_mm.second).at("usage").at("completion_tokens_details").contains("reasoning_tokens"));
 
+        // Content-hashed multimodal prefix caching through LaminarScheduler:
+        // Turn 1 with image sentinel keys caches prefix; Turn 2 with same image gets full cache hit;
+        // Turn 3 with DIFFERENT image sentinel keys at the same position diverges cleanly at the image!
+        {
+            auto req1 = std::make_shared<GenerationRequest>();
+            req1->request_id = "mm-sched-1";
+            req1->prompt_token_ids = {11, 12, 10, 10, 10, 13, 14};
+            req1->cache_token_ids  = {11, 12, -101, -102, -103, 13, 14};
+            PreprocessedVisual vis1; vis1.grid_t = 1; vis1.grid_h = 2; vis1.grid_w = 2;
+            req1->multimodal.images.push_back(vis1);
+            req1->sampling.temperature = 0.0f; req1->sampling.max_tokens = 2;
+            sched2.submit(req1);
+            sched2.drain(2000);
+            assert(req1->cached_prefix_len == 0);
+
+            auto req2 = std::make_shared<GenerationRequest>();
+            req2->request_id = "mm-sched-2";
+            req2->prompt_token_ids = {11, 12, 10, 10, 10, 13, 14, 15, 16};
+            req2->cache_token_ids  = {11, 12, -101, -102, -103, 13, 14, 15, 16};
+            req2->multimodal.images.push_back(vis1);
+            req2->sampling.temperature = 0.0f; req2->sampling.max_tokens = 2;
+            sched2.submit(req2);
+            sched2.drain(2000);
+            assert(req2->cached_prefix_len == 7);
+
+            auto req3 = std::make_shared<GenerationRequest>();
+            req3->request_id = "mm-sched-3";
+            req3->prompt_token_ids = {11, 12, 10, 10, 10, 13, 14, 15, 16};
+            req3->cache_token_ids  = {11, 12, -901, -902, -903, 13, 14, 15, 16};
+            req3->multimodal.images.push_back(vis1);
+            req3->sampling.temperature = 0.0f; req3->sampling.max_tokens = 2;
+            sched2.submit(req3);
+            sched2.drain(2000);
+            assert(req3->cached_prefix_len == 2);
+        }
+
         // /flush_cache & /abort_request
         auto [st_fc, p_fc] = http_raw("POST", "/flush_cache", "{}");
         assert(st_fc == 200 && Json::parse(p_fc.second).at("status").as_string() == "ok");
@@ -5253,6 +5394,332 @@ void test_deepseek_v41_components() {
     std::printf("  [PASS] test_deepseek_v41_components (frontend, DSML, grammar, Engram GPU-AQL parity, TP4/TP8, zero-graph HSA/AQL)\n");
 }
 
+void test_container_aware_auto_ram_and_async_next_step_h2d() {
+    namespace fs = std::filesystem;
+    // 1. Docker / Kubernetes cgroup v2 & v1 + /proc/meminfo RAM probe & 80% auto budget tests
+    const fs::path tmp = fs::temp_directory_path() / ("laminar_cg_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "cgv2", ec);
+    fs::create_directories(tmp / "cgv1", ec);
+
+    // Write synthetic /proc/meminfo: 3 TiB host, 2 TiB MemAvailable
+    const fs::path meminfo = tmp / "meminfo";
+    {
+        std::ofstream f(meminfo);
+        f << "MemTotal:       3221225472 kB\n";
+        f << "MemFree:        1073741824 kB\n";
+        f << "MemAvailable:   2147483648 kB\n";
+    }
+    constexpr uint64_t kGiB = 1024ULL * 1024 * 1024;
+
+    // 1a. cgroup v2 container with 200 GiB limit, 120 GiB current, 90 GiB file (20 GiB shmem -> 70 GiB reclaimable), 10 GiB slab_reclaimable
+    // Non-reclaimable = 120 - (70 + 10) = 40 GiB -> cgroup available = 160 GiB < 2 TiB host -> effective = 160 GiB!
+    {
+        std::ofstream(tmp / "cgv2/memory.max") << (200ULL * kGiB) << "\n";
+        std::ofstream(tmp / "cgv2/memory.high") << "max\n";
+        std::ofstream(tmp / "cgv2/memory.current") << (120ULL * kGiB) << "\n";
+        std::ofstream(tmp / "cgv2/memory.stat")
+            << "file " << (90ULL * kGiB) << "\n"
+            << "shmem " << (20ULL * kGiB) << "\n"
+            << "slab_reclaimable " << (10ULL * kGiB) << "\n";
+        HostMemoryInfo info = probe_host_memory(meminfo.string(), (tmp / "cgv2").string(), "");
+        assert(info.cgroup_limited);
+        assert(info.cgroup_source == "cgroupv2");
+        assert(info.cgroup_limit_bytes == 200ULL * kGiB);
+        assert(info.cgroup_available_bytes == 160ULL * kGiB);
+        assert(info.effective_available_bytes == 160ULL * kGiB);
+
+        // 80% auto budget across KV + State (single replica): total = 128 GiB
+        AutoRamCacheBudget b1 = resolve_ram_cache_budget(-1, -1, 0.80, true, true, 6ULL * 1024 * 1024, 1, &info);
+        assert(b1.kv_cache_bytes + b1.state_cache_bytes <= 128ULL * kGiB);
+        assert(b1.kv_cache_bytes >= 110ULL * kGiB);
+        assert(b1.state_cache_bytes >= 512ULL * 1024 * 1024);
+
+        // DP=2 splits total budget cleanly in half (~64 GiB per replica)
+        AutoRamCacheBudget b2 = resolve_ram_cache_budget(-1, -1, 0.80, true, true, 6ULL * 1024 * 1024, 2, &info);
+        assert(b2.kv_cache_bytes + b2.state_cache_bytes <= 64ULL * kGiB);
+        assert(b2.kv_cache_bytes >= 54ULL * kGiB);
+
+        // Explicit 0 disables caches cleanly
+        AutoRamCacheBudget b0 = resolve_ram_cache_budget(0, 0, 0.80, true, true, 6ULL * 1024 * 1024, 1, &info);
+        assert(b0.kv_cache_bytes == 0 && b0.state_cache_bytes == 0);
+    }
+
+    // 1b. cgroup v1 container with 100 GiB limit, 50 GiB usage, 30 GiB reclaimable file -> 80 GiB available!
+    {
+        std::ofstream(tmp / "cgv1/memory.limit_in_bytes") << (100ULL * kGiB) << "\n";
+        std::ofstream(tmp / "cgv1/memory.usage_in_bytes") << (50ULL * kGiB) << "\n";
+        std::ofstream(tmp / "cgv1/memory.stat")
+            << "total_inactive_file " << (20ULL * kGiB) << "\n"
+            << "total_active_file " << (10ULL * kGiB) << "\n";
+        HostMemoryInfo info = probe_host_memory(meminfo.string(), "", (tmp / "cgv1").string());
+        assert(info.cgroup_limited);
+        assert(info.cgroup_source == "cgroupv1");
+        assert(info.effective_available_bytes == 80ULL * kGiB);
+        AutoRamCacheBudget b = resolve_ram_cache_budget(-1, 0, 0.80, true, false, 0, 1, &info);
+        assert(b.kv_cache_bytes == 64ULL * kGiB);
+        assert(b.state_cache_bytes == 0);
+    }
+    fs::remove_all(tmp, ec);
+
+    // 2. Zero-stall async next-step H2D deferral test:
+    //    An active decoding request MUST NOT stall on a newly admitted request whose H2D load-back is still in flight;
+    //    decode steps continue immediately while H2D finishes asynchronously, and the prefill starts on the next step!
+    class DelayedH2DKVBackend final : public KVTransferBackend {
+    public:
+        explicit DelayedH2DKVBackend(int delay_polls) : delay_polls_(delay_polls) {}
+        bool init_host_pool(int, size_t) override { return true; }
+        void destroy_host_pool() override {}
+        uint64_t submit_d2h_async(const int32_t*, const int32_t*, int) override { return ++ack_; }
+        bool poll_d2h_done(uint64_t) override { return true; }
+        void sync_d2h(uint64_t) override {}
+        LayerTransferHandle submit_h2d_layerwise_async(const int32_t*, const int32_t*, int) override {
+            h2d_submitted_.fetch_add(1);
+            remaining_polls_.store(delay_polls_);
+            return LayerTransferHandle{0, ++ack_};
+        }
+        void wait_layer_h2d_on_compute(const LayerTransferHandle&, int) override {}
+        bool poll_h2d_done(const LayerTransferHandle&) override {
+            int cur = remaining_polls_.load();
+            if (cur > 0) {
+                remaining_polls_.fetch_sub(1);
+                return false;
+            }
+            return true;
+        }
+        void sync_h2d(const LayerTransferHandle&) override {
+            sync_stalls_.fetch_add(1);
+            remaining_polls_.store(0);
+        }
+        std::atomic<int> h2d_submitted_{0};
+        std::atomic<int> sync_stalls_{0};
+    private:
+        int delay_polls_;
+        std::atomic<int> remaining_polls_{0};
+        std::atomic<uint64_t> ack_{0};
+    };
+
+    class AsyncH2DTestModel final : public ModelPackage {
+    public:
+        explicit AsyncH2DTestModel(std::shared_ptr<DelayedH2DKVBackend> be) : be_(std::move(be)) {}
+        std::string model_type() const override { return "async_h2d_test"; }
+        std::string hf_architecture() const override { return "AsyncH2DTest"; }
+        int vocab_size() const override { return 1000; }
+        const std::unordered_set<int32_t>& eos_token_ids() const override { static const std::unordered_set<int32_t> e{999}; return e; }
+        int num_layers() const override { return 4; }
+        int hidden_size() const override { return 64; }
+        ModelTopologySpec topology_spec() const override { return {}; }
+        std::string default_reasoning_parser() const override { return "none"; }
+        std::string default_tool_call_parser() const override { return "none"; }
+        int max_position_embeddings() const override { return 4096; }
+        EngineCapabilities capabilities() const override { EngineCapabilities c; c.num_layers = 4; return c; }
+        ModelCacheSpec cache_spec() const override {
+            ModelCacheSpec s;
+            s.page_size = 16;
+            s.has_full_attention = true;
+            s.kv_groups.push_back({"full", 2, 64, -1});
+            return s;
+        }
+        std::shared_ptr<KVTransferBackend> kv_transfer_backend() const override { return be_; }
+        void load() override {}
+        std::vector<int32_t> encode_text(std::string_view) const override { return {1, 2, 3}; }
+        std::string decode_tokens(const std::vector<int32_t>& ids, bool) const override { return std::string(ids.size(), 'a'); }
+        PreparedInputs prepare_chat_inputs(const Json&, const Json&, bool, bool) const override { return {}; }
+        StepOutput prefill_chunk(GenerationRequest& req, int, int, bool is_last, bool) override {
+            if (req.request_id == "r_reload") prefill_reload_saw_dec_steps_.store(decode_steps_r1_.load());
+            StepOutput o;
+            o.step_ms = 1.0;
+            if (is_last) o.next_token_ids = {10};
+            return o;
+        }
+        std::unordered_map<std::string, StepOutput> decode_step(const std::vector<GenerationRequest*>& reqs) override {
+            std::unordered_map<std::string, StepOutput> out;
+            for (auto* r : reqs) {
+                if (r->request_id == "r_dec") decode_steps_r1_.fetch_add(1);
+                StepOutput o;
+                o.step_ms = 1.0;
+                o.next_token_ids = {11};
+                out.emplace(r->request_id, std::move(o));
+            }
+            return out;
+        }
+        std::atomic<int> decode_steps_r1_{0};
+        std::atomic<int> prefill_reload_saw_dec_steps_{-1};
+    private:
+        std::shared_ptr<DelayedH2DKVBackend> be_;
+    };
+
+    auto delayed_be = std::make_shared<DelayedH2DKVBackend>(/*delay_polls=*/3);
+    AsyncH2DTestModel model(delayed_be);
+    LaminarConfig cfg;
+    cfg.kv_pool_tokens = 256;
+    cfg.kv_page_size = 16;
+    cfg.max_seq_len = 512;
+    cfg.cpu_kv_cache_mb = 4;
+    cfg.cpu_state_cache_mb = 0;
+    cfg.hicache_write_policy = "write_through";
+    cfg.enable_speculative = false;
+    cfg.enable_piggyback = false;
+    cfg.log_stats_interval_s = 0.0;
+    LaminarScheduler sched(cfg, model);
+    sched.start();
+
+    auto wait_done = [](std::shared_ptr<std::atomic<bool>>& flag) {
+        for (int i = 0; i < 400 && !flag->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(flag->load());
+    };
+
+    // Step 1: Seed 64-token prefix into GPU L1 + CPU L2 via write_through
+    std::vector<int32_t> shared_p(64);
+    for (int i = 0; i < 64; ++i) shared_p[i] = 500 + i;
+    {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto r = std::make_shared<GenerationRequest>();
+        r->request_id = "r_seed";
+        r->prompt_token_ids = shared_p;
+        r->sampling.max_tokens = 1;
+        r->on_delta = [done](const EngineOutputDelta&, bool fin) { if (fin) done->store(true); };
+        sched.submit(r);
+        wait_done(done);
+    }
+    // Step 2: Evict GPU L1 completely (demoting shared_p to H-leaf on CPU L2!) with a 220-token filler
+    {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto r = std::make_shared<GenerationRequest>();
+        r->request_id = "r_evict";
+        r->prompt_token_ids.resize(220);
+        for (int i = 0; i < 220; ++i) r->prompt_token_ids[i] = 9000 + i;
+        r->disable_prefix_cache = true;
+        r->sampling.max_tokens = 1;
+        r->on_delta = [done](const EngineOutputDelta&, bool fin) { if (fin) done->store(true); };
+        sched.submit(r);
+        wait_done(done);
+    }
+    // Step 3: Start an active decoding request (10 steps) AND submit r_reload (hits H-leaf -> async H2D taking 3 polls).
+    // While r_reload's H2D is still pending, r_dec MUST execute >= 3 decode steps with ZERO sync_h2d() stalls!
+    auto dec_done = std::make_shared<std::atomic<bool>>(false);
+    auto rel_done = std::make_shared<std::atomic<bool>>(false);
+    {
+        auto r_dec = std::make_shared<GenerationRequest>();
+        r_dec->request_id = "r_dec";
+        r_dec->prompt_token_ids = {1, 2, 3, 4};
+        r_dec->disable_prefix_cache = true;
+        r_dec->sampling.max_tokens = 12;
+        r_dec->on_delta = [dec_done](const EngineOutputDelta&, bool fin) { if (fin) dec_done->store(true); };
+        sched.submit(r_dec);
+        for (int i = 0; i < 100 && model.decode_steps_r1_.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        auto r_rel = std::make_shared<GenerationRequest>();
+        r_rel->request_id = "r_reload";
+        r_rel->prompt_token_ids = shared_p;
+        r_rel->prompt_token_ids.push_back(777);
+        r_rel->sampling.max_tokens = 1;
+        r_rel->on_delta = [rel_done](const EngineOutputDelta&, bool fin) { if (fin) rel_done->store(true); };
+        sched.submit(r_rel);
+    }
+    wait_done(dec_done);
+    wait_done(rel_done);
+    sched.stop();
+    assert(delayed_be->h2d_submitted_.load() >= 1);
+    assert(delayed_be->sync_stalls_.load() == 0);  // ZERO blocking sync_h2d() stalls!
+    assert(model.prefill_reload_saw_dec_steps_.load() >= 3);  // Decode kept stepping while H2D streamed!
+
+    // 3. Popularity-aware cold-tail pre-mirroring test (KV + SWA state):
+    //    Once VRAM exceeds 75% occupancy, the LEAST popular (`hit_count` ascending, LRU tie-break)
+    //    entries are proactively mirrored to RAM over async D2H while hot entries stay VRAM-only.
+    //    When VRAM fills and evicts, eviction demotes the pre-mirrored cold entry in O(1) with ZERO
+    //    synchronous D2H stalls, and the hot entry stays resident on GPU L1!
+    {
+        ModelCacheSpec pspec;
+        pspec.page_size = 16;
+        pspec.has_full_attention = true;
+        pspec.has_recurrent_state = true;
+        pspec.kv_groups.push_back(KVSlabGroupSpec{"full_attn", 2, 64, -1});
+        pspec.state_groups.push_back(StateGroupSpec{"swa_ring", 4, 256, 16});
+
+        auto p_kv = std::make_shared<MockKVTransferBackend>(128, 64);
+        auto p_st = std::make_shared<MockStateTransferBackend>(16, 256);
+        // 127 usable GPU slots; 75% threshold triggers when free < 31 (used >= 96).
+        PagedKVCacheManager pmgr(128, true, pspec,
+                                 /*cpu_kv_bytes=*/64 * 256, p_kv,
+                                 HiCacheWritePolicy::WriteBack, 1,
+                                 /*gpu_state_slots=*/8, /*cpu_state_bytes=*/256 * 16, p_st);
+
+        auto make_prompt = [](int base, int len) {
+            std::vector<int32_t> p(len);
+            for (int i = 0; i < len; ++i) p[i] = base + i;
+            return p;
+        };
+        auto p_hot = make_prompt(1000, 32);
+        auto p_cold_old = make_prompt(2000, 32);
+        auto p_cold_new = make_prompt(3000, 32);
+        auto p_extra = make_prompt(4000, 16);
+
+        // Insert cold_old first (oldest tick, hit_count=1)
+        {
+            auto a = pmgr.allocate_hybrid_for_request("cold_old", p_cold_old, 0);
+            for (int i = 0; i < 32; ++i) p_kv->write_slot_pattern(a.kv_slots[i], 0x22);
+            p_st->write_state_tag(a.state.active_state_slot, 0x22);
+            pmgr.release_request("cold_old", &p_cold_old, true);
+        }
+        // Insert p_hot and hit it twice more so hit_count = 3
+        // Use 33-token continuations so max_match=32 hits the exact 32-token Markov state checkpoint!
+        auto p_hot_q = p_hot;
+        p_hot_q.push_back(9999);
+        auto p_cold_old_q = p_cold_old;
+        p_cold_old_q.push_back(8888);
+        {
+            auto a = pmgr.allocate_hybrid_for_request("hot_1", p_hot, 0);
+            for (int i = 0; i < 32; ++i) p_kv->write_slot_pattern(a.kv_slots[i], 0x11);
+            p_st->write_state_tag(a.state.active_state_slot, 0x11);
+            pmgr.release_request("hot_1", &p_hot, true);
+            for (int h = 0; h < 2; ++h) {
+                auto ah = pmgr.allocate_hybrid_for_request("hot_hit_" + std::to_string(h), p_hot_q, 0);
+                assert(ah.gpu_cached_prefix_len == 32);
+                pmgr.release_request("hot_hit_" + std::to_string(h), &p_hot, true);
+            }
+        }
+        // Insert cold_new + extra to push VRAM occupancy to 112/127 (88% > 75%)
+        {
+            auto a = pmgr.allocate_hybrid_for_request("cold_new", p_cold_new, 0);
+            for (int i = 0; i < 32; ++i) p_kv->write_slot_pattern(a.kv_slots[i], 0x33);
+            pmgr.release_request("cold_new", &p_cold_new, true);
+            auto ae = pmgr.allocate_hybrid_for_request("extra", p_extra, 0);
+            pmgr.release_request("extra", &p_extra, true);
+        }
+        assert(p_kv->d2h_calls.load() == 0);
+
+        // Scheduler tick polls check_hicache_events(): proactively mirrors coldest leaf (p_cold_old) to RAM!
+        pmgr.check_hicache_events();
+        assert(p_kv->d2h_calls.load() >= 1);
+        // Second tick drains ack so p_cold_old is settled & ready for instant O(1) eviction!
+        pmgr.check_hicache_events();
+        const int d2h_before_evict = p_kv->d2h_calls.load();
+
+        // Allocate 32 fresh tokens (forces eviction since only 15 free!):
+        // MUST evict p_cold_old instantly with ZERO synchronous D2H calls during eviction!
+        auto p_incoming = make_prompt(5000, 32);
+        auto ai = pmgr.allocate_hybrid_for_request("incoming", p_incoming, 0, false);
+        assert(p_kv->d2h_calls.load() == d2h_before_evict);  // Instant O(1) eviction — 0 blocking D2H!
+        pmgr.release_request("incoming", nullptr, false);
+
+        // Verify p_hot stayed on GPU L1 (0 H2D load-back), while p_cold_old demoted to RAM L2 and reloads byte-exact!
+        auto ah_check = pmgr.allocate_hybrid_for_request("hot_check", p_hot_q, 0);
+        assert(ah_check.gpu_cached_prefix_len == 32 && ah_check.cpu_restored_prefix_len == 0);
+        pmgr.release_request("hot_check", nullptr, false);
+
+        auto ac_check = pmgr.allocate_hybrid_for_request("cold_reload", p_cold_old_q, 0);
+        pmgr.wait_allocation_ready(ac_check);
+        assert(ac_check.gpu_cached_prefix_len == 0 && ac_check.cpu_restored_prefix_len == 32);
+        for (int i = 0; i < 32; ++i) assert(p_kv->read_slot_byte(ac_check.kv_slots[i]) == 0x22);
+        pmgr.release_request("cold_reload", nullptr, false);
+    }
+
+    std::printf("  [PASS] test_container_aware_auto_ram_and_async_next_step_h2d (cgroup v2/v1 80%% auto-RAM, DP split, zero-stall H2D deferral, LFU+LRU pre-mirror eviction)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5260,7 +5727,8 @@ int main(int argc, char** argv) {
         test_async_sse_concurrency();
         return 0;
     }
-    std::printf("=== Running Laminar C++20 Test Suite ===\n");
+    const bool cpu_only = (argc == 2 && std::string_view(argv[1]) == "--cpu-only");
+    std::printf("=== Running Laminar C++20 Test Suite%s ===\n", cpu_only ? " (CPU-only)" : "");
     test_json();
     test_parsers();
     test_kv_and_sampler();
@@ -5281,12 +5749,21 @@ int main(int argc, char** argv) {
     test_hf_hub_resolution_and_cache();
     test_cli_parser_and_topology_contract();
     test_second_architecture_public_contract_and_conformance();
-    test_grammar_engine_and_schema_validation();
-    test_sampler_logprobs_bias_min_tokens_and_spec_grammar();
-    test_structured_outputs_logprobs_n_and_anti_poisoning();
-    test_gpu_logit_transforms_parity();
+    if (GrammarEngine::available()) {
+        test_grammar_engine_and_schema_validation();
+        test_sampler_logprobs_bias_min_tokens_and_spec_grammar();
+        test_structured_outputs_logprobs_n_and_anti_poisoning();
+    } else {
+        std::printf("  [SKIP] grammar tests (XGrammar headers not built into this binary)\n");
+    }
+    if (!cpu_only) {
+        test_gpu_logit_transforms_parity();
+    }
     test_production_kv_scheduler_and_http_features();
-    test_deepseek_v41_components();
+    test_container_aware_auto_ram_and_async_next_step_h2d();
+    if (!cpu_only) {
+        test_deepseek_v41_components();
+    }
     std::printf("=== ALL LAMINAR C++20 TESTS PASSED! ===\n");
     return 0;
 }

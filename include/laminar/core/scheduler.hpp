@@ -98,6 +98,7 @@ private:
     bool step_once();
     void maybe_log_stats();
     void admit_waiting();
+    void poll_pending_restores();
     void handle_new_tokens(const std::string& rid, const StepOutput& out);
     void finalize_request_locked(const std::string& rid, FinishReason reason, EngineOutputDelta* merged_delta = nullptr);
     void flush_deferred_finals();

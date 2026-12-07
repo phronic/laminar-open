@@ -2,6 +2,7 @@
 #include "laminar/core/scheduler.hpp"
 
 #include "laminar/core/sampler.hpp"
+#include "laminar/core/host_memory.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -89,6 +90,61 @@ ModelCacheSpec build_effective_cache_spec(const LaminarConfig& cfg, const ModelP
     return spec;
 }
 
+PagedKVCacheManager build_kv_cache_manager(const LaminarConfig& cfg, ModelPackage& model) {
+    const ModelCacheSpec spec = build_effective_cache_spec(cfg, model);
+    const int kv_slots =
+        model.effective_kv_pool_tokens() > 0 ? model.effective_kv_pool_tokens() : std::max(256, cfg.kv_pool_tokens);
+    const int state_slots = model.effective_state_pool_slots() > 0
+        ? model.effective_state_pool_slots()
+        : (cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots);
+    auto kv_be = model.kv_transfer_backend();
+    auto st_be = model.state_transfer_backend();
+    const bool has_state_cache = spec.has_recurrent_state && state_slots > 0 && st_be != nullptr;
+    const AutoRamCacheBudget budget = resolve_ram_cache_budget(
+        cfg.cpu_kv_cache_mb,
+        cfg.cpu_state_cache_mb,
+        cfg.cpu_cache_ram_fraction,
+        kv_be != nullptr,
+        has_state_cache,
+        spec.total_state_bytes(),
+        std::max(1, cfg.dp_size));
+    if ((cfg.cpu_kv_cache_mb < 0 && budget.kv_cache_bytes > 0) ||
+        (cfg.cpu_state_cache_mb < 0 && budget.state_cache_bytes > 0)) {
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        if (budget.mem.cgroup_limited) {
+            std::fprintf(stderr,
+                         "[laminar] Auto-sized RAM L2 cache (%.0f%% of %.1f GiB available via %s, limit %.1f GiB, dp=%d): "
+                         "KV=%.1f GiB, State=%.1f GiB\n",
+                         budget.target_fraction * 100.0,
+                         static_cast<double>(budget.mem.effective_available_bytes) / kGiB,
+                         budget.mem.cgroup_source.c_str(),
+                         static_cast<double>(budget.mem.cgroup_limit_bytes) / kGiB,
+                         budget.dp_replicas,
+                         static_cast<double>(budget.kv_cache_bytes) / kGiB,
+                         static_cast<double>(budget.state_cache_bytes) / kGiB);
+        } else {
+            std::fprintf(stderr,
+                         "[laminar] Auto-sized RAM L2 cache (%.0f%% of %.1f GiB available host RAM, dp=%d): "
+                         "KV=%.1f GiB, State=%.1f GiB\n",
+                         budget.target_fraction * 100.0,
+                         static_cast<double>(budget.mem.effective_available_bytes) / kGiB,
+                         budget.dp_replicas,
+                         static_cast<double>(budget.kv_cache_bytes) / kGiB,
+                         static_cast<double>(budget.state_cache_bytes) / kGiB);
+        }
+    }
+    return PagedKVCacheManager(
+        kv_slots,
+        cfg.enable_prefix_cache,
+        spec,
+        budget.kv_cache_bytes,
+        std::move(kv_be),
+        parse_write_policy(cfg.hicache_write_policy),
+        cfg.hicache_write_through_threshold,
+        state_slots,
+        budget.state_cache_bytes,
+        std::move(st_be));
+}
 }  // namespace
 
 PromHistogram::PromHistogram(std::initializer_list<double> boundaries)
@@ -129,18 +185,7 @@ LaminarScheduler::RequestMetrics::RequestMetrics()
 LaminarScheduler::LaminarScheduler(const LaminarConfig& cfg, ModelPackage& model)
     : cfg_(cfg),
       model_(model),
-      kv_(model.effective_kv_pool_tokens() > 0 ? model.effective_kv_pool_tokens() : std::max(256, cfg.kv_pool_tokens),
-          cfg.enable_prefix_cache,
-          build_effective_cache_spec(cfg, model),
-          cfg.cpu_kv_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_kv_cache_mb) * 1024ULL * 1024ULL : 0ULL,
-          model.kv_transfer_backend(),
-          parse_write_policy(cfg.hicache_write_policy),
-          cfg.hicache_write_through_threshold,
-          model.effective_state_pool_slots() > 0
-              ? model.effective_state_pool_slots()
-              : (cfg.swa_ring_pool ? std::max(cfg.state_pool_slots, cfg.max_num_seqs * 2) : cfg.state_pool_slots),
-          cfg.cpu_state_cache_mb > 0 ? static_cast<size_t>(cfg.cpu_state_cache_mb) * 1024ULL * 1024ULL : 0ULL,
-          model.state_transfer_backend()),
+      kv_(build_kv_cache_manager(cfg, model)),
       sgl_itl_(kInterTokenSeconds), sgl_prompt_(kTokenLengths), sgl_uncached_prompt_(kTokenLengths),
       sgl_generation_(kTokenLengths) {
     active_.reserve(1024);
@@ -354,9 +399,15 @@ void LaminarScheduler::admit_waiting() {
             if (!kv_.has_available_slots(need_slots)) break;
 
             waiting_.pop_front();
-            bool allow_cache = req.multimodal.empty() && !req.disable_prefix_cache;
+            const bool mm_cacheable = req.multimodal.empty() ||
+                (req.cache_token_ids.size() == req.prompt_token_ids.size() && !req.cache_token_ids.empty());
+            const bool allow_cache = mm_cacheable && !req.disable_prefix_cache;
+            const auto& cache_keys =
+                (req.cache_token_ids.size() == req.prompt_token_ids.size() && !req.cache_token_ids.empty())
+                    ? req.cache_token_ids
+                    : req.prompt_token_ids;
             RequestCacheAllocation alloc = kv_.allocate_hybrid_for_request(
-                rid, req.prompt_token_ids, 16, allow_cache, req.cache_salt);
+                rid, cache_keys, 16, allow_cache, req.cache_salt);
             req.kv_slot_ids = std::move(alloc.kv_slots);
             req.cached_prefix_len = alloc.cached_prefix_len;
             req.gpu_cached_prefix_len = alloc.gpu_cached_prefix_len;
@@ -381,6 +432,45 @@ void LaminarScheduler::admit_waiting() {
         sync_queue_atomics_locked();
     }
     flush_deferred_finals();
+}
+
+void LaminarScheduler::poll_pending_restores() {
+    std::vector<std::pair<std::string, RequestCacheAllocation>> to_poll;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& prid : prefilling_) {
+            auto it = active_.find(prid);
+            if (it == active_.end() || !it->second.cache_restore_pending) continue;
+            to_poll.emplace_back(prid, std::move(it->second.cache_alloc));
+        }
+    }
+    if (to_poll.empty()) return;
+    std::vector<std::pair<std::string, RequestCacheAllocation>> still_pending;
+    std::vector<std::string> became_ready;
+    for (auto& [prid, alloc] : to_poll) {
+        if (kv_.poll_allocation_ready(alloc)) {
+            became_ready.push_back(prid);
+        } else {
+            still_pending.emplace_back(prid, std::move(alloc));
+        }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& prid : became_ready) {
+        auto it = active_.find(prid);
+        if (it == active_.end()) continue;
+        it->second.cache_restore_pending = false;
+        it->second.req->h2d_layer_consumer_id = -1;
+        it->second.req->h2d_layer_fence_id = 0;
+    }
+    for (auto& [prid, alloc] : still_pending) {
+        auto it = active_.find(prid);
+        if (it != active_.end()) {
+            it->second.cache_alloc = std::move(alloc);
+        } else {
+            // Request vanished while polling; ensure pins are released cleanly.
+            kv_.wait_allocation_ready(alloc);
+        }
+    }
 }
 
 void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishReason reason, EngineOutputDelta* merged_delta) {
@@ -441,18 +531,27 @@ void LaminarScheduler::finalize_request_locked(const std::string& rid, FinishRea
         st.cache_restore_pending = false;
     }
     model_.on_request_finished(req);
-    if (reason != FinishReason::Aborted && req.multimodal.empty() && !req.disable_prefix_cache) {
+    const bool mm_cacheable = req.multimodal.empty() ||
+        (req.cache_token_ids.size() == req.prompt_token_ids.size() && !req.cache_token_ids.empty());
+    if (reason != FinishReason::Aborted && mm_cacheable && !req.disable_prefix_cache) {
+        const auto& cache_keys =
+            (req.cache_token_ids.size() == req.prompt_token_ids.size() && !req.cache_token_ids.empty())
+                ? req.cache_token_ids
+                : req.prompt_token_ids;
+        // Never publish the last generated token into radix/state caches because the forward pass
+        // never wrote its KV entry (only prompt + output[0..N-2] have committed KV/SWA state!).
+        const size_t committed_out = req.output_token_ids.empty() ? 0 : (req.output_token_ids.size() - 1);
         scratch_committed_.clear();
-        scratch_committed_.reserve(req.prompt_token_ids.size() + req.output_token_ids.size());
-        scratch_committed_.insert(scratch_committed_.end(), req.prompt_token_ids.begin(), req.prompt_token_ids.end());
-        scratch_committed_.insert(scratch_committed_.end(), req.output_token_ids.begin(), req.output_token_ids.end());
+        scratch_committed_.reserve(cache_keys.size() + committed_out);
+        scratch_committed_.insert(scratch_committed_.end(), cache_keys.begin(), cache_keys.end());
+        scratch_committed_.insert(scratch_committed_.end(), req.output_token_ids.begin(),
+                                  req.output_token_ids.begin() + static_cast<ptrdiff_t>(committed_out));
         kv_.release_request(rid, &scratch_committed_, true, req.cache_salt);
     } else {
         kv_.release_request(rid, nullptr, false, req.cache_salt);
     }
     if (reason == FinishReason::Aborted) requests_aborted_ += 1;
     else requests_completed_ += 1;
-
     const auto now = std::chrono::steady_clock::now();
     const double e2e_ms = std::chrono::duration<double, std::milli>(now - req.created_at).count();
     if (reason != FinishReason::Aborted) {
@@ -615,8 +714,10 @@ void LaminarScheduler::handle_new_tokens(const std::string& rid, const StepOutpu
                 spec_accepted_tokens_total_ += acc_n;
                 spec_draft_tokens_proposed_ += out.spec_draft_tokens_proposed >= 0 ? out.spec_draft_tokens_proposed :
                     (s_cnt == 1 ? previous_drafts : static_cast<int64_t>(s_cnt) * std::max(1, max_draft_len));
-                if (out.used_aql_switch) graph_enabled_ = true;
-                aql_burst_steps_total_ += s_cnt;
+                if (out.used_aql_switch) {
+                    graph_enabled_ = true;
+                    aql_burst_steps_total_ += s_cnt;
+                }
             }
             completion_tokens_total_ += static_cast<int64_t>(accepted.size());
             auto it = active_.find(rid);
@@ -719,26 +820,12 @@ bool LaminarScheduler::step_once() {
     }
     flush_deferred_finals();
     if (!has_decode && !has_prefill) return false;
-    // Drain fast async KV/State H2D restores for short/medium waiting prefills (<0.1 ms) so
-    // full CPU state caches NEVER block `prefill_batch` coalescing or `piggyback` eligibility!
+    // Non-blocking poll of ALL in-flight CPU->GPU KV & State H2D restores!
+    // Zero CPU stall: transfers that finished during the previous step flip ready immediately so
+    // the request enters prefill/piggyback/prefill_batch with 0 wait; still-in-flight transfers keep
+    // running asynchronously on SDMA engines while active decode steps continue uninterrupted!
     if (has_prefill) {
-        std::vector<std::pair<std::string, RequestCacheAllocation>> restores;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& prid : prefilling_) {
-                auto it = active_.find(prid);
-                if (it == active_.end() || !it->second.cache_restore_pending) continue;
-                auto& pr = *it->second.req;
-                int rem = pr.prompt_len() - pr.prefill_cursor;
-                if (pr.prefill_layer_cursor == 0 && pr.multimodal.empty() && rem > 0 && rem <= 2048) {
-                    restores.emplace_back(prid, std::move(it->second.cache_alloc));
-                    it->second.cache_restore_pending = false;
-                }
-            }
-        }
-        for (auto& [prid, alloc] : restores) {
-            kv_.wait_allocation_ready(alloc);
-        }
+        poll_pending_restores();
     }
 
     // Check whether piggybacking eligible short/medium prefill chunks onto active decode is available,
@@ -756,6 +843,7 @@ bool LaminarScheduler::step_once() {
                !(caps.dp_ep_gpu_resident && n >= caps.dp_ep_min_bs && n <= caps.dp_ep_max_bs);
     };
     bool has_non_pb_prefill = false;
+    bool has_ready_prefill = false;
     bool has_established_decode = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -787,8 +875,13 @@ bool LaminarScheduler::step_once() {
                 if (it == active_.end()) continue;
                 auto& pr = *it->second.req;
                 int rem = pr.prompt_len() - pr.prefill_cursor;
-                if (pr.prefill_layer_cursor == 0 && !it->second.cache_restore_pending &&
-                    pr.multimodal.empty() && rem > 0) {
+                if (it->second.cache_restore_pending) {
+                    // H2D load-back still streaming on SDMA: defer behind active decode so the
+                    // current decode step runs with ZERO stall and KV arrives ready for next step!
+                    continue;
+                }
+                if (rem > 0) has_ready_prefill = true;
+                if (pr.prefill_layer_cursor == 0 && pr.multimodal.empty() && rem > 0) {
                     if (rem <= 512) ++short_cnt;
                     if (rem >= 1024 && rem <= 3584) ++batch_wave_cnt;
                     // Exact same eligibility predicate as pb_items collection below so run_decode never livelocks!
@@ -831,6 +924,7 @@ bool LaminarScheduler::step_once() {
         has_decode && has_prefill && (prefill_turns_since_decode_ >= (has_established_decode ? 1 : 2));
     bool run_decode = has_decode &&
                       (!has_prefill ||
+                       !has_ready_prefill ||
                        decode_due_after_prefill ||
                        (spatial_mode && !phase_split_mode && bulk_running) ||
                        (!has_batchable_short_prefill && !long_prefill_due && cfg_.enable_piggyback && model_.supports_piggyback() &&
@@ -999,8 +1093,14 @@ bool LaminarScheduler::step_once() {
                 pr->h2d_layer_consumer_id = -1;
                 pr->h2d_layer_fence_id = 0;
                 pr->prefill_cursor = item.chunk_end;
-                if (pr->multimodal.empty() && item.chunk_end > item.chunk_start) {
-                    kv_.checkpoint_request_state(prid, pr->prompt_token_ids, item.chunk_end);
+                const bool pr_mm_ok = pr->multimodal.empty() ||
+                    (pr->cache_token_ids.size() == pr->prompt_token_ids.size() && !pr->cache_token_ids.empty());
+                if (pr_mm_ok && !pr->disable_prefix_cache && item.chunk_end > item.chunk_start) {
+                    const auto& pr_keys =
+                        (pr->cache_token_ids.size() == pr->prompt_token_ids.size() && !pr->cache_token_ids.empty())
+                            ? pr->cache_token_ids
+                            : pr->prompt_token_ids;
+                    kv_.checkpoint_request_state(prid, pr_keys, item.chunk_end);
                 }
                 auto oit = outputs.find(prid);
                 {
@@ -1259,12 +1359,40 @@ bool LaminarScheduler::step_once() {
                         bool can_shadow_continue = false;
                         int next_burst = 1;
                         if (!bulk_running && !stop_.load() && round + 1 < max_shadow_rounds) {
-                            bool has_new_work = false;
+                            // Async next-step prefetch: while the current decode burst just finished,
+                            // immediately admit newly arrived requests to kick off their 0-CU SDMA H2D
+                            // load-back in the background, and ONLY break shadow-streaming once at least
+                            // one prefill request is ACTUALLY ready (H2D complete)!
+                            if (intake_pending_.load(std::memory_order_acquire) > 0) {
+                                admit_waiting();
+                            }
+                            bool has_ready_new_work = false;
                             {
                                 std::lock_guard<std::mutex> lk(mu_);
-                                has_new_work = !waiting_.empty() || !prefilling_.empty();
+                                if (!waiting_.empty()) {
+                                    has_ready_new_work = true;
+                                } else if (!prefilling_.empty()) {
+                                    for (const auto& prid : prefilling_) {
+                                        auto pit = active_.find(prid);
+                                        if (pit != active_.end() && !pit->second.cache_restore_pending) {
+                                            has_ready_new_work = true;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
-                            if (!has_new_work) {
+                            if (!has_ready_new_work && !prefilling_.empty()) {
+                                poll_pending_restores();
+                                std::lock_guard<std::mutex> lk(mu_);
+                                for (const auto& prid : prefilling_) {
+                                    auto pit = active_.find(prid);
+                                    if (pit != active_.end() && !pit->second.cache_restore_pending) {
+                                        has_ready_new_work = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!has_ready_new_work) {
                                 const auto& model_eos = model_.eos_token_ids();
                                 bool all_will_continue = true;
                                 int min_rem_after = 1000000;
@@ -1300,11 +1428,22 @@ bool LaminarScheduler::step_once() {
                                     }
                                 }
                                 if (all_will_continue) {
-                                    int max_b = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
-                                    const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(reqs_raw.size()) >= caps.dp_ep_min_bs);
-                                    int tgt = (reqs_raw.size() <= 16 && !is_dp4_b) ? max_b : std::min(max_b, 2);
-                                    int max_by_rem = std::max(1, min_rem_after / step_stride);
-                                    next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
+                                    bool has_loading_prefill = false;
+                                    {
+                                        std::lock_guard<std::mutex> lk(mu_);
+                                        has_loading_prefill = !prefilling_.empty();
+                                    }
+                                    if (has_loading_prefill) {
+                                        // Keep decode stepping 1 burst step (~5ms) at a time while async SDMA H2D
+                                        // streams in the background, so the prefill runs on the very next step!
+                                        next_burst = 1;
+                                    } else {
+                                        int max_b = std::clamp(cfg_.spec_burst_steps, 1, cap_max_burst);
+                                        const bool is_dp4_b = (caps.dp_ep_gpu_resident && static_cast<int>(reqs_raw.size()) >= caps.dp_ep_min_bs);
+                                        int tgt = (reqs_raw.size() <= 16 && !is_dp4_b) ? max_b : std::min(max_b, 2);
+                                        int max_by_rem = std::max(1, min_rem_after / step_stride);
+                                        next_burst = std::clamp(std::min(tgt, max_by_rem), 1, max_b);
+                                    }
                                     can_shadow_continue = model_.spec_decode_batch_continue_async(next_burst);
                                 }
                             }
@@ -1526,8 +1665,15 @@ bool LaminarScheduler::step_once() {
             for (size_t i = 0; i < batch_rids.size(); ++i) {
                 const auto& brid = batch_rids[i];
                 auto* br = batch_raw[i];
-                if (br->multimodal.empty() && br->prompt_len() > kv_.spec().sliding_window) {
-                    kv_.checkpoint_request_state(brid, br->prompt_token_ids, br->prompt_len());
+                const bool br_mm_ok = br->multimodal.empty() ||
+                    (br->cache_token_ids.size() == br->prompt_token_ids.size() && !br->cache_token_ids.empty());
+                if (br_mm_ok && !br->disable_prefix_cache && br->prompt_len() > 0 &&
+                    (kv_.spec().swa_ring_require_exact_ckpt || br->prompt_len() > kv_.spec().sliding_window)) {
+                    const auto& br_keys =
+                        (br->cache_token_ids.size() == br->prompt_token_ids.size() && !br->cache_token_ids.empty())
+                            ? br->cache_token_ids
+                            : br->prompt_token_ids;
+                    kv_.checkpoint_request_state(brid, br_keys, br->prompt_len());
                 }
                 auto oit = outs.find(brid);
                 if (oit != outs.end()) handle_new_tokens(brid, oit->second);
@@ -1543,6 +1689,19 @@ bool LaminarScheduler::step_once() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (prefilling_.empty()) return true;
+        // Prefer the earliest prefill request whose async H2D restore is already ready (zero stall!),
+        // rotating it ahead of still-loading requests unless every waiting prefill is still loading.
+        auto ready_it = prefilling_.end();
+        for (auto pit = prefilling_.begin(); pit != prefilling_.end(); ++pit) {
+            auto ait = active_.find(*pit);
+            if (ait != active_.end() && !ait->second.req->aborted.load() && !ait->second.cache_restore_pending) {
+                ready_it = pit;
+                break;
+            }
+        }
+        if (ready_it != prefilling_.end() && ready_it != prefilling_.begin()) {
+            std::rotate(prefilling_.begin(), ready_it, ready_it + 1);
+        }
         rid = prefilling_.front();
         auto it = active_.find(rid);
         if (it == active_.end() || it->second.req->aborted.load()) {
@@ -1663,9 +1822,16 @@ bool LaminarScheduler::step_once() {
     req_sp->prefill_cursor = c1;
     req_sp->prefill_slice_chunk_end = 0;
     // Tandem recurrent/SWA-ring state checkpointing at exact prefill chunk boundaries
-        if (req_sp->multimodal.empty() && c1 > kv_.spec().sliding_window) {
-            kv_.checkpoint_request_state(rid, req_sp->prompt_token_ids, c1);
-        }
+    const bool sp_mm_ok = req_sp->multimodal.empty() ||
+        (req_sp->cache_token_ids.size() == req_sp->prompt_token_ids.size() && !req_sp->cache_token_ids.empty());
+    if (sp_mm_ok && !req_sp->disable_prefix_cache && c1 > 0 &&
+        (kv_.spec().swa_ring_require_exact_ckpt || c1 > kv_.spec().sliding_window)) {
+        const auto& sp_keys =
+            (req_sp->cache_token_ids.size() == req_sp->prompt_token_ids.size() && !req_sp->cache_token_ids.empty())
+                ? req_sp->cache_token_ids
+                : req_sp->prompt_token_ids;
+        kv_.checkpoint_request_state(rid, sp_keys, c1);
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         prefill_chunks_total_ += 1;

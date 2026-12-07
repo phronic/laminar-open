@@ -139,6 +139,7 @@ struct MultimodalPayload {
 
 struct PreparedInputs {
     std::vector<int32_t> prompt_token_ids;
+    std::vector<int32_t> cache_token_ids;  // Optional radix/state cache keys (same len as prompt_token_ids; empty => use prompt_token_ids)
     MultimodalPayload multimodal;
     std::string prompt_text;
 };
@@ -218,6 +219,7 @@ using DeltaCallback = std::function<void(const EngineOutputDelta& delta, bool do
 struct GenerationRequest {
     std::string request_id;
     std::vector<int32_t> prompt_token_ids;
+    std::vector<int32_t> cache_token_ids;  // Content-hashed radix/state keys for multimodal prompts (empty => prompt_token_ids)
     SamplingParams sampling;
     MultimodalPayload multimodal;
     Json tools = Json::array();

@@ -130,18 +130,36 @@ public:
         s.sliding_window = WINDOW_SIZE;
         s.has_full_attention = true;
         s.has_sliding_window = true;
-        s.has_recurrent_state = false;
-        s.swa_ring_decoupled = false;
-        s.kv_groups.push_back({"dsv41_v4_swa", num_layers_, static_cast<size_t>(num_layers_) * 584ULL, WINDOW_SIZE});
+        s.has_recurrent_state = swa_ring_pool_;
+        s.swa_ring_decoupled = swa_ring_pool_;
+        s.swa_ring_require_exact_ckpt = swa_ring_pool_;
+        s.swa_ring_stride = swa_ring_stride_;
         s.kv_groups.push_back({"dsv41_v4_comp", 4, 4ULL * 584ULL, -1});
+        s.kv_groups.push_back({"dsv41_fp4_idxk", 4, 4ULL * 68ULL, -1});
+        if (!swa_ring_pool_) {
+            s.kv_groups.push_back({"dsv41_v4_swa", num_layers_, static_cast<size_t>(num_layers_) * 584ULL, WINDOW_SIZE});
+            if (dspark_enabled_) {
+                s.kv_groups.push_back({"dsv41_v4_mtp_swa", NUM_MTP, static_cast<size_t>(NUM_MTP) * 584ULL, WINDOW_SIZE});
+            }
+        } else {
+            const int n_swa = num_layers_ + (dspark_enabled_ ? NUM_MTP : 0);
+            const size_t pages_per_ring = static_cast<size_t>(swa_ring_stride_) / KV_PAGE_SIZE;
+            s.state_groups.push_back(StateGroupSpec{
+                "dsv41_v4_swa_ring",
+                n_swa,
+                static_cast<size_t>(n_swa) * pages_per_ring * KV_PAGE_STRIDE,
+                std::max(1, cfg_.kv_page_size)});
+        }
         return s;
     }
 
     int effective_kv_pool_tokens() const override { return kv_pool_tokens_; }
+    int effective_state_pool_slots() const override { return swa_ring_pool_ ? swa_ring_num_rings_ : 0; }
+    std::shared_ptr<KVTransferBackend> kv_transfer_backend() const override { return kv_xfer_; }
+    std::shared_ptr<StateTransferBackend> state_transfer_backend() const override { return swa_state_xfer_; }
     bool supports_speculative() const override { return dspark_enabled_; }
     bool supports_vision() const override { return vision_gpu_.enabled(); }
     bool supports_audio() const override { return false; }
-
     // 3. Lifecycle & Parsers
     void load() override;
     std::string default_reasoning_parser() const override { return "deepseek_v41"; }
@@ -479,6 +497,7 @@ private:
         int32_t* slice_ids = nullptr;            // [MAX_PREFILL_CHUNK]
         int32_t* slice_pos = nullptr;            // [MAX_PREFILL_CHUNK]
         int32_t* slice_loc = nullptr;            // [MAX_PREFILL_CHUNK]
+        int32_t* slice_swa_loc = nullptr;        // [MAX_PREFILL_CHUNK]
         int32_t* slice_req = nullptr;            // [MAX_PREFILL_CHUNK]
         int32_t* slice_pos_c2 = nullptr;         // [MAX_PREFILL_CHUNK]
         int32_t* slice_idx_k_slots = nullptr;    // [MAX_PREFILL_CHUNK]
@@ -490,11 +509,17 @@ private:
         int32_t* dyn_ids = nullptr;              // [MAX_PREFILL_CHUNK]
         int32_t* dyn_pos = nullptr;              // [MAX_PREFILL_CHUNK]
         int32_t* dyn_loc = nullptr;              // [MAX_PREFILL_CHUNK]
+        int32_t* dyn_swa_loc = nullptr;          // [MAX_PREFILL_CHUNK] decoupled SWA write slots
         int32_t* dyn_c2_loc = nullptr;           // [MAX_PREFILL_CHUNK]
         int32_t* dyn_req = nullptr;              // [MAX_PREFILL_CHUNK]
         int32_t* dyn_swa_idx = nullptr;          // [MAX_PREFILL_CHUNK, 192]
-        int32_t* req_to_token = nullptr;         // [MAX_BATCH, max_req_stride] SWA KV slots
+        int32_t* req_to_token = nullptr;         // [MAX_BATCH, max_req_stride] global comp/idx KV slots
         int32_t* req_to_c2 = nullptr;            // [MAX_BATCH, max_req_stride / 2 + 1] ratio=2 compressed KV slots
+        int32_t* req_swa_ring = nullptr;         // [MAX_BATCH] decoupled SWA circular ring slot per request
+        int32_t* pf_req_chunk_start = nullptr;   // [MAX_BATCH] prefill chunk start pos per request
+        int32_t* pf_req_tmp_base = nullptr;      // [MAX_BATCH] prefill SWA scratch base slot per request
+        int32_t* swa_copy_src = nullptr;         // [MAX_PREFILL_CHUNK] scratch -> ring tail copy src slots
+        int32_t* swa_copy_dst = nullptr;         // [MAX_PREFILL_CHUNK] scratch -> ring tail copy dst slots
         int max_req_stride = 0;
         int32_t* dyn_valid_mask = nullptr;       // [MAX_PREFILL_CHUNK] C2 odd-position mask
         uint16_t* c2_latent_tmp = nullptr;       // [MAX_PREFILL_CHUNK, 512] C2 pooled latent scratch
@@ -545,6 +570,7 @@ private:
         uint32_t* aql_rad_ag_flags = nullptr;    // [136] peer-visible zero-init flags for TP8 AQL RAD All-Gather
         float* c2_kv_score_tree[3]{};            // [3] x [32 * 1024] per-C2-source scratch for race-free tree state compaction
         uint8_t** d_swa_kv_ptrs = nullptr;       // [40] device pointer table for parallel KV compaction
+        uint8_t** d_mtp_swa_kv_ptrs = nullptr;   // [3] device pointer table for MTP SWA tail copy
         uint8_t** d_comp_kv_ptrs = nullptr;      // [4] device pointer table: comp_kv_cache[0..3]
         uint8_t** d_idx_k_ptrs = nullptr;        // [4] device pointer table: idx_k_cache[0..3]
         float** d_c2_state_ptrs = nullptr;       // [3] device pointer table: c2_state_pool[0..2]
@@ -591,6 +617,7 @@ private:
         int32_t ids[MAX_VERIFY_ROWS];
         int32_t pos[MAX_VERIFY_ROWS];
         int32_t loc[MAX_VERIFY_ROWS];
+        int32_t swa_loc[MAX_VERIFY_ROWS];
         int32_t req[MAX_VERIFY_ROWS];
         int32_t c2_loc[MAX_VERIFY_ROWS];
         int64_t tv_cand[MAX_VERIFY_ROWS];
@@ -610,6 +637,7 @@ private:
         int32_t hb_ids[kMaxHbRows];
         int32_t hb_pos[kMaxHbRows];
         int32_t hb_loc[kMaxHbRows];
+        int32_t hb_swa_loc[kMaxHbRows];
         int32_t hb_req[kMaxHbRows];
         int32_t hb_c2_loc[kMaxHbRows];
         int32_t hb_kpos[kMaxHbRows];
@@ -637,6 +665,8 @@ private:
         int32_t hb_tree_out[MAX_BATCH * 4 * 8];
         int32_t hb_keep_src[kMaxHbRows];
         int32_t hb_keep_dst[kMaxHbRows];
+        int32_t hb_keep_swa_src[kMaxHbRows];
+        int32_t hb_keep_swa_dst[kMaxHbRows];
         int32_t hb_keep_req[kMaxHbRows];
     };
     PinnedStepStaging* pinned_step_ = nullptr;
@@ -671,6 +701,7 @@ private:
         int tree_w = 0;                  // 0 = chain/ragged, 8/12/16 = GPU-resident K=2 Parallel-Beam Markov Tree!
         int draft_block = DSPARK_BLOCK;  // causal DSpark draft rows/req (5 for B<=3, 4 for B=4..12, 3 for B=13..16!)
         bool ragged_mode = false;        // true = Batch-Wide Best-First Ragged Allocation (max 6/req inside fixed M=B*prog_w!)
+        bool stoch_tree = false;         // true = Lossless T>0 multi-child without-replacement stochastic tree burst!
         int burst_steps = 0;
         int c1_bucket = 0;
         int c2_bucket = 0;
@@ -679,6 +710,8 @@ private:
         std::chrono::steady_clock::time_point t0{};
     };
     InflightAqlBatch inflight_;
+    std::string live_stoch_req_id_;
+    int live_stoch_committed_len_ = -1;
 
     // Zero-graph HSA/AQL program builders (compile once per bucket into HBM3e, 0 HIP graphs)
     int get_or_build_aql_target_prog(
@@ -686,7 +719,7 @@ private:
         bool capture_dspark_feat, bool run_greedy_tv_head, bool run_sharded_accept,
         bool use_targeted_cand, bool gpu_engram_hash);
     int get_or_build_aql_draft_prog(int B, bool has_sampled, bool store_logits, bool use_disjoint_draft_bufs);
-    int get_or_build_aql_fused_spec_prog(int B, int W, int lmax_c2, int lmax_c1, bool with_burst_advance, bool tree_mode = false);
+    int get_or_build_aql_fused_spec_prog(int B, int W, int lmax_c2, int lmax_c1, bool with_burst_advance, bool tree_mode = false, bool stoch_tree = false);
     bool can_run_aql_greedy_burst(const std::vector<GenerationRequest*>& reqs) const;
     int clamp_aql_burst_steps(
         const std::vector<GenerationRequest*>& reqs, int requested_steps, int& out_c1, int& out_c2) const;
@@ -700,6 +733,7 @@ private:
         int committed_len = 0;                   // tokens committed to SWA/comp/DSpark KV
         std::vector<int8_t> token_types;         // Dsv41TokenType for VL image spans (empty for text-only)
         int last_synced_len = 0;                 // len synced into req_to_token[slot_id]
+        int swa_ring = -1;                       // assigned decoupled SWA ring slot synced into req_swa_ring[slot_id]
         bool has_draft_logits = false;           // true when draft_logits_cache[slot_id] matches pending_draft_tokens
         int hb_tree_w = 0;                       // 0=linear chain, 4/5/6/8=high-batch best-first K2 tree!
         std::array<int32_t, 8> hb_tree_tok{};
@@ -715,6 +749,11 @@ private:
 
     int acquire_req_slot(const std::string& req_id);
     void sync_req_to_token(int slot_id, const std::vector<int32_t>& kv_slots, int len);
+    void sync_req_swa_ring(int slot_id, int swa_ring);
+    int resolve_swa_ring(const GenerationRequest& req, int req_slot) const;
+    int32_t swa_ring_slot_for_pos(int swa_ring, int pos) const {
+        return KV_PAGE_SIZE + swa_ring * swa_ring_stride_ + (pos & (swa_ring_stride_ - 1));
+    }
     // Core compute helpers (TP4/TP8 across all GPUs)
     void tp_allreduce_bf16(uint16_t* bufs[kMaxGpus], int elems);
     void tp_allreduce_bf16_stream(int r, uint16_t* const bufs[kMaxGpus], uint16_t* dst, int elems, hipStream_t st);
@@ -723,7 +762,8 @@ private:
         bool has_vl_tokens, const std::array<const int64_t*, 2>& engram_h,
         bool capture_dspark_feat,
         int hb_tree_b = 0, int hb_tree_w = 0,
-        const int32_t* hb_row_base = nullptr);
+        const int32_t* hb_row_base = nullptr,
+        const std::vector<LayerTransferHandle>* h2d_handles = nullptr);
     void run_prefill_layer(
         int layer_id, int M, int start_pos, int req_slot,
         const int32_t* h_tokens, const int32_t* h_slots,
@@ -734,6 +774,7 @@ private:
         const std::vector<int32_t>& h_tokens,
         const std::vector<int32_t>& h_positions,
         const std::vector<int32_t>& h_slots,
+        const std::vector<int32_t>& h_swa_slots,
         const std::vector<int32_t>& h_req_slots,
         const std::vector<int64_t>& h_engram_hashes,
         bool capture_dspark_feat,
@@ -790,10 +831,19 @@ private:
     int orig_max_pos_ = 65536;
     int32_t dspark_noise_token_id_ = 128799;
     bool dspark_enabled_ = true;
+    bool swa_ring_pool_ = true;
+    int swa_ring_stride_ = 256;
+    int swa_ring_num_rings_ = 128;
     int kv_pool_tokens_ = 65536;
     int max_kv_pages_ = 1024;
     int max_comp_pages_ = 1024;
-
+    int swa_max_pages_ = 1024;
+    int32_t swa_pf_tmp_base_ = 0;
+    int32_t swa_draft_tmp_base_ = 0;
+    int32_t swa_tree_tmp_base_ = 0;
+    int32_t swa_hb_tree_tmp_base_ = 0;
+    std::shared_ptr<KVTransferBackend> kv_xfer_;
+    std::shared_ptr<StateTransferBackend> swa_state_xfer_;
     std::vector<int> compress_ratios_;
     std::unordered_set<int> kv_source_set_;
     std::unordered_set<int> index_source_set_;
@@ -837,6 +887,9 @@ private:
         int next_layer = 0;
         std::vector<int32_t> pos;
         std::vector<int32_t> loc;
+        std::vector<int32_t> swa_loc;
+        int swa_ring = -1;
+        LayerTransferHandle h2d_handle{};
         std::array<std::vector<int64_t>, 2> engram_h;
     };
     PrefillSliceState prefill_slice_;

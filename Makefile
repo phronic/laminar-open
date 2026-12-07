@@ -55,6 +55,7 @@ LDFLAGS  := -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
 CORE_CPP_SRCS := \
     src/core/json.cpp \
     src/core/grammar.cpp \
+    src/core/host_memory.cpp \
     src/core/kv_cache.cpp \
     src/core/sampler.cpp \
     src/core/scheduler.cpp \

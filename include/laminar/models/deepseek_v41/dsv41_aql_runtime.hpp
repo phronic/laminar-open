@@ -38,6 +38,7 @@ enum Dsv41AqlKernelId : int {
     DK_AUX_DSPARK_COMMIT_KV_M3,
     DK_AUX_DSPARK_SHARDED_ACCEPT_F32,
     DK_AUX_DSPARK_SHARDED_ACCEPT_BF16,
+    DK_AUX_TREE_STOCH_ACCEPT_XGMI,
 
     // 2. dsv41_compress_index.elf
     DK_C1_COMPRESS_M1,
@@ -156,6 +157,8 @@ enum Dsv41AqlKernelId : int {
     DK_MARKOV_TREE_K4_W8,
     DK_MARKOV_TREE_K4_W12,
     DK_MARKOV_TREE_K4_W16,
+    DK_MARKOV_TREE_K4_STOCH_W12,
+    DK_MARKOV_TREE_K4_STOCH_W16,
     // 8. dsv41_aql_switch.elf (GPU-resident glue kernels)
     DK_GLUE_BUILD_SWA_IDX,
     DK_GLUE_BUILD_COMP_IDX_SHORT,
@@ -183,7 +186,8 @@ struct Dsv41GlueBuildSwaIdxArgs {
     const int32_t* req_to_token;
     int32_t* out_indices;
     const int32_t* verify_loc;  // optional [M]: loc < 0 skips row (all -1 -> sparse_attn fast-skip!)
-    int M, K1, window_size, req_stride;
+    const int32_t* req_swa_ring; // optional [MAX_BATCH]: decoupled SWA circular ring slot per req
+    int M, K1, window_size, req_stride, swa_ring_stride, _pad;
 };
 
 struct Dsv41GlueBuildCompIdxShortArgs {
@@ -200,7 +204,8 @@ struct Dsv41GlueBuildDraftSwaIdxArgs {
     const int32_t* draft_slots;
     const int32_t* req_to_token;
     int32_t* out_indices;
-    int B, block_size, K1, window_size, req_stride;
+    const int32_t* req_swa_ring; // optional [MAX_BATCH]
+    int B, block_size, K1, window_size, req_stride, swa_ring_stride;
 };
 
 struct Dsv41GlueMhcStreamMeanCat3Args {
@@ -231,7 +236,9 @@ struct Dsv41GlueVerifyBridgeArgs {
     const int32_t* req_row_start_dev;// optional [B] ragged row start offset in [0..B*W-1] (nullptr -> b * W)
     int32_t* ngram_ring;             // optional [B * NGRAM_CAP] recent committed token history per req
     int32_t* ngram_len;              // optional [B] valid token count in ngram_ring
+    const int32_t* verify_swa_loc;   // optional [B * W] (decoupled SWA ring commit slots; nullptr -> verify_loc)
     int B, W, draft_block, noise_tok, draft_tmp_base, acc_stride;
+    int swa_draft_tmp_base, _pad_vb; // decoupled MTP SWA draft tmp base (<=0 -> draft_tmp_base)
 };
 struct Dsv41GlueBurstAdvanceArgs {
     // Reads previous step's verify results (recorded by VerifyBridge) + markov_draft_out [B * 5],
@@ -267,7 +274,9 @@ struct Dsv41GlueBurstAdvanceArgs {
     float conf_prune_thresh;         // cumulative calibrated acceptance threshold (<=0 disables pruning)
     int B, W, draft_block, req_stride;
     int vocab_size, pad_token_id, pad_comp_id, image_token_id;
-    int max_req_w, _pad_ba;          // max_req_w: 6 normally, up to 12 with N-gram suffix extension!
+    int max_req_w, swa_ring_stride;  // max_req_w: 6 normally, up to 12 with N-gram suffix extension!
+    const int32_t* req_swa_ring;     // optional [MAX_BATCH]
+    int32_t* verify_swa_loc;         // optional [B * W] (decoupled SWA ring slots!)
 };
 struct Dsv41GlueComputeEngramHashesArgs {
     const int32_t* verify_ids;       // [B * W]
@@ -287,13 +296,14 @@ struct Dsv41GlueComputeEngramHashesArgs {
 struct Dsv41GlueTreeBuildSwaIdxArgs {
     const int32_t* req_slots;     // [M]
     const int32_t* positions;     // [M]
-    const int32_t* verify_loc;    // [M] (scratch KV slots of all tree nodes)
+    const int32_t* verify_loc;    // [M] (scratch SWA KV slots of all tree nodes)
     const int32_t* tree_parent;   // [M] (-1 for root, 0..act_w-1 local parent index)
     const int32_t* req_to_token;  // [MAX_BATCH, req_stride]
     int32_t* out_indices;         // [M, K1]
     const int32_t* req_row_start; // optional [B] ragged tree row start (nullptr -> uniform b * W)
     const int32_t* active_w;      // optional [B] ragged tree row len   (nullptr -> uniform W)
-    int B, W, K1, window_size, req_stride, _pad;
+    const int32_t* req_swa_ring;  // optional [MAX_BATCH]
+    int B, W, K1, window_size, req_stride, swa_ring_stride;
 };
 
 struct Dsv41GlueTreeBuildCompIdxShortArgs {
@@ -342,10 +352,13 @@ struct Dsv41GlueTreeVerifyBridgeArgs {
     int64_t idx_page_stride;
     int B, W, draft_block, noise_tok, draft_tmp_base, req_stride;
     int kv_page_size, idx_page_size, c2_ring_size, acc_stride;
+    const int32_t* verify_swa_loc;   // optional [B * W] (decoupled SWA scratch slots; nullptr -> verify_loc)
+    const int32_t* req_swa_ring;     // optional [MAX_BATCH]
+    int swa_ring_stride, swa_draft_tmp_base;
 };
 
 struct Dsv41GlueTreeBurstAdvanceArgs {
-    const int32_t* tree_out;         // [B * 4 * pool_w]: per req {tok[pw], parent[pw], depth[pw], prob_bits[pw]}
+    int32_t* tree_out;               // [B * 4 * pool_w]: per req {tok[pw], parent[pw], depth[pw], prob_or_dslot[pw]}
     const int32_t* draft_anchor_pos; // [B]
     const int64_t* markov_anchors;   // [B]
     const int32_t* draft_req_slots;  // [B]
@@ -366,6 +379,9 @@ struct Dsv41GlueTreeBurstAdvanceArgs {
     int pool_w;                      // per-request candidate tree stride from markov_tree_k2/k4 (e.g. 8 or 12)
     int B, W, tree_tmp_base, max_tree_acc;
     int32_t* row_base_out = nullptr; // optional [B * W] per-row base offset for ragged tree RAD
+    int32_t* verify_swa_loc = nullptr; // optional [B * W] decoupled SWA tree scratch slots
+    int swa_tree_tmp_base = 0;
+    int _pad_tba = 0;
 };
 struct Dsv41GlueTreeComputeEngramHashesArgs {
     const int32_t* verify_ids;       // [B * W]

@@ -842,6 +842,7 @@ int DpProxyServer::run() {
             ::setenv("ROCR_VISIBLE_DEVICES", w.gpu_list.c_str(), 1);
             ::unsetenv("HIP_VISIBLE_DEVICES");
             ::unsetenv("CUDA_VISIBLE_DEVICES");
+            ::setenv("LAMINAR_DP_REPLICAS", std::to_string(dp).c_str(), 1);
             ::execv(exe_path_.c_str(), argv_c.data());
             std::fprintf(stderr, "[laminar] execv(%s) failed for DP worker %d: %s\n",
                          exe_path_.c_str(), w.rank, std::strerror(errno));

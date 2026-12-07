@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -54,6 +55,11 @@ private:
         int32_t id = -1;
         bool special = false;
     };
+    struct TrieNode {
+        // Small-fanout linear table (most trie nodes have 1-2 children); fast + compact cache footprint.
+        std::vector<std::pair<uint8_t, int32_t>> children;
+        int32_t match_idx = -1;  // Index into added_tokens_ if a token ends at this node
+    };
 
     void init_byte_tables();
     std::vector<std::string> pretokenize(std::string_view text) const;
@@ -65,6 +71,10 @@ private:
     std::vector<uint8_t> id_is_special_;                 // Dense bool lookup table (avoids hash set per token!)
     std::unordered_map<uint64_t, int32_t> merge_ranks_;  // (id_a << 32) | id_b -> rank
     std::unordered_map<uint64_t, int32_t> merge_result_; // (id_a << 32) | id_b -> merged_id
+    int32_t byte_to_id_[256] = {};                       // Direct single-byte -> vocab token ID (avoids hash lookup)
+    std::array<uint8_t, 256> added_first_byte_{};        // 1 if any added_token starts with this byte
+    std::vector<TrieNode> added_trie_;                   // Prefix trie over added_tokens_ for O(N) longest-match scan
+    std::array<int32_t, 256> added_trie_root_{};         // Direct first-byte -> child node index (-1 if none)
     std::vector<AddedToken> added_tokens_;               // Sorted longest-first for greedy matching
     std::unordered_set<int32_t> special_ids_;
     std::unordered_map<int32_t, std::string> added_id_to_text_;

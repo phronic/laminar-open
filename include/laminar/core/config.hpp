@@ -26,13 +26,14 @@ struct LaminarConfig {
     std::string arch = "gfx942";
     int max_seq_len = 131072;
     int max_num_seqs = 64;
-    int kv_pool_tokens = 65536;
+    int kv_pool_tokens = 0;               // 0 = auto-size from free VRAM (overrideable via --kv-pool-tokens)
     int kv_page_size = 16;                // Page granularity for shared CPU KV prefix cache
-    int64_t cpu_kv_cache_mb = 4096;       // Overlapped pinned host RAM KV prefix cache in MiB (0 = disabled)
+    int64_t cpu_kv_cache_mb = -1;         // Overlapped pinned host RAM KV prefix cache in MiB (-1 = auto 80% available RAM, 0 = disabled)
+    double cpu_cache_ram_fraction = 0.80; // Fraction of container/host available RAM used when auto-sizing CPU KV + State caches
     std::string hicache_write_policy = "write_through_selective";  // write_through | write_through_selective | write_back
     int hicache_write_through_threshold = 2;                       // Hit count threshold for selective write-through
     int state_pool_slots = 64;            // GPU state cache slots for hybrid recurrent/linear/SWA models
-    int64_t cpu_state_cache_mb = 512;     // Overlapped pinned host RAM state cache in MiB (0 = disabled)
+    int64_t cpu_state_cache_mb = -1;      // Overlapped pinned host RAM state cache in MiB (-1 = auto from RAM budget, 0 = disabled)
     bool swa_ring_pool = true;            // Decouple sliding-window layers into fixed circular ring buffers
     int swa_ring_stride = 256;            // Slots per active request in SWA circular ring (>= sliding_window + 32)
     std::string kv_cache_dtype = "bf16";  // Target KV cache storage dtype: bf16 | fp8

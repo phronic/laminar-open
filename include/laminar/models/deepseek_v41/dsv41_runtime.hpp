@@ -518,6 +518,32 @@ struct AuxDsparkShardedAcceptXgmiParams4 {
     int stage_loc_i64;
     int stage_pos_i64;
 };
+struct AuxTreeStochAcceptParams4 {
+    void* ipc[4];
+    const float* target_logits;
+    const float* draft_logits;
+    const int32_t* tree_ids;
+    const int32_t* tree_par;
+    const int32_t* node_dslot;
+    const float* dslot_mz;
+    const float* temperatures;
+    int64_t* offset_ptr;
+    int64_t* argmax_out;
+    uint32_t* scratch;
+    uint32_t* flags;
+    uint32_t* ctl;
+    uint64_t philox_key;
+    int64_t target_stride;
+    int W;
+    int vocab_start;
+    int width;
+    int padded;
+    int rank;
+    int tp;
+    int skip_ar;
+    int inc_offset;
+};
+
 
 struct MarkovDraftParams4 {
     void* ipc[4];

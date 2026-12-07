@@ -343,7 +343,11 @@ void build_swa_indices_i32(
     const int32_t* req_to_token, // [max_reqs, req_stride]
     int32_t* out_indices,        // [M, K1]
     int M, int K1, int window_size, int req_stride,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* req_swa_ring = nullptr,
+    int swa_ring_stride = 0,
+    const int32_t* req_chunk_start = nullptr,
+    const int32_t* req_tmp_base = nullptr);
 
 /// C2 pair pooling for arbitrary prefill chunk `[M, 512]` (kv) & `[M, 512]` (score) -> pooled odd positions.
 void c2_prefill_pool_store(
@@ -398,7 +402,9 @@ void build_dspark_draft_swa_indices_i32(
     const int32_t* req_to_token, // [max_reqs, req_stride]
     int32_t* out_indices,        // [B*5, K1]
     int B, int block_size, int K1, int window_size, int req_stride,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* req_swa_ring = nullptr,
+    int swa_ring_stride = 0);
 /// Simple row-copy / residual add / cast helpers.
 void residual_add_bf16(uint16_t* dst, const uint16_t* src, int n, hipStream_t stream);
 void fp32_to_bf16(const float* src, uint16_t* dst, int n, hipStream_t stream);
@@ -452,7 +458,8 @@ void compute_engram_hashes_batch(
 void build_hb_tree_swa_indices_i32(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* tree_parent, const int32_t* req_to_token, int32_t* out_indices,
-    int B, int W, int topk, int window_size, int req_stride, hipStream_t stream);
+    int B, int W, int topk, int window_size, int req_stride, hipStream_t stream,
+    const int32_t* req_swa_ring = nullptr, int swa_ring_stride = 0);
 void build_hb_tree_comp_idx_short_i32(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* tree_parent, const int32_t* req_to_tbl, int32_t* out_indices,
@@ -478,7 +485,8 @@ void build_hb_tree_swa_indices_i32(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* tree_parent, const int32_t* req_to_token, int32_t* out_indices,
     int B, int W, int topk, int window_size, int req_stride, hipStream_t stream,
-    const int32_t* row_base, int M_total);
+    const int32_t* row_base, int M_total,
+    const int32_t* req_swa_ring = nullptr, int swa_ring_stride = 0);
 void build_hb_tree_comp_idx_short_i32(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* tree_parent, const int32_t* req_to_tbl, int32_t* out_indices,
@@ -511,8 +519,28 @@ void compact_hb_tree_kv_batch(
     const HbTreeCompactPools& pools, const int32_t* keep_row, const int32_t* keep_src_slot,
     const int32_t* keep_dst_slot, const int32_t* keep_pos, const int32_t* keep_req,
     int n_keep, int kv_page_size, int kv_page_stride, int idx_page_size, int idx_page_stride,
-    int c2_ring_size, hipStream_t stream);
+    int c2_ring_size, hipStream_t stream,
+    const int32_t* keep_swa_src_slot = nullptr, const int32_t* keep_swa_dst_slot = nullptr);
 
+/// Copy `n_slots` KVLayout.V4 slots from `src_slots[i]` -> `dst_slots[i]` across `num_pools` pools in 1 launch.
+void copy_swa_slots_batch(
+    uint8_t* const* pools_dev, int num_pools,
+    const int32_t* src_slots, const int32_t* dst_slots, int n_slots,
+    int page_size, int page_stride, hipStream_t stream);
+
+/// Pack/unpack arbitrary KVLayout.V4 (584 B/slot) and Index-K FP4 (68 B/slot) GPU slots <-> contiguous flat buffer.
+void gather_kv_v4_slots_to_flat(
+    const uint8_t* pool, const int32_t* slots, uint8_t* flat_out, int n_slots,
+    int page_size, int page_stride, hipStream_t stream);
+void scatter_flat_to_kv_v4_slots(
+    const uint8_t* flat_in, const int32_t* slots, uint8_t* pool, int n_slots,
+    int page_size, int page_stride, hipStream_t stream);
+void gather_idxk_slots_to_flat(
+    const uint8_t* pool, const int32_t* slots, uint8_t* flat_out, int n_slots,
+    int page_size, int page_stride, hipStream_t stream);
+void scatter_flat_to_idxk_slots(
+    const uint8_t* flat_in, const int32_t* slots, uint8_t* pool, int n_slots,
+    int page_size, int page_stride, hipStream_t stream);
 }  // namespace laminar::dsv41::ops
 
 #if defined(LAMINAR_DSV41_MHC_DEVICE)

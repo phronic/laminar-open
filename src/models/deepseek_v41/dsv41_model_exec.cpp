@@ -468,9 +468,9 @@ void eng_gather(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int m,const Table& tab
     ipc_launch(rt.aux_engram_gather_xgmi,p,gs,&G::ipc_aux,tp,st,"engram gather");
 }
 template<class G,class L>
-void front(DeepSeekV41Runtime& rt,G& g,const L& l,uint8_t* cache,int m,float eps,Stream st) {
+void front(DeepSeekV41Runtime& rt,G& g,const L& l,uint8_t* cache,int m,float eps,Stream st,const int32_t* swa_loc=nullptr) {
     Fp8B32AttnFrontFusedParams p{g.norm_buf,l.wqkv_a_pack,l.wqkv_a_scale,l.q_norm,l.kv_norm,l.wq_b_pack,l.wq_b_scale,
-        l.compress_ratio?g.freqs_comp:g.freqs_swa,g.dyn_pos,g.dyn_loc,cache,g.af_partial,g.q_lora_buf,g.q_buf,
+        l.compress_ratio?g.freqs_comp:g.freqs_swa,g.dyn_pos,swa_loc?swa_loc:g.dyn_swa_loc,cache,g.af_partial,g.q_lora_buf,g.q_buf,
         g.ctl_af,g.bank_af,QR,PS,PB,m,0,eps};
     launch(rt.fp8_b32_attn_front_fused,p,st,"attention front");
 }
@@ -637,7 +637,7 @@ void tail(DeepSeekV41Runtime& rt,G* gs,int r,int tp,const L& l,const uint16_t* n
         af.wqb_s=next_l->wq_b_scale;
         af.freqs_real=next_l->compress_ratio?g.freqs_comp:g.freqs_swa;
         af.positions=g.dyn_pos;
-        af.swa_loc=g.dyn_loc;
+        af.swa_loc=draft?g.dyn_loc:g.dyn_swa_loc;
         af.kv_cache=next_swa;
         af.partial=g.af_partial;
         af.q_lora_out=g.q_lora_buf;
@@ -955,13 +955,17 @@ void portable_tail(rt::GpuRuntime& rt,DeepSeekV41Runtime& dsv_rt,G* gs,Layer lay
 void DeepSeekV41ModelPackage::run_prefill_layers_range(
     int l_begin, int l_end, int m, int start,
     bool vl, const std::array<const int64_t*, 2>& engram_h, bool capture,
-    int hb_tree_b, int hb_tree_w, const int32_t* hb_row_base) {
+    int hb_tree_b, int hb_tree_w, const int32_t* hb_row_base,
+    const std::vector<LayerTransferHandle>* h2d_handles) {
     if (l_begin >= l_end) return;
     // layer range using pre-assigned deterministic epochs for `xgmi_allreduce_bf16_tp4_prefill`!
     // Eliminates ALL cross-GPU submission skew (was 640us/AR * 80 = 51ms + 200ms CPU launch stalls)!
     const bool fast_tp_parallel = ((tp_size_ == 4 || tp_size_ == 8) && gpus_[0].layers[0].w13_p && gpus_[0].layers[0].w2_p && dsv_rt_.moe_grouped);
     if (!fast_tp_parallel) {
         for (int lid = l_begin; lid < l_end; ++lid) {
+            if (h2d_handles && kv_xfer_) {
+                for (const auto& hh : *h2d_handles) kv_xfer_->wait_layer_h2d_on_compute(hh, lid);
+            }
             int ei = gpus_[0].layers[lid].engram_idx;
             run_prefill_layer(lid, m, start, 0, nullptr, nullptr, vl, ei >= 0 ? engram_h[ei] : nullptr, capture);
         }
@@ -971,6 +975,9 @@ void DeepSeekV41ModelPackage::run_prefill_layers_range(
         const int ei = gpus_[0].layers[lid].engram_idx;
         if (ei >= 0 && !engram_tables_[ei].use_gpu_zerocopy) {
             for (int l2 = l_begin; l2 < l_end; ++l2) {
+                if (h2d_handles && kv_xfer_) {
+                    for (const auto& hh : *h2d_handles) kv_xfer_->wait_layer_h2d_on_compute(hh, l2);
+                }
                 int e2 = gpus_[0].layers[l2].engram_idx;
                 run_prefill_layer(l2, m, start, 0, nullptr, nullptr, vl, e2 >= 0 ? engram_h[e2] : nullptr, capture);
             }
@@ -1138,6 +1145,9 @@ void DeepSeekV41ModelPackage::run_prefill_layers_range(
                               g.ev_hb_sh != nullptr && g.ev_hb_mix != nullptr);
         rec(-1);
         for (int lid = l_begin; lid < l_end; ++lid) {
+            if (h2d_handles && kv_xfer_) {
+                for (const auto& hh : *h2d_handles) kv_xfer_->wait_layer_h2d_on_rank(hh, lid, r);
+            }
             const auto& l = g.layers[lid];
             const int ei = l.engram_idx;
             if (ei >= 0) {
@@ -1191,7 +1201,7 @@ void DeepSeekV41ModelPackage::run_prefill_layers_range(
                 rec(1);
                 // Fused 1-launch split + q_norm + q_fp8 + kv_norm + RoPE + KVLayout.V4 store!
                 ops::prefill_qkv_split_norm_rope_store_v4(
-                    g.sub_out, l.q_norm, l.kv_norm, freqs, g.dyn_pos, g.dyn_loc,
+                    g.sub_out, l.q_norm, l.kv_norm, freqs, g.dyn_pos, g.dyn_swa_loc,
                     g.q_lora_buf, g.pf_x_fp8, g.pf_x_fp8_s, g.swa_kv_cache[lid],
                     m, QR, D, PS, PB, norm_eps_, st);
                 rec(2);
@@ -1205,7 +1215,7 @@ void DeepSeekV41ModelPackage::run_prefill_layers_range(
             } else {
                 fp8_packed_prefill(gpu_rt_, r, g.dequant_scratch, g.norm_buf, l.wqkv_a_pack, l.wqkv_a_scale, g.sub_out, m, QR + D, H, st);
                 ops::prefill_qkv_split_norm_rope_store_v4(
-                    g.sub_out, l.q_norm, l.kv_norm, freqs, g.dyn_pos, g.dyn_loc,
+                    g.sub_out, l.q_norm, l.kv_norm, freqs, g.dyn_pos, g.dyn_swa_loc,
                     g.q_lora_buf, nullptr, nullptr, g.swa_kv_cache[lid],
                     m, QR, D, PS, PB, norm_eps_, st);
                 fp8_packed_prefill(gpu_rt_, r, g.dequant_scratch, g.q_lora_buf, l.wq_b_pack, l.wq_b_scale, g.q_buf, m, heads * D, QR, st);
@@ -1303,13 +1313,13 @@ void DeepSeekV41ModelPackage::run_prefill_layers_range(
                 if (dsv_rt_.sparse_attn_quad_fused(&qp, st) == 0) {
                     fused_quad_ran = true;
                 } else {
+                    (void)hipGetLastError();
                     ops::apply_rope_interleaved_bf16(g.q_buf, heads * D, heads, D, ROPE_DIM, freqs, g.dyn_pos, m, false, st);
                 }
             }
             if (!fused_quad_ran) {
                 attention(dsv_rt_, g, l, g.swa_kv_cache[lid], m, WINDOW_SIZE, lmax > 0, true, tp, st);
             }
-            rec(6);
 
             // Attention Output Projection (wo_a + wo_b) + Compressed AID xGMI All-Reduce
             if (use_fp8_gemm) {
@@ -1568,7 +1578,7 @@ void DeepSeekV41ModelPackage::run_prefill_layer(int lid,int m,int start,int,cons
         auto latent=g.c2_latent_tmp;
         ops::rmsnorm_bf16_f32w(latent,l.kv_norm,false,latent,m,D,norm_eps_,st);
         ops::apply_rope_interleaved_bf16(latent,D,1,D,ROPE_DIM,freqs,g.dyn_pos,m,false,st);
-        ops::store_kv_v4_bf16(latent,g.dyn_loc,g.swa_kv_cache[lid],m,PS,PB,false,st);
+        ops::store_kv_v4_bf16(latent,g.dyn_swa_loc,g.swa_kv_cache[lid],m,PS,PB,false,st);
         if(l.is_kv_source) {
             const bool c2=l.compress_ratio==2; const int cw=c2?2*D:D;
             gemm(gpu_rt_.blas(r),g.norm_buf,H,l.comp_wkv_raw,g.prefill_comp_kv,cw,m,cw,H);
@@ -1642,7 +1652,8 @@ void aql_emit_target_body(
     float norm_eps, float hc_eps, int hc_sinkhorn_iters, float route_scale, float swiglu_limit,
     int m, int w, int c2, int c1, bool extra, bool capture, bool greedy,
     bool run_sharded_accept, bool use_targeted_cand, bool gpu_engram_hash,
-    bool use_conf_prune = false, bool tree_mode = false, bool ragged_tree = false, float accept_margin = 0.0f, int moe_prune_cfg = 1) {
+    bool use_conf_prune = false, bool tree_mode = false, bool ragged_tree = false, float accept_margin = 0.0f, int moe_prune_cfg = 1, bool stoch_tree = false,
+    int swa_ring_stride = 0) {
     auto& g = gs[r];
     // 1. Embed + xGMI HC expansion + L0 attn_norm (starts immediately while Engram hash & SWA idx overlap!)
     const int tp = ab.tp_size;
@@ -1656,16 +1667,18 @@ void aql_emit_target_body(
     // 2. Build SWA-128 causal indices [m, 128] (tree-aware ancestor masking when tree_mode!)
     if (tree_mode) {
         Dsv41GlueTreeBuildSwaIdxArgs tswa{
-            g.dyn_req, g.dyn_pos, g.dyn_loc, g.aql_tree_parent, g.req_to_token, g.dyn_swa_idx,
+            g.dyn_req, g.dyn_pos, swa_ring_stride > 0 ? g.dyn_swa_loc : g.dyn_loc, g.aql_tree_parent, g.req_to_token, g.dyn_swa_idx,
             ragged_tree ? g.aql_req_row_start : nullptr,
             ragged_tree ? g.aql_active_w : nullptr,
-            m / w, w, Model::WINDOW_SIZE, Model::WINDOW_SIZE, g.max_req_stride, 0};
+            swa_ring_stride > 0 ? g.req_swa_ring : nullptr,
+            m / w, w, Model::WINDOW_SIZE, Model::WINDOW_SIZE, g.max_req_stride, swa_ring_stride};
         ab.emit(DK_GLUE_TREE_BUILD_SWA_IDX, tswa, uint32_t(m), 1, 1, 128,
                 DSV41_FENCE_NONE, DSV41_FENCE_AGENT, 0);
     } else {
         Dsv41GlueBuildSwaIdxArgs swa{
             g.dyn_req, g.dyn_pos, g.req_to_token, g.dyn_swa_idx, use_conf_prune ? g.dyn_loc : nullptr,
-            m, Model::WINDOW_SIZE, Model::WINDOW_SIZE, g.max_req_stride};
+            swa_ring_stride > 0 ? g.req_swa_ring : nullptr,
+            m, Model::WINDOW_SIZE, Model::WINDOW_SIZE, g.max_req_stride, swa_ring_stride, 0};
         ab.emit(DK_GLUE_BUILD_SWA_IDX, swa, uint32_t(m), 1, 1, 128,
                 DSV41_FENCE_NONE, DSV41_FENCE_AGENT, 0);
     }
@@ -1746,7 +1759,7 @@ void aql_emit_target_body(
         if (af_emitted) {
             Fp8B32AttnFrontFusedParams af{g.norm_buf, l.wqkv_a_pack, l.wqkv_a_scale, l.q_norm, l.kv_norm,
                 l.wq_b_pack, l.wq_b_scale, l.compress_ratio ? g.freqs_comp : g.freqs_swa,
-                g.dyn_pos, g.dyn_loc, g.swa_kv_cache[lid], g.af_partial, g.q_lora_buf, g.q_buf,
+                g.dyn_pos, swa_ring_stride > 0 ? g.dyn_swa_loc : g.dyn_loc, g.swa_kv_cache[lid], g.af_partial, g.q_lora_buf, g.q_buf,
                 g.ctl_af, g.bank_af, QR, PS, PB, m, 0, norm_eps};
             aql_emit_attn_front(ab, af, DSV41_FENCE_AGENT, DSV41_FENCE_AGENT);
         }
@@ -1991,7 +2004,7 @@ void aql_emit_target_body(
                 af.q_norm_w = nl.q_norm; af.kv_norm_w = nl.kv_norm;
                 af.wqb_w = nl.wq_b_pack; af.wqb_s = nl.wq_b_scale;
                 af.freqs_real = nl.compress_ratio ? g.freqs_comp : g.freqs_swa;
-                af.positions = g.dyn_pos; af.swa_loc = g.dyn_loc; af.kv_cache = g.swa_kv_cache[lid + 1];
+                af.positions = g.dyn_pos; af.swa_loc = (swa_ring_stride > 0) ? g.dyn_swa_loc : g.dyn_loc; af.kv_cache = g.swa_kv_cache[lid + 1];
                 af.partial = g.af_partial; af.q_lora_out = g.q_lora_buf; af.q_out = g.q_buf;
                 af.swa_indices = g.dyn_swa_idx;
                 af.extra_kv_cache = next_has_ex ? g.comp_kv_cache[nl.kv_src_idx] : nullptr;
@@ -2038,7 +2051,37 @@ void aql_emit_target_body(
         }
     }
     // Head: Targeted Verify W8A16, Sharded Accept, or FP32 LM Head
-    if (greedy) {
+    if (stoch_tree) {
+        Fp8B32Bf16LmHeadParams lm{g.norm_buf, g.lm_head_w, g.lm_head_k128n, g.lm_logits_f32, m, g.shard_rows, H, 1};
+        aql_emit_bf16_lm_head(ab, lm, DSV41_FENCE_AGENT, DSV41_FENCE_AGENT);
+        AuxTreeStochAcceptParams4 tsa{};
+        tsa.target_logits = g.lm_logits_f32;
+        tsa.draft_logits = g.draft_logits_f32;
+        tsa.tree_ids = g.dyn_ids;
+        tsa.tree_par = g.aql_tree_parent;
+        tsa.node_dslot = g.aql_tree_out + 3 * w;
+        tsa.dslot_mz = reinterpret_cast<const float*>(g.aql_tree_out + 4 * w);
+        tsa.temperatures = g.sacc_temps;
+        tsa.offset_ptr = g.sacc_offset;
+        tsa.argmax_out = g.tv_argmax_out;
+        tsa.scratch = g.sacc_scratch;
+        tsa.flags = g.sacc_flags;
+        tsa.ctl = g.ctl_aux_sacc;
+        tsa.philox_key = 0x5341434354524545ULL;
+        tsa.target_stride = g.shard_rows;
+        tsa.W = w;
+        tsa.vocab_start = g.vocab_start;
+        tsa.width = g.shard_rows;
+        tsa.padded = g.shard_rows;
+        tsa.rank = r;
+        tsa.tp = tp;
+        tsa.skip_ar = 0;
+        const char* env_ds = std::getenv("LAMINAR_STOCH_DRAFT_SCALE");
+        const int ds_pct = env_ds ? std::atoi(env_ds) : 100;
+        tsa.inc_offset = 1 | ((ds_pct & 0xfff) << 8);
+        ab.emit_ipc(DK_AUX_TREE_STOCH_ACCEPT_XGMI, tsa, gs, &G::ipc_aux, 256u, 1, 1, 256,
+                    DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 1);
+    } else if (greedy) {
         TvW8A16Params p{{}, g.norm_buf, nullptr, nullptr, g.lm_head_i8_pack, g.lm_head_meta, g.lm_head_w,
             use_targeted_cand ? g.tv_cand_ids : nullptr,
             g.tv_hidden, g.tv_meta, g.tv_part_blk, g.ctl_tv, g.tv_argmax_out, nullptr, nullptr,
@@ -2082,7 +2125,7 @@ void aql_emit_draft_body_chunk(
     bool use_disjoint_draft_bufs,
     float norm_eps, float hc_eps, int hc_sinkhorn_iters, float route_scale, float swiglu_limit,
     bool write_margins = false, int tree_w = 0, bool use_tree_k4 = false, int draft_block = Model::DSPARK_BLOCK,
-    bool overlap_commit_kv = false) {
+    bool overlap_commit_kv = false, int swa_ring_stride = 0) {
     auto& g = gs[r];
     const int m = b_cnt * draft_block;
     const int tok_off = b_off * draft_block;
@@ -2093,7 +2136,8 @@ void aql_emit_draft_body_chunk(
     {
         Dsv41GlueBuildDraftSwaIdxArgs ds{
             g.draft_req_slots + b_off, g.draft_anchor_pos + b_off, d_loc, g.req_to_token,
-            g.dyn_dspark_swa_idx, b_cnt, draft_block, 192, Model::WINDOW_SIZE, g.max_req_stride};
+            g.dyn_dspark_swa_idx, swa_ring_stride > 0 ? g.req_swa_ring : nullptr,
+            b_cnt, draft_block, 192, Model::WINDOW_SIZE, g.max_req_stride, swa_ring_stride};
         ab.emit(DK_GLUE_BUILD_DSPARK_DRAFT_SWA_IDX, ds, uint32_t(m), 1, 1, 128,
                 overlap_commit_kv ? DSV41_FENCE_NONE : ((use_disjoint_draft_bufs || b_off > 0) ? DSV41_FENCE_AGENT : DSV41_FENCE_SYSTEM),
                 DSV41_FENCE_AGENT, overlap_commit_kv ? 0 : 1);
@@ -2194,7 +2238,9 @@ void aql_emit_draft_body_chunk(
     // 4. Draft W8A16 LM Head (165.5 MB vs 331 MB BF16 -> 2.1x faster, 0 extra VRAM, 100% lossless!) + Markov Draft
     {
         static const bool disable_w8a16_draft_lmh = (std::getenv("LAMINAR_DISABLE_W8A16_DRAFT_LMH") != nullptr);
-        if (!disable_w8a16_draft_lmh && !store_logits && !sampled && g.lm_head_i8_pack != nullptr && g.lm_head_meta != nullptr && m <= 48) {
+        const bool use_bf16_stoch = (std::getenv("LAMINAR_STOCH_BF16_DRAFT") != nullptr);
+        const bool allow_w8a16_tree = (tree_w > 0 && b_cnt == 1 && (!sampled || !use_bf16_stoch));
+        if (!disable_w8a16_draft_lmh && (!store_logits || allow_w8a16_tree) && (!sampled || allow_w8a16_tree) && g.lm_head_i8_pack != nullptr && g.lm_head_meta != nullptr && m <= 48) {
             const int n16_tot = ((g.shard_rows + 63) / 64) * 4;
             const uint32_t n_prod = uint32_t(n16_tot >> 2);
             if (m <= 16) {
@@ -2223,7 +2269,21 @@ void aql_emit_draft_body_chunk(
             const int it_val = env_it ? std::atoi(env_it) : 85;
             const int min_pct_k2 = (b_cnt == 1 && write_margins) ? (mp_val & 0xff) : 0;
             const int min_pct = min_pct_k2 | ((it_val & 0xfff) << 8);
-            if (use_tree_k4 && b_cnt == 1 && tree_w >= 8) {
+            if (sampled && use_tree_k4 && b_cnt == 1 && (tree_w == 12 || tree_w == 16)) {
+                const char* env_sh = std::getenv("LAMINAR_STOCH_SHAPE");
+                const char* env_ds = std::getenv("LAMINAR_STOCH_DRAFT_SCALE");
+                const int sh_mode = env_sh ? std::atoi(env_sh) : 0;
+                const int ds_pct = env_ds ? std::atoi(env_ds) : 100;
+                const int stoch_cfg = (sh_mode & 0xff) | ((ds_pct & 0xfff) << 8);
+                MarkovDraftParams4 mk{{}, g.draft_logits_bf16, g.markov_anchors + b_off, g.markov_w1, g.markov_w2_pack,
+                    g.markov_temps + b_off, g.markov_offset, g.markov_draft_out + tok_off, g.draft_logits_f32,
+                    static_cast<void*>(g.aql_tree_out + b_off * (4 * tree_w)),
+                    g.markov_part, g.markov_flags, g.ctl_markov, 0x61726b445350ULL,
+                    1, draft_block, g.vocab_start, g.shard_rows, g.shard_rows,
+                    stoch_cfg, 1, 1, r, tp, 0};
+                const int kid = (tree_w == 12) ? DK_MARKOV_TREE_K4_STOCH_W12 : DK_MARKOV_TREE_K4_STOCH_W16;
+                ab.emit_ipc(kid, mk, gs, &G::ipc_markov, uint32_t(active_wgs), 1, 1, 512, DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 1);
+            } else if (use_tree_k4 && b_cnt == 1 && tree_w >= 8) {
                 MarkovDraftParams4 mk{{}, g.draft_logits_bf16, g.markov_anchors + b_off, g.markov_w1, g.markov_w2_pack,
                     nullptr, g.markov_offset, g.markov_draft_out + tok_off, nullptr,
                     static_cast<void*>(g.aql_tree_out + b_off * (4 * tree_w)),
@@ -2269,18 +2329,18 @@ void aql_emit_draft_body(
     bool use_disjoint_draft_bufs,
     float norm_eps, float hc_eps, int hc_sinkhorn_iters, float route_scale, float swiglu_limit,
     bool write_margins = false, int tree_w = 0, bool use_tree_k4 = false, int draft_block = Model::DSPARK_BLOCK,
-    bool overlap_commit_kv = false) {
+    bool overlap_commit_kv = false, int swa_ring_stride = 0) {
     if (b * draft_block <= 48) {
         aql_emit_draft_body_chunk(ab, gs, r, 0, b, sampled, store_logits, use_disjoint_draft_bufs,
                                   norm_eps, hc_eps, hc_sinkhorn_iters, route_scale, swiglu_limit,
-                                  write_margins, tree_w, use_tree_k4, draft_block, overlap_commit_kv);
+                                  write_margins, tree_w, use_tree_k4, draft_block, overlap_commit_kv, swa_ring_stride);
     } else {
         const int b0 = b / 2;
         const int b1 = b - b0;
         aql_emit_draft_body_chunk(ab, gs, r, 0, b0, sampled, store_logits, use_disjoint_draft_bufs,
-                                  norm_eps, hc_eps, hc_sinkhorn_iters, route_scale, swiglu_limit, write_margins, 0, false, draft_block);
+                                  norm_eps, hc_eps, hc_sinkhorn_iters, route_scale, swiglu_limit, write_margins, 0, false, draft_block, false, swa_ring_stride);
         aql_emit_draft_body_chunk(ab, gs, r, b0, b1, sampled, store_logits, use_disjoint_draft_bufs,
-                                  norm_eps, hc_eps, hc_sinkhorn_iters, route_scale, swiglu_limit, write_margins, 0, false, draft_block);
+                                  norm_eps, hc_eps, hc_sinkhorn_iters, route_scale, swiglu_limit, write_margins, 0, false, draft_block, false, swa_ring_stride);
     }
 }
 }  // namespace
@@ -2300,7 +2360,8 @@ int DeepSeekV41ModelPackage::get_or_build_aql_target_prog(
             vocab_size_, pad_token_id_, engram_hasher_.compressed_pad_id(), vision_cfg_.image_token_id,
             dspark_target_layers_, engram_tables_,
             norm_eps_, hc_eps_, hc_sinkhorn_iters_, route_scale_, swiglu_limit_,
-            m, w, c2, c1, extra, capture, greedy, run_sharded_accept, use_targeted_cand, gpu_engram_hash);
+            m, w, c2, c1, extra, capture, greedy, run_sharded_accept, use_targeted_cand, gpu_engram_hash,
+            false, false, false, 0.0f, 1, false, swa_ring_pool_ ? swa_ring_stride_ : 0);
     }
     if (dsv_rt_.aql_prog_finalize(pid) != 0) {
         dsv_rt_.aql_prog_destroy(pid);
@@ -2319,7 +2380,8 @@ int DeepSeekV41ModelPackage::get_or_build_aql_draft_prog(
     for (int r = 0; r < tp_size_; ++r) {
         AqlProgBuilder ab{dsv_rt_, pid, r, tp_size_};
         aql_emit_draft_body(ab, gpus_, r, b, has_sampled, store_logits, use_disjoint_draft_bufs,
-                            norm_eps_, hc_eps_, hc_sinkhorn_iters_, route_scale_, swiglu_limit_);
+                            norm_eps_, hc_eps_, hc_sinkhorn_iters_, route_scale_, swiglu_limit_,
+                            false, 0, false, Model::DSPARK_BLOCK, false, swa_ring_pool_ ? swa_ring_stride_ : 0);
     }
     if (dsv_rt_.aql_prog_finalize(pid) != 0) {
         dsv_rt_.aql_prog_destroy(pid);
@@ -2330,9 +2392,11 @@ int DeepSeekV41ModelPackage::get_or_build_aql_draft_prog(
 }
 
 int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
-    int b, int w, int c2, int c1, bool with_burst_advance, bool tree_mode) {
-    float accept_margin = cfg_.spec_accept_margin;
-    if (const char* ev = std::getenv("LAMINAR_SPEC_ACCEPT_MARGIN")) accept_margin = std::strtof(ev, nullptr);
+    int b, int w, int c2, int c1, bool with_burst_advance, bool tree_mode, bool stoch_tree) {
+    float accept_margin = stoch_tree ? 0.0f : cfg_.spec_accept_margin;
+    if (!stoch_tree) {
+        if (const char* ev = std::getenv("LAMINAR_SPEC_ACCEPT_MARGIN")) accept_margin = std::strtof(ev, nullptr);
+    }
     if (accept_margin < 0.0f) accept_margin = 0.0f;
     int moe_k = cfg_.moe_active_topk;
     if (const char* ek = std::getenv("LAMINAR_MOE_ACTIVE_TOPK")) moe_k = std::atoi(ek);
@@ -2344,8 +2408,8 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
         moe_prune_cfg = 1 | (moe_k << 8) | (thr_clamped << 12);
     }
     const int am_k = static_cast<int>(accept_margin * 1000.0f + 0.5f);
-    const int64_t key = (((((((int64_t(b) * 32 + w) * 16 + bucket_rad_id(c1)) * 16 + bucket_rad_id(c2)) * 2) +
-                           (with_burst_advance ? 1 : 0)) * 2 + (tree_mode ? 1 : 0)) * 10000 + am_k) * 4096 +
+    const int64_t key = ((((((((int64_t(b) * 32 + w) * 16 + bucket_rad_id(c1)) * 16 + bucket_rad_id(c2)) * 2) +
+                            (with_burst_advance ? 1 : 0)) * 2 + (tree_mode ? 1 : 0)) * 2 + (stoch_tree ? 1 : 0)) * 10000 + am_k) * 4096 +
                          ((moe_prune_cfg >> 8) & 0xfff);
     if (auto it = aql_fused_spec_progs_.find(key); it != aql_fused_spec_progs_.end()) return it->second;
     const int pid = dsv_rt_.aql_prog_create();
@@ -2403,13 +2467,14 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
     for (int r = 0; r < tp_size_; ++r) {
         auto& g = gpus_[r];
         AqlProgBuilder ab{dsv_rt_, pid, r, tp_size_};
+        const int swa_stride = swa_ring_pool_ ? swa_ring_stride_ : 0;
         aql_emit_target_body(
             ab, gpus_, r, num_layers_, candidate_source_layer_, max_pos_embed_, C2_RING_SIZE,
             vocab_size_, pad_token_id_, engram_hasher_.compressed_pad_id(), vision_cfg_.image_token_id,
             dspark_target_layers_, engram_tables_,
             norm_eps_, hc_eps_, hc_sinkhorn_iters_, route_scale_, swiglu_limit_,
-            m, w, c2, c1, true, true, true, false, true, true, use_conf_prune, tree_mode, use_ragged_tree,
-            accept_margin, moe_prune_cfg);
+            m, w, c2, c1, true, true, !stoch_tree, false, !stoch_tree, true, use_conf_prune, tree_mode, use_ragged_tree,
+            accept_margin, moe_prune_cfg, stoch_tree, swa_stride);
 
         if (tree_mode) {
             Dsv41GlueTreeVerifyBridgeArgs tvb{
@@ -2429,7 +2494,10 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
                 use_ragged_tree ? g.aql_active_w : nullptr,
                 PB, Model::IDX_PAGE_STRIDE,
                 b, w, eff_draft_block, dspark_noise_token_id_, draft_tmp_slot_base_, g.max_req_stride,
-                PS, Model::IDX_PAGE_SIZE, C2_RING_SIZE, tree_max_acc};
+                PS, Model::IDX_PAGE_SIZE, C2_RING_SIZE, tree_max_acc,
+                swa_ring_pool_ ? g.dyn_swa_loc : nullptr,
+                swa_ring_pool_ ? g.req_swa_ring : nullptr,
+                swa_stride, swa_draft_tmp_base_};
             ab.emit(DK_GLUE_TREE_VERIFY_BRIDGE_AND_COMPACT, tvb, 51, uint32_t(b), 1, 256,
                     DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 1);
         } else {
@@ -2445,8 +2513,9 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
                 use_ragged ? g.aql_req_row_start : nullptr,
                 use_ngram ? g.aql_ngram_ring : nullptr,
                 use_ngram ? g.aql_ngram_len : nullptr,
+                swa_ring_pool_ ? g.dyn_swa_loc : nullptr,
                 b, w, eff_draft_block, dspark_noise_token_id_, draft_tmp_slot_base_,
-                chain_acc_stride};
+                chain_acc_stride, swa_draft_tmp_base_, 0};
             ab.emit(DK_GLUE_GREEDY_VERIFY_BRIDGE_DIRECT, vb, 1, 1, 1, 64,
                     DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 1);
         }
@@ -2471,10 +2540,10 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
             ab.emit(ckv_kid, kv, 240, 1, 1, 512, DSV41_FENCE_AGENT, DSV41_FENCE_AGENT, 1);
         }
 
-        aql_emit_draft_body(ab, gpus_, r, b, false, false, true,
+        aql_emit_draft_body(ab, gpus_, r, b, stoch_tree, stoch_tree, true,
                             norm_eps_, hc_eps_, hc_sinkhorn_iters_, route_scale_, swiglu_limit_,
                             use_conf_prune, tree_mode ? tree_pool_w : 0, use_tree_k4, eff_draft_block,
-                            /*overlap_commit_kv=*/(b == 1));
+                            /*overlap_commit_kv=*/(b == 1), swa_stride);
         if (with_burst_advance) {
             if (tree_mode) {
                 Dsv41GlueTreeBurstAdvanceArgs tba{
@@ -2487,8 +2556,10 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
                     use_ngram ? g.aql_ngram_len : nullptr,
                     use_ragged_tree ? g.aql_req_row_start : nullptr,
                     use_ragged_tree ? g.aql_active_w : nullptr,
-                    prune_thr, tree_pool_w,
-                    b, w, tree_tmp_base, tree_max_acc, use_ragged_tree ? g.hb_row_base : nullptr};
+                    prune_thr, stoch_tree ? (tree_pool_w | 0x200) : tree_pool_w,
+                    b, w, tree_tmp_base, tree_max_acc, use_ragged_tree ? g.hb_row_base : nullptr,
+                    swa_ring_pool_ ? g.dyn_swa_loc : nullptr,
+                    swa_tree_tmp_base_, 0};
                 ab.emit(DK_GLUE_TREE_BURST_ADVANCE, tba, 1, 1, 1, 256,
                         DSV41_FENCE_AGENT, DSV41_FENCE_SYSTEM, 1);
             } else {
@@ -2507,7 +2578,9 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
                     prune_thr,
                     b, w, eff_draft_block, g.max_req_stride,
                     vocab_size_, pad_token_id_, engram_hasher_.compressed_pad_id(), vision_cfg_.image_token_id,
-                    ragged_max_acc, 0};
+                    ragged_max_acc, swa_stride,
+                    swa_ring_pool_ ? g.req_swa_ring : nullptr,
+                    swa_ring_pool_ ? g.dyn_swa_loc : nullptr};
                 ab.emit(DK_GLUE_BURST_STEP_ADVANCE, ba, 1, 1, 1, 256,
                         DSV41_FENCE_AGENT, DSV41_FENCE_SYSTEM, 1);
             }
@@ -2523,9 +2596,12 @@ int DeepSeekV41ModelPackage::get_or_build_aql_fused_spec_prog(
 
 void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<GenerationRequest*>& reqs,int w,
     const std::vector<int32_t>& ids,const std::vector<int32_t>& pos,const std::vector<int32_t>& slots,
+    const std::vector<int32_t>& swa_slots,
     const std::vector<int32_t>& req_slots,const std::vector<int64_t>& hashes,bool capture,bool greedy,
     bool run_sharded_accept,std::vector<int32_t>& sacc_correct,std::vector<int64_t>& sacc_bonus,std::vector<int32_t>& argmax,
     const int32_t* hb_tree_par, const int32_t* hb_row_base, const int32_t* hb_row_req_idx) {
+    live_stoch_req_id_.clear();
+    live_stoch_committed_len_ = -1;
     const int m=int(ids.size());
     const int b=int(reqs.size());
     const int tp = tp_size_;
@@ -2547,15 +2623,18 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
     const int32_t* ids_ptr = ids.data();
     const int32_t* pos_ptr = pos.data();
     const int32_t* loc_ptr = slots.data();
+    const int32_t* swa_loc_ptr = swa_slots.empty() ? slots.data() : swa_slots.data();
     const int32_t* req_ptr = req_slots.data();
     if (use_pin_hb) {
         std::memcpy(pinned_step_->hb_ids, ids.data(), size_t(m) * sizeof(int32_t));
         std::memcpy(pinned_step_->hb_pos, pos.data(), size_t(m) * sizeof(int32_t));
         std::memcpy(pinned_step_->hb_loc, slots.data(), size_t(m) * sizeof(int32_t));
+        std::memcpy(pinned_step_->hb_swa_loc, swa_loc_ptr, size_t(m) * sizeof(int32_t));
         std::memcpy(pinned_step_->hb_req, req_slots.data(), size_t(m) * sizeof(int32_t));
         ids_ptr = pinned_step_->hb_ids;
         pos_ptr = pinned_step_->hb_pos;
         loc_ptr = pinned_step_->hb_loc;
+        swa_loc_ptr = pinned_step_->hb_swa_loc;
         req_ptr = pinned_step_->hb_req;
         c2_ptr = pinned_step_->hb_c2_loc;
         kpos_ptr = pinned_step_->hb_kpos;
@@ -2602,7 +2681,8 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
             // RAD prefill logits processes at most chunk_rows=64 rows at a time -> cap idx_scores at 64 rows!
             ensure_idx_scores_cap(r, std::min(m, 64), length);
             upload(g.dyn_ids, ids_ptr, m, st); upload(g.dyn_pos, pos_ptr, m, st);
-            upload(g.dyn_loc, loc_ptr, m, st); upload(g.dyn_req, req_ptr, m, st);
+            upload(g.dyn_loc, loc_ptr, m, st); upload(g.dyn_swa_loc, swa_loc_ptr, m, st);
+            upload(g.dyn_req, req_ptr, m, st);
             upload(g.dyn_c2_loc, c2_ptr, m, st);
             upload(g.prefill_pos_c2, kpos_ptr, m, st); upload(g.prefill_idx_k_slots, kslot_ptr, m, st);
             const bool use_hb_tree = (hb_tree_par != nullptr && w >= 2);
@@ -2638,12 +2718,14 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
             }
             if (use_hb_tree) {
                 ops::build_hb_tree_swa_indices_i32(
-                    g.dyn_req, g.dyn_pos, g.dyn_loc, g.aql_tree_parent, g.req_to_token, g.dyn_swa_idx,
+                    g.dyn_req, g.dyn_pos, swa_ring_pool_ ? g.dyn_swa_loc : g.dyn_loc, g.aql_tree_parent, g.req_to_token, g.dyn_swa_idx,
                     b, w, WINDOW_SIZE, WINDOW_SIZE, g.max_req_stride, st,
-                    ragged_hb_tree ? g.hb_row_base : nullptr, m);
+                    ragged_hb_tree ? g.hb_row_base : nullptr, m,
+                    swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0);
             } else {
                 ops::build_swa_indices_i32(g.dyn_req, g.dyn_pos, g.req_to_token, g.dyn_swa_idx,
-                                           m, WINDOW_SIZE, WINDOW_SIZE, g.max_req_stride, st);
+                                           m, WINDOW_SIZE, WINDOW_SIZE, g.max_req_stride, st,
+                                           swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0);
             }
             ops::embed_lookup_shard_bf16(g.dyn_ids, g.embed_w, g.sub_out, m, H,
                                          g.vocab_start, g.vocab_start + g.shard_rows, st);
@@ -2777,7 +2859,8 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
         if(length>g.max_req_stride || length>max_pos_embed_) throw std::out_of_range("verify position outside model context");
         ensure_idx_scores_cap(r,std::min(m, 64),length);
         upload(g.dyn_ids,ids_ptr,m,st); upload(g.dyn_pos,pos_ptr,m,st);
-        upload(g.dyn_loc,loc_ptr,m,st); upload(g.dyn_req,req_ptr,m,st);
+        upload(g.dyn_loc,loc_ptr,m,st); upload(g.dyn_swa_loc,swa_loc_ptr,m,st);
+        upload(g.dyn_req,req_ptr,m,st);
         upload(g.dyn_c2_loc,c2_ptr,m,st);
         if(run_sharded_accept) {
             upload(g.sacc_candidates,ids_ptr,m,st);
@@ -2816,7 +2899,8 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
             parallel_ranks(tp, [&](int r) {
                 auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
                 embed(dsv_rt_,gpus_,r,tp_size_,m,g.layers.front(),norm_eps_,st);
-                ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+                ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st,
+                    swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0);
                 bool next_front_precomputed=false;
                 for(int lid=0;lid<num_layers_;++lid) {
                     auto& l=g.layers[lid]; const int ei=l.engram_idx;
@@ -2871,7 +2955,8 @@ void DeepSeekV41ModelPackage::run_decode_verify_forward(const std::vector<Genera
             device(r); auto& g=gpus_[r]; auto st=streams[r];
             upload(g.prefill_pos_c2,kpos_ptr,m,st); upload(g.prefill_idx_k_slots,kslot_ptr,m,st);
             embed(dsv_rt_,gpus_,r,tp_size_,m,g.layers[0],norm_eps_,st);
-            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st,
+                swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0);
         }
         for(int l=0;l<num_layers_;++l) {
             int ei=gpus_[0].layers[l].engram_idx;
@@ -2960,10 +3045,11 @@ void DeepSeekV41ModelPackage::run_dspark_commit_kv(int m,const int32_t* pos,cons
 
 namespace {
 template<class G>
-void draft_start(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int b,float eps,Stream st) {
+void draft_start(DeepSeekV41Runtime& rt,G* gs,int r,int tp,int b,float eps,Stream st,int swa_ring_stride=0) {
     auto& g=gs[r];
     ops::build_dspark_draft_swa_indices_i32(g.draft_req_slots,g.draft_anchor_pos,g.dyn_loc,g.req_to_token,
-        g.dyn_dspark_swa_idx,b,Model::DSPARK_BLOCK,192,Model::WINDOW_SIZE,g.max_req_stride,st);
+        g.dyn_dspark_swa_idx,b,Model::DSPARK_BLOCK,192,Model::WINDOW_SIZE,g.max_req_stride,st,
+        swa_ring_stride > 0 ? g.req_swa_ring : nullptr, swa_ring_stride);
     embed(rt,gs,r,tp,Model::DSPARK_BLOCK*b,g.mtp_layers[0],eps,st);
 }
 template<class G>
@@ -3054,6 +3140,8 @@ void DeepSeekV41ModelPackage::apply_resolved_hb_drafts(const std::vector<Generat
 void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<GenerationRequest*>& reqs,
         const std::vector<int32_t>& anchors,const std::vector<int32_t>& apos,bool store_logits,
         std::vector<std::vector<int32_t>>& out, bool async_overlap) {
+    live_stoch_req_id_.clear();
+    live_stoch_committed_len_ = -1;
     out.resize(reqs.size());
     if (reqs.empty()) return;
     // Unified High-Batch TP4 DSpark Draft (B > 8 -> ONE 3-stage parallel pass across all B*5 tokens!):
@@ -3102,13 +3190,14 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
         for (int i = 0; i < B; ++i) {
             const auto& req = *reqs[i];
             rs_p[i] = req_states_.at(req.request_id).slot_id;
+            if (swa_ring_pool_) sync_req_swa_ring(rs_p[i], resolve_swa_ring(req, rs_p[i]));
             an_p[i] = ids_p[i * dr_blk] = anchors[i];
             tp_p[i] = (req.sampling.is_greedy() || req.sampling.seed.has_value()) ? 0.f : req.sampling.temperature;
             if (do_store_logits && tp_p[i] <= 0.f) tp_p[i] = 1e-5f;
             for (int j = 0; j < dr_blk; ++j) {
                 int row = i * dr_blk + j;
                 pos_p[row] = apos[i] + 1 + j;
-                sl_p[row] = draft_tmp_slot_base_ + row;
+                sl_p[row] = swa_draft_tmp_base_ + row;
             }
         }
         const uint32_t emb_ep = ++ar_xgmi_epoch_;
@@ -3166,7 +3255,8 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
             upload(g.draft_anchor_pos, apos_src, B, st);
             ops::build_dspark_draft_swa_indices_i32(
                 g.draft_req_slots, g.draft_anchor_pos, g.dyn_loc, g.req_to_token,
-                g.dyn_dspark_swa_idx, B, dr_blk, 192, WINDOW_SIZE, g.max_req_stride, st);
+                g.dyn_dspark_swa_idx, B, dr_blk, 192, WINDOW_SIZE, g.max_req_stride, st,
+                swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0);
             ops::embed_lookup_shard_bf16(g.dyn_ids, g.embed_w, g.sub_out, m, H,
                                          g.vocab_start, g.vocab_start + g.shard_rows, st);
             emit_ar(r, g.sub_out, g.prefill_ar_peer, emb_ep, st);
@@ -3541,10 +3631,11 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
         std::vector<float> temps(b); std::vector<int64_t> a(b); bool sampled=false;
         for(int i=0;i<b;++i) {
             const auto& req=*reqs[off+i]; rs[i]=req_states_.at(req.request_id).slot_id;
+            if (swa_ring_pool_) sync_req_swa_ring(rs[i], resolve_swa_ring(req, rs[i]));
             a[i]=ids[i*DSPARK_BLOCK]=anchors[off+i];
             temps[i]=(req.sampling.is_greedy() || req.sampling.seed.has_value())?0.f:req.sampling.temperature;
             sampled|=temps[i]>0;
-            for(int j=0;j<DSPARK_BLOCK;++j) { int row=i*DSPARK_BLOCK+j; pos[row]=apos[off+i]+1+j; slots[row]=draft_tmp_slot_base_+row; }
+            for(int j=0;j<DSPARK_BLOCK;++j) { int row=i*DSPARK_BLOCK+j; pos[row]=apos[off+i]+1+j; slots[row]=swa_draft_tmp_base_+row; }
         }
         // Only materialize FP32 draft logits when at least one request in this draft batch is sampled
         // (keeps pure-greedy drafts 100% deterministic with zero extra HBM writes).
@@ -3573,11 +3664,11 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
             } else {
                 parallel_ranks(tp, [&](int r) {
                     auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
-                    draft_start(dsv_rt_,gpus_,r,tp_size_,b,norm_eps_,st);
+                    draft_start(dsv_rt_,gpus_,r,tp_size_,b,norm_eps_,st, swa_ring_pool_ ? swa_ring_stride_ : 0);
                     bool next_front_precomputed=false;
                     for(int s=0;s<NUM_MTP;++s) {
                         auto& l=g.mtp_layers[s];
-                        if(!next_front_precomputed) front(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,norm_eps_,st);
+                        if(!next_front_precomputed) front(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,norm_eps_,st,g.dyn_loc);
                         next_front_precomputed=false;
                         attention(dsv_rt_,g,l,g.mtp_swa_kv_cache[s],m,192,false,false,tp_size_,st);
                         const bool can_cross=(s+1<NUM_MTP && dsv_rt_.moe_cross_tail_next_front!=nullptr);
@@ -3591,7 +3682,7 @@ void DeepSeekV41ModelPackage::run_dspark_draft_batch(const std::vector<Generatio
             }
         }
         else {
-            for(int r=0;r<tp_size_;++r) {device(r); draft_start(dsv_rt_,gpus_,r,tp_size_,b,norm_eps_,gpu_rt_.stream(r));}
+            for(int r=0;r<tp_size_;++r) {device(r); draft_start(dsv_rt_,gpus_,r,tp_size_,b,norm_eps_,gpu_rt_.stream(r), swa_ring_pool_ ? swa_ring_stride_ : 0);}
             for(int s=0;s<NUM_MTP;++s) {
                 for(int r=0;r<tp_size_;++r) {
                     device(r); auto& g=gpus_[r]; auto& l=g.mtp_layers[s]; auto st=gpu_rt_.stream(r);
@@ -3649,6 +3740,8 @@ bool terminal(const GenerationRequest& q,int id,const std::unordered_set<int32_t
 }
 StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int start,int end,bool last,bool) {
     drain_pending_hb_draft();
+    live_stoch_req_id_.clear();
+    live_stoch_committed_len_ = -1;
     auto t0=Clock::now();
     if(start<0 || start>=end || end>req.prompt_len() || end>int(req.kv_slot_ids.size()) || end>max_pos_embed_)
         throw std::invalid_argument("invalid DeepSeek prefill extent");
@@ -3666,13 +3759,20 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
         return prefill_chunk(req,cut,end,last);
     }
     sync_req_to_token(slot,req.kv_slot_ids,end);
+    const int swa_ring = swa_ring_pool_ ? resolve_swa_ring(req, slot) : -1;
+    if (swa_ring_pool_) sync_req_swa_ring(slot, swa_ring);
     const int m=end-start;
     const auto ids=req.prompt_token_ids.data()+start, loc=req.kv_slot_ids.data()+start;
-    std::vector<int32_t> pos(m),kpos(m),kslot(m);
+    const bool use_pf_scratch = swa_ring_pool_ && (m > swa_ring_stride_ - WINDOW_SIZE);
+    std::vector<int32_t> pos(m),kpos(m),kslot(m),swa_loc(m);
     for(int i=0;i<m;++i) {
         pos[i]=start+i; kpos[i]=std::max(0,pos[i]-1);
         kslot[i]=(pos[i]&1)?loc[i]:-1;
+        swa_loc[i]=!swa_ring_pool_ ? loc[i]
+            : (use_pf_scratch ? (swa_pf_tmp_base_ + i) : swa_ring_slot_for_pos(swa_ring, pos[i]));
     }
+    const int32_t pf_start_val = start;
+    const int32_t pf_base_val = swa_pf_tmp_base_;
     history_before(req,start,pad_token_id_,state.engram_hist);
     auto hashes=engram_hasher_.hash_sequence(ids,m,start,state.engram_hist,3);
     std::array<std::vector<int64_t>,2> h{layer_hashes(hashes.data(),m,0),layer_hashes(hashes.data(),m,1)};
@@ -3681,9 +3781,16 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
         device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
         ensure_idx_scores_cap(r,std::min(m,VMAX),end);
         upload(g.dyn_ids,ids,m,st); upload(g.dyn_pos,pos.data(),m,st); upload(g.dyn_loc,loc,m,st);
+        upload(g.dyn_swa_loc,swa_loc.data(),m,st);
         ops::fill_i32(g.dyn_req,slot,m,st);
         upload(g.prefill_pos_c2,kpos.data(),m,st); upload(g.prefill_idx_k_slots,kslot.data(),m,st);
-        ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+        if (use_pf_scratch) {
+            upload(g.pf_req_chunk_start + slot, &pf_start_val, 1, st);
+            upload(g.pf_req_tmp_base + slot, &pf_base_val, 1, st);
+        }
+        ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st,
+            swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0,
+            use_pf_scratch ? g.pf_req_chunk_start : nullptr, use_pf_scratch ? g.pf_req_tmp_base : nullptr);
         ops::embed_lookup_shard_bf16(g.dyn_ids,g.embed_w,g.sub_out,m,H,g.vocab_start,g.vocab_start+g.shard_rows,st);
         parts[r]=g.sub_out;
     }
@@ -3742,8 +3849,47 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
         // All four streams equal the embedding, so identity pre-mix is exactly h.
         ops::rmsnorm_bf16_f32w(g.sub_out,g.layers[0].attn_norm,false,g.norm_buf,m,H,norm_eps_,st);
     }
-    run_prefill_layers_range(0,num_layers_,m,start,vl,{h[0].data(),h[1].data()},dspark_enabled_);
-    if(dspark_enabled_) run_dspark_commit_kv(m,pos.data(),loc,true);
+    std::vector<LayerTransferHandle> h2d_handles;
+    if (req.h2d_layer_consumer_id >= 0 && req.h2d_layer_fence_id != 0) {
+        h2d_handles.push_back(LayerTransferHandle{req.h2d_layer_consumer_id, req.h2d_layer_fence_id});
+    }
+    run_prefill_layers_range(0,num_layers_,m,start,vl,{h[0].data(),h[1].data()},dspark_enabled_,
+                             0,0,nullptr, h2d_handles.empty() ? nullptr : &h2d_handles);
+    if (use_pf_scratch) {
+        const int tail_n = std::min(m, swa_ring_stride_);
+        const int t0_idx = m - tail_n;
+        std::vector<int32_t> cp_src(tail_n), cp_dst(tail_n);
+        for (int i = 0; i < tail_n; ++i) {
+            cp_src[i] = swa_pf_tmp_base_ + t0_idx + i;
+            cp_dst[i] = swa_ring_slot_for_pos(swa_ring, start + t0_idx + i);
+        }
+        for (int r = 0; r < tp_size_; ++r) {
+            device(r); auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
+            upload(g.swa_copy_src, cp_src.data(), tail_n, st);
+            upload(g.swa_copy_dst, cp_dst.data(), tail_n, st);
+            ops::copy_swa_slots_batch(g.d_swa_kv_ptrs, NUM_LAYERS, g.swa_copy_src, g.swa_copy_dst, tail_n, PS, PB, st);
+        }
+    }
+    if(dspark_enabled_) {
+        if (swa_ring_pool_) {
+            const int tail_n = std::min(m, swa_ring_stride_);
+            const int t0_idx = m - tail_n;
+            std::vector<int32_t> mtp_dst(tail_n);
+            for (int i = 0; i < tail_n; ++i) mtp_dst[i] = swa_ring_slot_for_pos(swa_ring, start + t0_idx + i);
+            if (t0_idx > 0) {
+                std::vector<int32_t> tail_rows(tail_n);
+                for (int i = 0; i < tail_n; ++i) tail_rows[i] = t0_idx + i;
+                parallel_ranks(tp_size_, [&](int r) {
+                    auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
+                    upload(g.prefill_tok_idx, tail_rows.data(), tail_n, st);
+                    ops::gather_rows_bf16(g.dspark_feat, g.prefill_tok_idx, g.prefill_ar_peer, tail_n, 3 * H, st);
+                });
+            }
+            run_dspark_commit_kv(tail_n, pos.data() + t0_idx, mtp_dst.data(), true, t0_idx > 0);
+        } else {
+            run_dspark_commit_kv(m, pos.data(), loc, true);
+        }
+    }
     state.committed_len=end; history_before(req,end,pad_token_id_,state.engram_hist);
     StepOutput so;
     if(last) {
@@ -3757,7 +3903,7 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
         if(dspark_enabled_ && !terminal(req,id,eos_ids_,1) && end+DSPARK_BLOCK<=std::min(max_pos_embed_,gpus_[0].max_req_stride)) {
             std::vector<std::vector<int32_t>> drafts;
             const bool need_logits=!req.needs_slow_sampling() &&
-                req.sampling.top_k<=0 && req.sampling.top_p>=1.f && req.sampling.min_p<=0.f && !req.sampling.seed.has_value();
+                req.sampling.top_k<=0 && req.sampling.top_p>0.f && req.sampling.min_p<=0.f && !req.sampling.seed.has_value();
             run_dspark_draft_batch({&req},{id},{end-1},need_logits,drafts);
             so.draft_next_tokens=std::move(drafts[0]);
         }
@@ -3770,8 +3916,9 @@ StepOutput DeepSeekV41ModelPackage::prefill_chunk(GenerationRequest& req,int sta
 
 std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
         GenerationRequest& req,int start,int end,bool last,int max_layers,ExecutionLane,bool) {
+    live_stoch_req_id_.clear();
+    live_stoch_committed_len_ = -1;
     drain_pending_hb_draft();
-    // Run at least 14 layers per slice (~60ms @ 4K) so 4K prefill finishes in 3 slices (low TTFT!)
     if(max_layers>0 && max_layers<14) max_layers=14;
     if(max_layers<=0 || max_layers>=num_layers_ || end-start>MAX_PREFILL_CHUNK) {
         req.prefill_layer_cursor=0;
@@ -3793,13 +3940,20 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
             return {true,prefill_chunk(req,start,end,last,true)};
         }
         sync_req_to_token(slot,req.kv_slot_ids,end);
+        const int swa_ring = swa_ring_pool_ ? resolve_swa_ring(req, slot) : -1;
+        if (swa_ring_pool_) sync_req_swa_ring(slot, swa_ring);
         const int m=end-start;
         const auto ids=req.prompt_token_ids.data()+start, loc=req.kv_slot_ids.data()+start;
-        std::vector<int32_t> pos(m),kpos(m),kslot(m);
+        const bool use_pf_scratch = swa_ring_pool_ && (m > swa_ring_stride_ - WINDOW_SIZE);
+        std::vector<int32_t> pos(m),kpos(m),kslot(m),swa_loc(m);
         for(int i=0;i<m;++i) {
             pos[i]=start+i; kpos[i]=std::max(0,pos[i]-1);
             kslot[i]=(pos[i]&1)?loc[i]:-1;
+            swa_loc[i]=!swa_ring_pool_ ? loc[i]
+                : (use_pf_scratch ? (swa_pf_tmp_base_ + i) : swa_ring_slot_for_pos(swa_ring, pos[i]));
         }
+        const int32_t pf_start_val = start;
+        const int32_t pf_base_val = swa_pf_tmp_base_;
         history_before(req,start,pad_token_id_,state.engram_hist);
         auto hashes=engram_hasher_.hash_sequence(ids,m,start,state.engram_hist,3);
         prefill_slice_.active=true;
@@ -3808,18 +3962,28 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
         prefill_slice_.end=end;
         prefill_slice_.last=last;
         prefill_slice_.slot_id=slot;
+        prefill_slice_.swa_ring=swa_ring;
+        prefill_slice_.h2d_handle=LayerTransferHandle{req.h2d_layer_consumer_id, req.h2d_layer_fence_id};
         prefill_slice_.next_layer=0;
         prefill_slice_.pos=std::move(pos);
         prefill_slice_.loc.assign(loc,loc+m);
+        prefill_slice_.swa_loc=std::move(swa_loc);
         prefill_slice_.engram_h={layer_hashes(hashes.data(),m,0),layer_hashes(hashes.data(),m,1)};
         uint16_t* parts[kMaxGpus]{};
         for(int r=0;r<tp_size_;++r) {
             device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
             ensure_idx_scores_cap(r,std::min(m,VMAX),end);
             upload(g.dyn_ids,ids,m,st); upload(g.dyn_pos,prefill_slice_.pos.data(),m,st); upload(g.dyn_loc,loc,m,st);
+            upload(g.dyn_swa_loc,prefill_slice_.swa_loc.data(),m,st);
             ops::fill_i32(g.dyn_req,slot,m,st);
             upload(g.prefill_pos_c2,kpos.data(),m,st); upload(g.prefill_idx_k_slots,kslot.data(),m,st);
-            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+            if (use_pf_scratch) {
+                upload(g.pf_req_chunk_start + slot, &pf_start_val, 1, st);
+                upload(g.pf_req_tmp_base + slot, &pf_base_val, 1, st);
+            }
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st,
+                swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0,
+                use_pf_scratch ? g.pf_req_chunk_start : nullptr, use_pf_scratch ? g.pf_req_tmp_base : nullptr);
             ops::embed_lookup_shard_bf16(g.dyn_ids,g.embed_w,g.sub_out,m,H,g.vocab_start,g.vocab_start+g.shard_rows,st);
             parts[r]=g.sub_out;
         }
@@ -3879,12 +4043,17 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
             copy_dev(g.slice_ids,g.dyn_ids,m,st);
             copy_dev(g.slice_pos,g.dyn_pos,m,st);
             copy_dev(g.slice_loc,g.dyn_loc,m,st);
+            copy_dev(g.slice_swa_loc,g.dyn_swa_loc,m,st);
             copy_dev(g.slice_req,g.dyn_req,m,st);
             copy_dev(g.slice_pos_c2,g.prefill_pos_c2,m,st);
             copy_dev(g.slice_idx_k_slots,g.prefill_idx_k_slots,m,st);
         }
     } else {
         const int m=prefill_slice_.end-prefill_slice_.start;
+        const bool use_pf_scratch = swa_ring_pool_ && (m > swa_ring_stride_ - WINDOW_SIZE);
+        const int32_t pf_start_val = prefill_slice_.start;
+        const int32_t pf_base_val = swa_pf_tmp_base_;
+        if (swa_ring_pool_) sync_req_swa_ring(prefill_slice_.slot_id, prefill_slice_.swa_ring);
         for(int r=0;r<tp_size_;++r) {
             device(r); auto& g=gpus_[r]; auto st=gpu_rt_.stream(r);
             copy_dev(g.res_hc_a,g.slice_res_hc,size_t(m)*HC*H,st);
@@ -3896,17 +4065,29 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
             copy_dev(g.dyn_ids,g.slice_ids,m,st);
             copy_dev(g.dyn_pos,g.slice_pos,m,st);
             copy_dev(g.dyn_loc,g.slice_loc,m,st);
+            copy_dev(g.dyn_swa_loc,g.slice_swa_loc,m,st);
             copy_dev(g.dyn_req,g.slice_req,m,st);
             copy_dev(g.prefill_pos_c2,g.slice_pos_c2,m,st);
             copy_dev(g.prefill_idx_k_slots,g.slice_idx_k_slots,m,st);
-            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+            if (use_pf_scratch) {
+                upload(g.pf_req_chunk_start + prefill_slice_.slot_id, &pf_start_val, 1, st);
+                upload(g.pf_req_tmp_base + prefill_slice_.slot_id, &pf_base_val, 1, st);
+            }
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st,
+                swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0,
+                use_pf_scratch ? g.pf_req_chunk_start : nullptr, use_pf_scratch ? g.pf_req_tmp_base : nullptr);
         }
     }
     const int m=prefill_slice_.end-prefill_slice_.start;
     const int l_begin=prefill_slice_.next_layer;
     const int l_end=std::min(num_layers_,l_begin+max_layers);
+    std::vector<LayerTransferHandle> h2d_handles;
+    if (prefill_slice_.h2d_handle.consumer_id >= 0 && prefill_slice_.h2d_handle.fence_id != 0) {
+        h2d_handles.push_back(prefill_slice_.h2d_handle);
+    }
     run_prefill_layers_range(l_begin,l_end,m,prefill_slice_.start,prefill_slice_.vl,
-        {prefill_slice_.engram_h[0].data(),prefill_slice_.engram_h[1].data()},dspark_enabled_);
+        {prefill_slice_.engram_h[0].data(),prefill_slice_.engram_h[1].data()},dspark_enabled_,
+        0,0,nullptr, h2d_handles.empty() ? nullptr : &h2d_handles);
     prefill_slice_.next_layer=l_end;
     if(l_end<num_layers_) {
         for(int r=0;r<tp_size_;++r) {
@@ -3925,7 +4106,41 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
         so.step_ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
         return {false,std::move(so)};
     }
-    if(dspark_enabled_) run_dspark_commit_kv(m,prefill_slice_.pos.data(),prefill_slice_.loc.data(),true);
+    if (swa_ring_pool_ && m > swa_ring_stride_ - WINDOW_SIZE) {
+        const int tail_n = std::min(m, swa_ring_stride_);
+        const int t0_idx = m - tail_n;
+        std::vector<int32_t> cp_src(tail_n), cp_dst(tail_n);
+        for (int i = 0; i < tail_n; ++i) {
+            cp_src[i] = swa_pf_tmp_base_ + t0_idx + i;
+            cp_dst[i] = swa_ring_slot_for_pos(prefill_slice_.swa_ring, prefill_slice_.start + t0_idx + i);
+        }
+        for (int r = 0; r < tp_size_; ++r) {
+            device(r); auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
+            upload(g.swa_copy_src, cp_src.data(), tail_n, st);
+            upload(g.swa_copy_dst, cp_dst.data(), tail_n, st);
+            ops::copy_swa_slots_batch(g.d_swa_kv_ptrs, NUM_LAYERS, g.swa_copy_src, g.swa_copy_dst, tail_n, PS, PB, st);
+        }
+    }
+    if(dspark_enabled_) {
+        if (swa_ring_pool_) {
+            const int tail_n = std::min(m, swa_ring_stride_);
+            const int t0_idx = m - tail_n;
+            std::vector<int32_t> mtp_dst(tail_n);
+            for (int i = 0; i < tail_n; ++i) mtp_dst[i] = swa_ring_slot_for_pos(prefill_slice_.swa_ring, prefill_slice_.start + t0_idx + i);
+            if (t0_idx > 0) {
+                std::vector<int32_t> tail_rows(tail_n);
+                for (int i = 0; i < tail_n; ++i) tail_rows[i] = t0_idx + i;
+                parallel_ranks(tp_size_, [&](int r) {
+                    auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
+                    upload(g.prefill_tok_idx, tail_rows.data(), tail_n, st);
+                    ops::gather_rows_bf16(g.dspark_feat, g.prefill_tok_idx, g.prefill_ar_peer, tail_n, 3 * H, st);
+                });
+            }
+            run_dspark_commit_kv(tail_n, prefill_slice_.pos.data() + t0_idx, mtp_dst.data(), true, t0_idx > 0);
+        } else {
+            run_dspark_commit_kv(m,prefill_slice_.pos.data(),prefill_slice_.loc.data(),true);
+        }
+    }
     state.committed_len=prefill_slice_.end;
     history_before(req,prefill_slice_.end,pad_token_id_,state.engram_hist);
     StepOutput so;
@@ -3941,7 +4156,7 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
            prefill_slice_.end+DSPARK_BLOCK<=std::min(max_pos_embed_,gpus_[0].max_req_stride)) {
             std::vector<std::vector<int32_t>> drafts;
             const bool need_logits=!req.needs_slow_sampling() &&
-                req.sampling.top_k<=0 && req.sampling.top_p>=1.f && req.sampling.min_p<=0.f && !req.sampling.seed.has_value();
+                req.sampling.top_k<=0 && req.sampling.top_p>0.f && req.sampling.min_p<=0.f && !req.sampling.seed.has_value();
             run_dspark_draft_batch({&req},{id},{prefill_slice_.end-1},need_logits,drafts);
             so.draft_next_tokens=std::move(drafts[0]);
         }
@@ -3956,6 +4171,8 @@ std::pair<bool,StepOutput> DeepSeekV41ModelPackage::prefill_chunk_sliced(
 
 std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batch(
         const std::vector<GenerationRequest*>& reqs) {
+    live_stoch_req_id_.clear();
+    live_stoch_committed_len_ = -1;
     drain_pending_hb_draft();
     std::unordered_map<std::string,StepOutput> out;
     if(reqs.empty()) return out;
@@ -3972,9 +4189,10 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
         }
         auto t0=Clock::now();
         const int nb=int(batch.size());
-        std::vector<int> starts(nb),ends(nb),rslots(nb),last_rows(nb);
-        std::vector<int32_t> ids,pos,loc,req_col,kpos,kslot;
+        std::vector<int> starts(nb),ends(nb),rslots(nb),srings(nb),last_rows(nb),tmp_bases(nb);
+        std::vector<int32_t> ids,pos,loc,swa_loc,req_col,kpos,kslot;
         std::vector<int64_t> h0,h1;
+        std::vector<LayerTransferHandle> h2d_handles;
         int max_end=0;
         for(int i=0;i<nb;++i) {
             auto& q=*batch[i];
@@ -3983,7 +4201,13 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
             auto& state=req_states_.at(q.request_id);
             if(state.committed_len!=s && (s&1)) --s;
             sync_req_to_token(slot,q.kv_slot_ids,e);
-            starts[i]=s; ends[i]=e; rslots[i]=slot;
+            const int sring = swa_ring_pool_ ? resolve_swa_ring(q, slot) : -1;
+            if (swa_ring_pool_) sync_req_swa_ring(slot, sring);
+            if (q.h2d_layer_consumer_id >= 0 && q.h2d_layer_fence_id != 0) {
+                h2d_handles.push_back(LayerTransferHandle{q.h2d_layer_consumer_id, q.h2d_layer_fence_id});
+            }
+            starts[i]=s; ends[i]=e; rslots[i]=slot; srings[i]=sring;
+            tmp_bases[i] = swa_pf_tmp_base_ + int(ids.size());
             max_end=std::max(max_end,e);
             const int len=e-s;
             history_before(q,s,pad_token_id_,state.engram_hist);
@@ -3996,6 +4220,7 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
                 ids.push_back(q.prompt_token_ids.at(p));
                 pos.push_back(p);
                 loc.push_back(sl);
+                swa_loc.push_back(swa_ring_pool_ ? (tmp_bases[i] + j) : sl);
                 req_col.push_back(slot);
                 kpos.push_back(std::max(0,p-1));
                 kslot.push_back((p&1)?sl:-1);
@@ -4010,10 +4235,21 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
             upload(g.dyn_ids,ids.data(),m,st);
             upload(g.dyn_pos,pos.data(),m,st);
             upload(g.dyn_loc,loc.data(),m,st);
+            upload(g.dyn_swa_loc,swa_loc.data(),m,st);
             upload(g.dyn_req,req_col.data(),m,st);
             upload(g.prefill_pos_c2,kpos.data(),m,st);
             upload(g.prefill_idx_k_slots,kslot.data(),m,st);
-            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st);
+            if (swa_ring_pool_) {
+                for (int i = 0; i < nb; ++i) {
+                    const int32_t s_val = starts[i];
+                    const int32_t b_val = tmp_bases[i];
+                    upload(g.pf_req_chunk_start + rslots[i], &s_val, 1, st);
+                    upload(g.pf_req_tmp_base + rslots[i], &b_val, 1, st);
+                }
+            }
+            ops::build_swa_indices_i32(g.dyn_req,g.dyn_pos,g.req_to_token,g.dyn_swa_idx,m,WINDOW_SIZE,WINDOW_SIZE,g.max_req_stride,st,
+                swa_ring_pool_ ? g.req_swa_ring : nullptr, swa_ring_pool_ ? swa_ring_stride_ : 0,
+                swa_ring_pool_ ? g.pf_req_chunk_start : nullptr, swa_ring_pool_ ? g.pf_req_tmp_base : nullptr);
             ops::embed_lookup_shard_bf16(g.dyn_ids,g.embed_w,g.sub_out,m,H,g.vocab_start,g.vocab_start+g.shard_rows,st);
             parts[r]=g.sub_out;
         }
@@ -4025,8 +4261,49 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
         }
         // Notice `start = max_end - m` so `start + m == max_end`, giving exact `lmax` for every packed request!
         const int lmax_start=max_end-m;
-    run_prefill_layers_range(0,num_layers_,m,lmax_start,false,{h0.data(),h1.data()},dspark_enabled_);
-        if(dspark_enabled_) run_dspark_commit_kv(m,pos.data(),loc.data(),true);
+        run_prefill_layers_range(0,num_layers_,m,lmax_start,false,{h0.data(),h1.data()},dspark_enabled_,
+                                 0,0,nullptr, h2d_handles.empty() ? nullptr : &h2d_handles);
+        if (swa_ring_pool_) {
+            std::vector<int32_t> cp_src, cp_dst, mtp_rows, mtp_pos, mtp_dst;
+            cp_src.reserve(size_t(nb) * swa_ring_stride_);
+            cp_dst.reserve(size_t(nb) * swa_ring_stride_);
+            for (int i = 0; i < nb; ++i) {
+                const int len = ends[i] - starts[i];
+                const int tail_n = std::min(len, swa_ring_stride_);
+                const int row0 = (last_rows[i] + 1 - len) + (len - tail_n);
+                const int p0 = ends[i] - tail_n;
+                for (int k = 0; k < tail_n; ++k) {
+                    const int32_t dst_sl = swa_ring_slot_for_pos(srings[i], p0 + k);
+                    cp_src.push_back(tmp_bases[i] + (len - tail_n) + k);
+                    cp_dst.push_back(dst_sl);
+                    mtp_rows.push_back(row0 + k);
+                    mtp_pos.push_back(p0 + k);
+                    mtp_dst.push_back(dst_sl);
+                }
+            }
+            if (!cp_src.empty()) {
+                for (int r = 0; r < tp_size_; ++r) {
+                    device(r); auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
+                    upload(g.swa_copy_src, cp_src.data(), int(cp_src.size()), st);
+                    upload(g.swa_copy_dst, cp_dst.data(), int(cp_dst.size()), st);
+                    ops::copy_swa_slots_batch(g.d_swa_kv_ptrs, NUM_LAYERS, g.swa_copy_src, g.swa_copy_dst, int(cp_src.size()), PS, PB, st);
+                }
+            }
+            if (dspark_enabled_ && !mtp_rows.empty()) {
+                const int n_mtp = int(mtp_rows.size());
+                const bool need_gather = (n_mtp != m);
+                if (need_gather) {
+                    parallel_ranks(tp_size_, [&](int r) {
+                        auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
+                        upload(g.prefill_tok_idx, mtp_rows.data(), n_mtp, st);
+                        ops::gather_rows_bf16(g.dspark_feat, g.prefill_tok_idx, g.prefill_ar_peer, n_mtp, 3 * H, st);
+                    });
+                }
+                run_dspark_commit_kv(n_mtp, mtp_pos.data(), mtp_dst.data(), true, need_gather);
+            }
+        } else if(dspark_enabled_) {
+            run_dspark_commit_kv(m,pos.data(),loc.data(),true);
+        }
         // Gather the final hidden row of each packed request (`nb <= VMAX`) and sample together!
         for(int off=0;off<nb;off+=VMAX) {
             const int sb=std::min(VMAX,nb-off);
@@ -4059,7 +4336,7 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
                    ends[off+i]+DSPARK_BLOCK<=std::min(max_pos_embed_,gpus_[0].max_req_stride)) {
                     d_reqs.push_back(&q); d_anc.push_back(id); d_apos.push_back(ends[off+i]-1);
                     any_need_logits|=(!q.needs_slow_sampling() &&
-                                      q.sampling.top_k<=0 && q.sampling.top_p>=1.f && q.sampling.min_p<=0.f && !q.sampling.seed.has_value());
+                                      q.sampling.top_k<=0 && q.sampling.top_p>0.f && q.sampling.min_p<=0.f && !q.sampling.seed.has_value());
                 }
                 out.emplace(q.request_id,std::move(so));
             }
@@ -4099,11 +4376,12 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::prefill_batc
 // commit machinery. A one-row block is decode; a six-row block includes five
 // predictions. The output's last token has NOT been input to the target yet.
 namespace {
-template<class Forward,class Sample,class Commit,class Draft,class Acquire,class Sync,class States,class G,class PinStg>
+template<class Forward,class Sample,class Commit,class Draft,class Acquire,class Sync,class SwaSync,class States,class G,class PinStg>
 std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<GenerationRequest*>& reqs,int width,
         bool dspark,bool can_sharded_accept,bool can_gpu_engram,const std::unordered_set<int32_t>& eos,const Dsv41EngramHasher& hasher,int pad,int maxpos,
-        rt::GpuRuntime& rt,G* gs,States& states,const uint32_t* guard,PinStg* pinned_step,Acquire acquire,Sync sync_table,
-        Forward forward,Sample sample,Commit commit,Draft draft,int hb_tree_tmp_base=-1,int hb_tree_req_w=0) {
+        rt::GpuRuntime& rt,G* gs,States& states,const uint32_t* guard,PinStg* pinned_step,Acquire acquire,Sync sync_table,SwaSync swa_sync,
+        Forward forward,Sample sample,Commit commit,Draft draft,
+        bool swa_ring_pool,int swa_ring_stride,int hb_tree_tmp_base=-1,int hb_tree_swa_tmp_base=-1,int hb_tree_req_w=0) {
     std::unordered_map<std::string,StepOutput> result;
     bool all_simple_greedy = ((rt.num_gpus() == 4 || rt.num_gpus() == 8) && int(reqs.size()) > VMAX / width && int(reqs.size()) <= Model::MAX_BATCH);
     bool all_simple_sacc = (all_simple_greedy && can_sharded_accept && width > 1);
@@ -4253,11 +4531,14 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 m = cur_m;
             }
         }
-        std::vector<int32_t> ids(m),pos(m),loc(m),rs(m),argmax,sacc_correct;
+        std::vector<int32_t> ids(m),pos(m),loc(m),swa_loc(m),rs(m),req_sring(b, -1),argmax,sacc_correct;
         const bool gpu_eng = (unified_hb && can_gpu_engram && pinned_step != nullptr && m > VMAX);
         std::vector<int64_t> hashes(gpu_eng ? 0 : size_t(m)*2*Model::ENGRAM_HASH_COLS), sacc_bonus;
         bool greedy=true;
         bool use_sharded_accept=(can_sharded_accept && width>1 && (b<=16 || all_simple_sacc));
+        auto ring_slot_for = [&](int sring, int p) -> int32_t {
+            return Model::KV_PAGE_SIZE + sring * swa_ring_stride + (p & (swa_ring_stride - 1));
+        };
         for(int i=0;i<b;++i) {
             auto& q=*qs[i]; int start=q.total_len()-1, slot=acquire(q.request_id);
             auto& state=states.at(q.request_id); int32_t hist[3];
@@ -4273,6 +4554,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 }
             }
             if (state.last_synced_len < start + req_need_depth) sync_table(slot, q.kv_slot_ids, need_kv);
+            req_sring[i] = swa_ring_pool ? swa_sync(q, slot) : -1;
             if (gpu_eng) {
                 pinned_step->hb_engram_hist[i * 4 + 0] = hist[0];
                 pinned_step->hb_engram_hist[i * 4 + 1] = hist[1];
@@ -4293,6 +4575,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                     ids[row] = state.hb_tree_tok[j];
                     pos[row] = start + state.hb_tree_dep[j];
                     loc[row] = hb_tree_tmp_base + row;
+                    swa_loc[row] = swa_ring_pool ? (hb_tree_swa_tmp_base + row) : loc[row];
                     rs[row] = slot;
                     pinned_step->hb_tree_par[row] = (orig_par >= 0) ? int32_t(orig_to_loc[orig_par]) : -1;
                     pinned_step->hb_row_base[row] = base;
@@ -4305,13 +4588,16 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                     ids[row] = state.hb_tree_tok[j];
                     pos[row] = start + state.hb_tree_dep[j];
                     loc[row] = hb_tree_tmp_base + row;
+                    swa_loc[row] = swa_ring_pool ? (hb_tree_swa_tmp_base + row) : loc[row];
                     rs[row] = slot;
                     pinned_step->hb_tree_par[row] = state.hb_tree_par[j];
                 }
             } else {
                 for(int j=0;j<eff_w;++j) {
                     int row=i*eff_w+j; ids[row]=j?q.pending_draft_tokens[j-1]:request_token(q,start);
-                    pos[row]=start+j; loc[row]=q.kv_slot_ids.at(pos[row]); rs[row]=slot;
+                    pos[row]=start+j; loc[row]=q.kv_slot_ids.at(pos[row]);
+                    swa_loc[row]=swa_ring_pool ? ring_slot_for(req_sring[i], pos[row]) : loc[row];
+                    rs[row]=slot;
                     if (!gpu_eng) {
                         hasher.hash_single(ids[row],pos[row],hist,hashes.data()+size_t(row)*2*Model::ENGRAM_HASH_COLS);
                         shift_history(hist,ids[row]);
@@ -4327,7 +4613,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
         if(greedy) use_sharded_accept=false;
         static const bool hb_prof = (std::getenv("LAMINAR_DSV41_HB_PROF") && std::string_view(std::getenv("LAMINAR_DSV41_HB_PROF")) == "1");
         const auto t_hb0 = hb_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        forward(qs,eff_w,ids,pos,loc,rs,hashes,dspark,greedy,use_sharded_accept,sacc_correct,sacc_bonus,argmax,
+        forward(qs,eff_w,ids,pos,loc,swa_loc,rs,hashes,dspark,greedy,use_sharded_accept,sacc_correct,sacc_bonus,argmax,
                 use_hb_tree ? pinned_step->hb_tree_par : nullptr,
                 use_hb_ragged ? pinned_step->hb_row_base : nullptr,
                 use_hb_ragged ? pinned_step->hb_row_req_idx : nullptr);
@@ -4393,10 +4679,13 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                     const int r_idx = row + node;
                     const int p_tok = pos[r_idx];
                     const int dst_sl = q.kv_slot_ids.at(p_tok);
-                    keep.push_back(r_idx); cp.push_back(p_tok); cl.push_back(dst_sl);
+                    const int dst_swa = swa_ring_pool ? ring_slot_for(req_sring[i], p_tok) : dst_sl;
+                    keep.push_back(r_idx); cp.push_back(p_tok); cl.push_back(dst_swa);
                     pinned_step->hb_keep[n_compact] = r_idx;
                     pinned_step->hb_keep_src[n_compact] = loc[r_idx];
                     pinned_step->hb_keep_dst[n_compact] = dst_sl;
+                    pinned_step->hb_keep_swa_src[n_compact] = swa_loc[r_idx];
+                    pinned_step->hb_keep_swa_dst[n_compact] = dst_swa;
                     pinned_step->hb_cp[n_compact] = p_tok;
                     pinned_step->hb_keep_req[n_compact] = state.slot_id;
                     ++n_compact;
@@ -4404,7 +4693,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 }
             } else {
                 for(int j=0;j<int(acc[i].size());++j) {
-                    keep.push_back(row+j); cp.push_back(pos[row+j]); cl.push_back(loc[row+j]); shift_history(state.engram_hist,ids[row+j]);
+                    keep.push_back(row+j); cp.push_back(pos[row+j]); cl.push_back(swa_loc[row+j]); shift_history(state.engram_hist,ids[row+j]);
                 }
             }
             state.committed_len=pos[row]+int(acc[i].size());
@@ -4414,7 +4703,7 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 active.push_back(&q); at.push_back(id); ap.push_back(state.committed_len-1);
                 const auto& sp=q.sampling;
                 any_need_draft_logits|=(!q.needs_slow_sampling() &&
-                                        sp.top_k<=0 && sp.top_p>=1.f && sp.min_p<=0.f && !sp.seed.has_value());
+                                        sp.top_k<=0 && sp.top_p>0.f && sp.min_p<=0.f && !sp.seed.has_value());
             }
             auto& so=result[q.request_id]; so.accepted_count=int(acc[i].size()); so.used_spec_decode=w_i>1;
             so.spec_steps_executed=w_i>1; so.spec_draft_tokens_proposed=w_i>1?(w_i-1):0;
@@ -4426,6 +4715,10 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 upload(g.prefill_tok_idx, pinned_step->hb_keep, n_compact, st);
                 upload(g.dyn_loc, pinned_step->hb_keep_src, n_compact, st);
                 upload(g.prefill_idx_k_slots, pinned_step->hb_keep_dst, n_compact, st);
+                if (swa_ring_pool) {
+                    upload(g.swa_copy_src, pinned_step->hb_keep_swa_src, n_compact, st);
+                    upload(g.swa_copy_dst, pinned_step->hb_keep_swa_dst, n_compact, st);
+                }
                 upload(g.dyn_pos, pinned_step->hb_cp, n_compact, st);
                 upload(g.dyn_req, pinned_step->hb_keep_req, n_compact, st);
                 ops::HbTreeCompactPools pools{};
@@ -4435,7 +4728,9 @@ std::unordered_map<std::string,StepOutput> verify_batch(const std::vector<Genera
                 ops::compact_hb_tree_kv_batch(
                     pools, g.prefill_tok_idx, g.dyn_loc, g.prefill_idx_k_slots, g.dyn_pos, g.dyn_req,
                     n_compact, Model::KV_PAGE_SIZE, Model::KV_PAGE_STRIDE,
-                    Model::IDX_PAGE_SIZE, Model::IDX_PAGE_STRIDE, 16, st);
+                    Model::IDX_PAGE_SIZE, Model::IDX_PAGE_STRIDE, 16, st,
+                    swa_ring_pool ? g.swa_copy_src : nullptr,
+                    swa_ring_pool ? g.swa_copy_dst : nullptr);
             });
         }
         if(dspark) {
@@ -4483,24 +4778,39 @@ std::unordered_map<std::string,StepOutput> DeepSeekV41ModelPackage::decode_step(
     const bool can_gpu_eng = ((tp_size_ == 4 || tp_size_ == 8) && engram_tables_[0].use_gpu_zerocopy &&
                               engram_tables_[1].use_gpu_zerocopy && gpus_[0].eng_token_map_dev != nullptr);
     return verify_batch(reqs,1,dspark_enabled_,false,can_gpu_eng,eos_ids_,engram_hasher_,pad_token_id_,max_pos_embed_,gpu_rt_,gpus_,req_states_,pinned_guard_,pinned_step_,
-        [&](const auto& id){return acquire_req_slot(id);},[&](auto&&... v){sync_req_to_token(v...);},
+        [&](const auto& id){return acquire_req_slot(id);},
+        [&](auto&&... v){sync_req_to_token(v...);},
+        [&](const GenerationRequest& q, int slot){int sr = resolve_swa_ring(q, slot); sync_req_swa_ring(slot, sr); return sr;},
         [&](auto&&... v){run_decode_verify_forward(v...);},
         [&](auto& qs,int,int m,auto& a,auto& lp){std::vector<GpuSampleJob> jobs;
             for(int i=0;i<m;++i) jobs.push_back({qs[i],i,1,false,nullptr,int(qs[i]->output_token_ids.size())});
             sample_rows_gpu_zero_d2h(jobs,m,false,a,lp);},
-        [&](int n,auto p,auto l,bool use_peer){run_dspark_commit_kv(n,p,l,false,use_peer);},[&](auto&&... v){run_dspark_draft_batch(v...);});
+        [&](int n,auto p,auto l,bool use_peer){run_dspark_commit_kv(n,p,l,false,use_peer);},[&](auto&&... v){run_dspark_draft_batch(v...);},
+        swa_ring_pool_, swa_ring_stride_);
 }
 bool DeepSeekV41ModelPackage::can_run_aql_greedy_burst(const std::vector<GenerationRequest*>& reqs) const {
     if (!aql_enabled_ || !dspark_enabled_ || (tp_size_ != 4 && tp_size_ != 8) || pinned_step_ == nullptr) return false;
     if (!engram_tables_[0].use_gpu_zerocopy || !engram_tables_[1].use_gpu_zerocopy) return false;
     if (reqs.empty() || int(reqs.size()) > DSV41_AQL_MAX_BATCH) return false;
     const int max_len = std::min(gpus_[0].max_req_stride, max_pos_embed_);
+    const bool single_req = (reqs.size() == 1);
     for (const auto* q : reqs) {
         if (!q) return false;
         const auto& sp = q->sampling;
-        if (!sp.is_greedy() || q->needs_slow_sampling()) return false;
+        const bool ok_greedy = sp.is_greedy() && !q->needs_slow_sampling();
+        bool ok_stoch_tree = false;
+        if (single_req && !ok_greedy && !q->needs_slow_sampling() && sp.temperature > 0.0f &&
+            sp.top_k <= 0 && sp.top_p > 0.0f && sp.min_p <= 0.0f && !sp.seed.has_value() &&
+            std::getenv("LAMINAR_DISABLE_STOCH_TREE_AQL") == nullptr) {
+            const auto it = req_states_.find(q->request_id);
+            const bool has_live_gpu_tree = (!live_stoch_req_id_.empty() &&
+                                            live_stoch_req_id_ == q->request_id &&
+                                            live_stoch_committed_len_ == q->total_len() - 1);
+            ok_stoch_tree = (it != req_states_.end() && (it->second.has_draft_logits || has_live_gpu_tree));
+        }
+        if (!ok_greedy && !ok_stoch_tree) return false;
         if (q->pending_draft_tokens.size() != DSPARK_BLOCK) return false;
-        if (!q->multimodal.images.empty()) return false;
+        // Decode tokens after a multimodal prefill are pure text (launch_aql_greedy_burst_async still guards on any image token in the step).
         if (q->total_len() + DSPARK_VERIFY_W + DSPARK_BLOCK > max_len) return false;
         if (static_cast<int>(q->kv_slot_ids.size()) < q->total_len() - 1 + DSPARK_VERIFY_W) return false;
     }
@@ -4555,6 +4865,7 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
     //   - B=4..12:       Ragged W=4 (B=4 -> M=16 NMT=1, B=8 -> M=32 NMT=2, B=12 -> M=48 NMT=3 + Dynamic M_active compaction!)
     //   - B=13..16:      Ragged W=3 (B=16 -> M=48 NMT=3 + Dynamic M_active compaction!)
     // Override chain W via LAMINAR_CHAIN_W=2..6, tree W via LAMINAR_TREE_W=0/6/8/12/16.
+    const bool stoch_tree = (b == 1 && !reqs[0]->sampling.is_greedy() && reqs[0]->sampling.temperature > 0.0f);
     int tree_w = 0;
     bool ragged_tree_mode = false;
     if (!is_shadow_continue) {
@@ -4564,7 +4875,12 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
         if (b == 1) {
             if (env_tw != nullptr) {
                 const int req_tw = std::atoi(env_tw);
-                if (req_tw == 6 || req_tw == 8 || req_tw == 12 || req_tw == 16) tree_w = req_tw;
+                if (stoch_tree) {
+                    if (req_tw == 12 || req_tw == 16) tree_w = req_tw;
+                    else tree_w = 12;
+                } else if (req_tw == 6 || req_tw == 8 || req_tw == 12 || req_tw == 16) {
+                    tree_w = req_tw;
+                }
             } else {
                 tree_w = 12;
             }
@@ -4633,20 +4949,32 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
     stg->burst_step_init[0] = 0;
     stg->burst_step_init[1] = steps;
 
+    const bool resume_live_stoch = (stoch_tree && !is_shadow_continue &&
+                                    !live_stoch_req_id_.empty() &&
+                                    live_stoch_req_id_ == reqs[0]->request_id &&
+                                    live_stoch_committed_len_ == reqs[0]->total_len() - 1 &&
+                                    inflight_.stoch_tree && inflight_.B == 1 &&
+                                    inflight_.tree_w == tree_w && inflight_.verify_w == max_acc_step);
+    if (!resume_live_stoch) {
+        live_stoch_req_id_.clear();
+        live_stoch_committed_len_ = -1;
+    }
     std::vector<int> start_pos(b);
-    if (is_shadow_continue) {
+    if (is_shadow_continue || resume_live_stoch) {
         for (int i = 0; i < b; ++i) {
             auto& q = *reqs[i];
             const int start = q.total_len() - 1;
             start_pos[i] = start;
             const int slot = acquire_req_slot(q.request_id);
-            const int need_kv = std::min<int>(int(q.kv_slot_ids.size()), start + steps * DSPARK_VERIFY_W + DSPARK_BLOCK);
+            const int need_kv = std::min<int>(int(q.kv_slot_ids.size()), gpus_[0].max_req_stride);
             sync_req_to_token(slot, q.kv_slot_ids, need_kv);
+            if (swa_ring_pool_) sync_req_swa_ring(slot, resolve_swa_ring(q, slot));
         }
         for (int r = 0; r < tp_size_; ++r) {
             device(r); auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
             upload(g.aql_burst_step_idx, stg->burst_step_init, 2, st);
         }
+        barrier(gpu_rt_);
     } else {
         bool vl = false;
         for (int i = 0; i < b; ++i) {
@@ -4664,6 +4992,8 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
             stg->engram_hist[i * 4 + 3] = 0;
             const int need_kv = std::min<int>(int(q.kv_slot_ids.size()), gpus_[0].max_req_stride);
             sync_req_to_token(slot, q.kv_slot_ids, need_kv);
+            const int swa_ring = swa_ring_pool_ ? resolve_swa_ring(q, slot) : -1;
+            if (swa_ring_pool_) sync_req_swa_ring(slot, swa_ring);
             // Seed per-request GPU N-gram ring with the most recent <=1024 committed tokens (prompt + generated).
             {
                 const int total_tok = q.total_len();
@@ -4679,6 +5009,7 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
             stg->req_row_start_all[i] = i * w;
             if (tree_mode) {
                 const int32_t slot_base = tree_tmp_base + i * w;
+                const int32_t swa_slot_base = swa_tree_tmp_base_ + i * w;
                 const int chain_cap = std::min(w, DSPARK_VERIFY_W);
                 for (int j = 0; j < w; ++j) {
                     const int row = i * w + j;
@@ -4693,6 +5024,7 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
                     stg->ids[row] = tok;
                     stg->pos[row] = p;
                     stg->loc[row] = sl;
+                    stg->swa_loc[row] = swa_ring_pool_ ? (swa_slot_base + j) : sl;
                     stg->req[row] = slot;
                     stg->tree_parent[row] = par;
                     if (ragged_tree_mode) stg->hb_row_base[row] = i * w;
@@ -4711,6 +5043,7 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
                     stg->ids[row] = tok;
                     stg->pos[row] = p;
                     stg->loc[row] = sl;
+                    stg->swa_loc[row] = swa_ring_pool_ ? swa_ring_slot_for_pos(swa_ring, p) : sl;
                     stg->req[row] = slot;
                     stg->c2_loc[row] = (p & 1) ? sl : 0;
                     stg->tv_cand[row] = (j + 1 < w) ? int64_t(q.pending_draft_tokens[j]) : -1LL;
@@ -4723,11 +5056,23 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
         stg->valid_rows_all[1] = static_cast<int32_t>(all_mask & 0xffffffffull);
         stg->valid_rows_all[2] = static_cast<int32_t>(all_mask >> 32);
         stg->valid_rows_all[3] = 0;
+        const float stoch_req_tp[2] = {
+            stoch_tree ? reqs[0]->sampling.temperature : 0.0f,
+            stoch_tree ? reqs[0]->sampling.top_p : 1.0f
+        };
+        const int stoch_slot0 = stoch_tree ? acquire_req_slot(reqs[0]->request_id) : 0;
+        const int64_t stoch_sa_off = sacc_philox_step_ + 64;
+        const int64_t stoch_mk_off = markov_philox_step_ + 64;
+        std::array<int32_t, 16 + 64> stoch_init_meta{};
+        if (stoch_tree) {
+            for (int j = 0; j < w; ++j) stoch_init_meta[j] = (j < DSPARK_BLOCK) ? j : -1;
+        }
         for (int r = 0; r < tp_size_; ++r) {
             device(r); auto& g = gpus_[r]; auto st = gpu_rt_.stream(r);
             upload(g.dyn_ids, stg->ids, m, st);
             upload(g.dyn_pos, stg->pos, m, st);
             upload(g.dyn_loc, stg->loc, m, st);
+            upload(g.dyn_swa_loc, stg->swa_loc, m, st);
             upload(g.dyn_req, stg->req, m, st);
             upload(g.dyn_c2_loc, stg->c2_loc, m, st);
             upload(g.tv_cand_ids, stg->tv_cand, m, st);
@@ -4742,11 +5087,24 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
             }
             if (tree_mode) upload(g.aql_tree_parent, stg->tree_parent, m, st);
             if (ragged_tree_mode) upload(g.hb_row_base, stg->hb_row_base, m, st);
+            if (stoch_tree) {
+                const size_t req_elems = size_t(DSPARK_BLOCK) * g.shard_rows;
+                copy_dev(g.draft_logits_f32, g.draft_logits_cache + size_t(stoch_slot0) * req_elems, req_elems, st);
+                upload(g.sacc_temps, stoch_req_tp, 2, st);
+                upload(g.markov_temps, stoch_req_tp, 2, st);
+                upload(g.sacc_offset, &stoch_sa_off, 1, st);
+                upload(g.markov_offset, &stoch_mk_off, 1, st);
+                upload(g.aql_tree_out + 3 * w, stoch_init_meta.data(), size_t(w) + 64, st);
+            }
         }
+        if (stoch_tree) {
+            sacc_philox_step_ += 128;
+            markov_philox_step_ += 128;
+        }
+        barrier(gpu_rt_);
     }
-
-    barrier(gpu_rt_);
-    const int pid = get_or_build_aql_fused_spec_prog(b, w, c2l, c1, true, tree_mode);
+    if (is_shadow_continue) barrier(gpu_rt_);
+    const int pid = get_or_build_aql_fused_spec_prog(b, w, c2l, c1, true, tree_mode, stoch_tree);
     check(dsv_rt_.aql_prog_launch_async(pid, steps), "AQL fused greedy spec burst launch");
 
     inflight_.active = true;
@@ -4757,6 +5115,7 @@ bool DeepSeekV41ModelPackage::launch_aql_greedy_burst_async(
     inflight_.tree_w = tree_w;
     inflight_.draft_block = eff_draft_block;
     inflight_.ragged_mode = ragged_mode;
+    inflight_.stoch_tree = stoch_tree;
     inflight_.burst_steps = steps;
     inflight_.c1_bucket = c1;
     inflight_.c2_bucket = c2l;
@@ -4847,6 +5206,13 @@ std::unordered_map<std::string, StepOutput> DeepSeekV41ModelPackage::collect_aql
             }
         }
         so.step_ms = per_step_ms;
+        if (inflight_.stoch_tree && b == 1 && !hit_term) {
+            live_stoch_req_id_ = q.request_id;
+            live_stoch_committed_len_ = last_committed_len;
+        } else {
+            live_stoch_req_id_.clear();
+            live_stoch_committed_len_ = -1;
+        }
     }
     inflight_.active = false;
     return result;
@@ -4925,8 +5291,21 @@ bool DeepSeekV41ModelPackage::spec_decode_batch_continue_async(int burst_steps) 
         }
         need_gpu_sync = true;
     }
-    if (need_gpu_sync) barrier(gpu_rt_);
-    const int pid = get_or_build_aql_fused_spec_prog(b, w_prog, c2l, c1, true, tree_mode);
+    if (need_gpu_sync) {
+        barrier(gpu_rt_);
+    } else {
+        // Defensive zero-cost check (~0.5 us when idle): if anything external enqueued work on a HIP
+        // compute stream between AQL bursts, drain it before launching 608-WG full-chip persistent AQL!
+        for (int r = 0; r < tp_size_; ++r) {
+            device(r);
+            if (hipStreamQuery(gpu_rt_.stream(r)) == hipErrorNotReady) {
+                sync(gpu_rt_.stream(r));
+            } else {
+                (void)hipGetLastError();
+            }
+        }
+    }
+    const int pid = get_or_build_aql_fused_spec_prog(b, w_prog, c2l, c1, true, tree_mode, inflight_.stoch_tree);
     check(dsv_rt_.aql_prog_launch_async(pid, steps), "AQL shadow continue launch");
     inflight_.active = true;
     inflight_.prog_id = pid;
@@ -4960,6 +5339,7 @@ std::unordered_map<std::string, StepOutput> DeepSeekV41ModelPackage::spec_decode
         gpu_rt_, gpus_, req_states_, pinned_guard_, pinned_step_,
         [&](const auto& id) { return acquire_req_slot(id); },
         [&](auto&&... v) { sync_req_to_token(v...); },
+        [&](const GenerationRequest& q, int slot){int sr = resolve_swa_ring(q, slot); sync_req_swa_ring(slot, sr); return sr;},
         [&](auto&&... v) { run_decode_verify_forward(v...); },
         [&](auto& qs, int w, int m, auto& a, auto& lp) {
             std::vector<GpuSampleJob> jobs;
@@ -4969,7 +5349,9 @@ std::unordered_map<std::string, StepOutput> DeepSeekV41ModelPackage::spec_decode
         },
         [&](int n, auto p, auto l, bool use_peer) { run_dspark_commit_kv(n, p, l, false, use_peer); },
         [&](auto&&... v) { run_dspark_draft_batch(v..., true); },
+        swa_ring_pool_, swa_ring_stride_,
         draft_tmp_slot_base_ + MAX_BATCH * DSPARK_BLOCK + 128,
+        swa_hb_tree_tmp_base_,
         dsv_rt_.markov_tree_k2_hb ? hb_tree_target_width(int(reqs.size())) : 0);
 }
 

@@ -110,7 +110,7 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
 
     cli.section("KV Cache, HiCache & State Pool")
         .i32({"--kv-pool-tokens"}, "<N>", cfg.kv_pool_tokens,
-             "Total KV token slots per GPU (0 = auto-size from free VRAM; default: 65536)", 0)
+             "Total KV token slots per GPU (0 = auto-size from free VRAM; default: 0)", 0)
         .i32({"--kv-page-size"}, "<N>", cfg.kv_page_size, "KV block/page size for CPU offload (default: 16)", 1, 256)
         .choice({"--kv-cache-dtype"}, "<TYPE>", {"bf16", "fp8"},
                 [&cfg](const std::string& v) { cfg.kv_cache_dtype = v; },
@@ -118,7 +118,9 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
         .flag({"--disable-prefix-cache"}, cfg.enable_prefix_cache, false,
               "Disable GPU+CPU radix prefix caching")
         .i64({"--cpu-kv-cache-mb"}, "<MB>", cfg.cpu_kv_cache_mb,
-             "Overlapped shared CPU KV prefix cache in MiB (default: 4096, 0=off)", 0)
+             "Overlapped shared CPU KV prefix cache in MiB (-1 = auto 80% container/host RAM, 0 = off; default: -1)", -1)
+        .f64({"--cpu-cache-ram-fraction"}, "<FRAC>", cfg.cpu_cache_ram_fraction,
+             "Target fraction of container/host available RAM for auto-sized CPU KV+State cache (default: 0.80)")
         .choice({"--hicache-write-policy"}, "<POL>",
                 {"write_through", "write_through_selective", "write_back"},
                 [&cfg](const std::string& v) { cfg.hicache_write_policy = v; },
@@ -128,7 +130,7 @@ laminar::CliParser build_serve_cli(laminar::LaminarConfig& cfg) {
         .i32({"--state-pool-slots"}, "<N>", cfg.state_pool_slots,
              "GPU state cache slots for hybrid/SWA models (default: 64)", 1)
         .i64({"--cpu-state-cache-mb"}, "<MB>", cfg.cpu_state_cache_mb,
-             "Overlapped CPU state cache in MiB (default: 512, 0=off)", 0)
+             "Overlapped CPU state cache in MiB (-1 = auto from RAM budget, 0 = off; default: -1)", -1)
         .toggle({"--swa-ring-pool"}, {"--disable-swa-ring-pool"}, cfg.swa_ring_pool,
                 "Decouple SWA-128 layers into circular ring buffers (default: on)")
         .i32({"--swa-ring-stride"}, "<N>", cfg.swa_ring_stride,

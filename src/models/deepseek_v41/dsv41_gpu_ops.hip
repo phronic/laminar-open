@@ -1483,17 +1483,31 @@ __global__ void engram_gate_bf16_kernel(
 __global__ void build_swa_indices_i32_kernel(
     const int32_t* __restrict__ req_slots, const int32_t* __restrict__ positions,
     const int32_t* __restrict__ req_to_token, int32_t* __restrict__ out_indices,
-    int M, int K1, int window_size, int req_stride) {
+    int M, int K1, int window_size, int req_stride,
+    const int32_t* __restrict__ req_swa_ring, int swa_ring_stride,
+    const int32_t* __restrict__ req_chunk_start, const int32_t* __restrict__ req_tmp_base) {
     const int m = blockIdx.x;
     if (m >= M) return;
     const int req = req_slots[m];
     const int pos = positions[m];
     const int start = max(0, pos - window_size + 1);
-    const int32_t* rrow = req_to_token + static_cast<size_t>(req) * req_stride;
+    const bool use_ring = (swa_ring_stride > 0 && req_swa_ring != nullptr);
+    const int ring_base = use_ring ? (64 + req_swa_ring[req] * swa_ring_stride) : 0;
+    const int ring_mask = swa_ring_stride - 1;
+    const bool use_pf_tmp = use_ring && (req_chunk_start != nullptr && req_tmp_base != nullptr);
+    const int pf_start = use_pf_tmp ? req_chunk_start[req] : 0;
+    const int pf_base = use_pf_tmp ? req_tmp_base[req] : 0;
+    const int32_t* rrow = use_ring ? nullptr : (req_to_token + static_cast<size_t>(req) * req_stride);
     int32_t* dst = out_indices + static_cast<size_t>(m) * K1;
     for (int k = threadIdx.x; k < K1; k += blockDim.x) {
         int p = start + k;
-        dst[k] = (p <= pos) ? rrow[p] : -1;
+        if (p > pos) {
+            dst[k] = -1;
+        } else if (use_ring) {
+            dst[k] = (use_pf_tmp && p >= pf_start) ? (pf_base + (p - pf_start)) : (ring_base + (p & ring_mask));
+        } else {
+            dst[k] = rrow[p];
+        }
     }
 }
 
@@ -1503,7 +1517,8 @@ template<bool SWA>
 __global__ void hb_tree_indices_kernel(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* parent, const int32_t* table, int32_t* out,
-    int W, int topk, int window, int shift, int stride, const int32_t* row_base) {
+    int W, int topk, int window, int shift, int stride, const int32_t* row_base,
+    const int32_t* req_swa_ring, int swa_ring_stride) {
     const int m = blockIdx.x, base = row_base ? row_base[m] : m - m % W;
     int32_t* dst = out + static_cast<size_t>(m) * topk;
     if (verify_loc[m] < 0 || parent[m] == -2) {
@@ -1518,12 +1533,23 @@ __global__ void hb_tree_indices_kernel(
             anc[positions[base + j] - root] = verify_loc[base + j];
     }
     __syncthreads();
-    const int32_t* req = table + static_cast<size_t>(req_ids[m]) * stride;
+    const int r_id = req_ids[m];
+    const bool use_ring = (SWA && swa_ring_stride > 0 && req_swa_ring != nullptr);
+    const int ring_base = use_ring ? (64 + req_swa_ring[r_id] * swa_ring_stride) : 0;
+    const int ring_mask = swa_ring_stride - 1;
+    const int32_t* req = use_ring ? nullptr : (table + static_cast<size_t>(r_id) * stride);
     const int start = SWA ? max(0, pos - window + 1) : 0;
     for (int k = threadIdx.x; k < topk; k += blockDim.x) {
         const int first = SWA ? start + k : k << shift;
         const int last = first + (SWA ? 0 : shift);
-        const int slot = last > pos ? -1 : last < root ? (req[first] >> shift) : anc[last - root];
+        int slot = -1;
+        if (last <= pos) {
+            if (last < root) {
+                slot = use_ring ? (ring_base + (first & ring_mask)) : (req[first] >> shift);
+            } else {
+                slot = anc[last - root];
+            }
+        }
         dst[k] = slot;
     }
 }
@@ -1801,7 +1827,8 @@ __global__ void mhc_post_pre_norm_bf16_kernel(
 __global__ void build_dspark_draft_swa_indices_i32_kernel(
     const int32_t* __restrict__ req_slots, const int32_t* __restrict__ anchor_pos,
     const int32_t* __restrict__ draft_slots, const int32_t* __restrict__ req_to_token,
-    int32_t* __restrict__ out_indices, int B, int block_size, int K1, int window_size, int req_stride) {
+    int32_t* __restrict__ out_indices, int B, int block_size, int K1, int window_size, int req_stride,
+    const int32_t* __restrict__ req_swa_ring, int swa_ring_stride) {
     const int m = blockIdx.x;
     if (m >= B * block_size) return;
     const int b = m / block_size;
@@ -1809,12 +1836,15 @@ __global__ void build_dspark_draft_swa_indices_i32_kernel(
     const int apos = anchor_pos[b];
     const int start = max(0, apos - window_size + 1);
     const int win_len = max(0, apos - start + 1);
-    const int32_t* rrow = req_to_token + static_cast<size_t>(req) * req_stride;
+    const bool use_ring = (swa_ring_stride > 0 && req_swa_ring != nullptr);
+    const int ring_base = use_ring ? (64 + req_swa_ring[req] * swa_ring_stride) : 0;
+    const int ring_mask = swa_ring_stride - 1;
+    const int32_t* rrow = use_ring ? nullptr : (req_to_token + static_cast<size_t>(req) * req_stride);
     const int32_t* drow = draft_slots + static_cast<size_t>(b) * block_size;
     int32_t* dst = out_indices + static_cast<size_t>(m) * K1;
     for (int k = threadIdx.x; k < K1; k += blockDim.x) {
         if (k < win_len) {
-            dst[k] = rrow[start + k];
+            dst[k] = use_ring ? (ring_base + ((start + k) & ring_mask)) : rrow[start + k];
         } else if (k < win_len + block_size) {
             dst[k] = drow[k - win_len];
         } else {
@@ -3376,10 +3406,13 @@ void engram_gate_bf16(
 
 void build_swa_indices_i32(
     const int32_t* req_slots, const int32_t* positions, const int32_t* req_to_token,
-    int32_t* out_indices, int M, int K1, int window_size, int req_stride, hipStream_t stream) {
+    int32_t* out_indices, int M, int K1, int window_size, int req_stride, hipStream_t stream,
+    const int32_t* req_swa_ring, int swa_ring_stride,
+    const int32_t* req_chunk_start, const int32_t* req_tmp_base) {
     if (M <= 0) return;
     hipLaunchKernelGGL(build_swa_indices_i32_kernel, dim3(M), dim3(128), 0, stream,
-                       req_slots, positions, req_to_token, out_indices, M, K1, window_size, req_stride);
+                       req_slots, positions, req_to_token, out_indices, M, K1, window_size, req_stride,
+                       req_swa_ring, swa_ring_stride, req_chunk_start, req_tmp_base);
 }
 
 void c2_prefill_pool_store(
@@ -3446,11 +3479,12 @@ void mhc_rsqrt_sinkhorn_f32(
 void build_dspark_draft_swa_indices_i32(
     const int32_t* req_slots, const int32_t* anchor_pos, const int32_t* draft_slots,
     const int32_t* req_to_token, int32_t* out_indices,
-    int B, int block_size, int K1, int window_size, int req_stride, hipStream_t stream) {
+    int B, int block_size, int K1, int window_size, int req_stride, hipStream_t stream,
+    const int32_t* req_swa_ring, int swa_ring_stride) {
     if (B <= 0 || block_size <= 0) return;
     hipLaunchKernelGGL(build_dspark_draft_swa_indices_i32_kernel, dim3(B * block_size), dim3(128), 0, stream,
                        req_slots, anchor_pos, draft_slots, req_to_token, out_indices,
-                       B, block_size, K1, window_size, req_stride);
+                       B, block_size, K1, window_size, req_stride, req_swa_ring, swa_ring_stride);
 }
 
 
@@ -3774,21 +3808,23 @@ void compute_hb_tree_engram_hashes(
 void build_hb_tree_swa_indices_i32(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* tree_parent, const int32_t* req_to_token, int32_t* out_indices,
-    int B, int W, int topk, int window_size, int req_stride, hipStream_t stream) {
+    int B, int W, int topk, int window_size, int req_stride, hipStream_t stream,
+    const int32_t* req_swa_ring, int swa_ring_stride) {
     build_hb_tree_swa_indices_i32(req_ids, positions, verify_loc, tree_parent, req_to_token,
-        out_indices, B, W, topk, window_size, req_stride, stream, nullptr, 0);
+        out_indices, B, W, topk, window_size, req_stride, stream, nullptr, 0, req_swa_ring, swa_ring_stride);
 }
 
 void build_hb_tree_swa_indices_i32(
     const int32_t* req_ids, const int32_t* positions, const int32_t* verify_loc,
     const int32_t* tree_parent, const int32_t* req_to_token, int32_t* out_indices,
     int B, int W, int topk, int window_size, int req_stride, hipStream_t stream,
-    const int32_t* row_base, int M_total) {
+    const int32_t* row_base, int M_total,
+    const int32_t* req_swa_ring, int swa_ring_stride) {
     const int total = row_base ? M_total : B * W;
     if (total <= 0) return;
     hb_tree_indices_kernel<true><<<total, 128, 0, stream>>>(
         req_ids, positions, verify_loc, tree_parent, req_to_token, out_indices,
-        W, topk, window_size, 0, req_stride, row_base);
+        W, topk, window_size, 0, req_stride, row_base, req_swa_ring, swa_ring_stride);
 }
 
 void build_hb_tree_comp_idx_short_i32(
@@ -3808,7 +3844,7 @@ void build_hb_tree_comp_idx_short_i32(
     if (total <= 0) return;
     hb_tree_indices_kernel<false><<<total, 256, 0, stream>>>(
         req_ids, positions, verify_loc, tree_parent, req_to_tbl, out_indices,
-        W, topk, 0, ratio == 2, req_stride, row_base);
+        W, topk, 0, ratio == 2, req_stride, row_base, nullptr, 0);
 }
 
 void c2_prefill_pool_tree_fast(
@@ -3852,15 +3888,18 @@ __device__ __forceinline__ void copy_hb_tree_slot(
 
 __global__ void __launch_bounds__(256) compact_hb_tree_kernel(
     HbTreeCompactPools pools, const int32_t* rows, const int32_t* src_slot, const int32_t* dst_slot,
+    const int32_t* swa_src_slot, const int32_t* swa_dst_slot,
     const int32_t* pos, const int32_t* req, int n, int kv_page_size, int kv_stride,
     int idx_page_size, int idx_stride, int ring) {
     const int pool = blockIdx.x, wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
     if (pool < 48) {
         const bool c2 = pool >= 40 && (pool & 3) != 3;
+        const int32_t* eff_src = (pool < 40 && swa_src_slot != nullptr) ? swa_src_slot : src_slot;
+        const int32_t* eff_dst = (pool < 40 && swa_dst_slot != nullptr) ? swa_dst_slot : dst_slot;
         const int begin = blockIdx.y * 16, end = min(begin + 16, n);
         for (int i = begin + wave; i < end; i += 4) {
             if (c2 && !(pos[i] & 1)) continue;
-            const int src = src_slot[i], dst = dst_slot[i];
+            const int src = eff_src[i], dst = eff_dst[i];
             if (src <= 0 || dst <= 0 || src == dst) continue;
             if (pool < 44) {
                 uint8_t* p = pool < 40 ? pools.swa[pool] : pools.comp[pool - 40];
@@ -3870,8 +3909,6 @@ __global__ void __launch_bounds__(256) compact_hb_tree_kernel(
             }
         }
     } else {
-        // Assign each request to one wave. Its writes stay in commit order even
-        // when the keep list interleaves requests or wraps across a 16-row tile.
         const int owner = blockIdx.y * 4 + wave, owners = gridDim.y * 4;
         const float4* scratch = reinterpret_cast<const float4*>(pools.c2_scratch[pool - 48]);
         float4* state = reinterpret_cast<float4*>(pools.c2_state[pool - 48]);
@@ -3891,17 +3928,150 @@ __global__ void __launch_bounds__(256) compact_hb_tree_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) copy_swa_slots_batch_kernel(
+    uint8_t* const* pools_dev, int num_pools,
+    const int32_t* src_slots, const int32_t* dst_slots, int n_slots,
+    int page_size, int page_stride) {
+    const int pid = blockIdx.x;
+    if (pid >= num_pools) return;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int i = blockIdx.y * 4 + wave;
+    if (i >= n_slots) return;
+    const int src = src_slots[i], dst = dst_slots[i];
+    if (src <= 0 || dst <= 0 || src == dst) return;
+    copy_hb_tree_slot<576, uint64_t>(pools_dev[pid], src, dst, page_size, page_stride, lane);
+}
+
+__global__ void __launch_bounds__(256) gather_kv_v4_slots_to_flat_kernel(
+    const uint8_t* __restrict__ pool, const int32_t* __restrict__ slots,
+    uint8_t* __restrict__ flat_out, int n_slots, int page_size, int page_stride) {
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int stride = gridDim.x * 4;
+    for (int i = blockIdx.x * 4 + wave; i < n_slots; i += stride) {
+        const int s = slots[i];
+        uint64_t* dst = reinterpret_cast<uint64_t*>(flat_out + static_cast<size_t>(i) * 584ULL);
+        if (s <= 0) {
+            dst[lane] = 0ull;
+            if (lane < 9) dst[64 + lane] = 0ull;
+            continue;
+        }
+        const uint8_t* sp = pool + static_cast<size_t>(s / page_size) * page_stride;
+        const int so = s % page_size;
+        const uint64_t* spay = reinterpret_cast<const uint64_t*>(sp + static_cast<size_t>(so) * 576ULL);
+        dst[lane] = spay[lane];
+        if (lane < 8) dst[64 + lane] = spay[64 + lane];
+        else if (lane == 8) dst[72] = reinterpret_cast<const uint64_t*>(sp + static_cast<size_t>(page_size) * 576ULL)[so];
+    }
+}
+
+__global__ void __launch_bounds__(256) scatter_flat_to_kv_v4_slots_kernel(
+    const uint8_t* __restrict__ flat_in, const int32_t* __restrict__ slots,
+    uint8_t* __restrict__ pool, int n_slots, int page_size, int page_stride) {
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int stride = gridDim.x * 4;
+    for (int i = blockIdx.x * 4 + wave; i < n_slots; i += stride) {
+        const int s = slots[i];
+        if (s <= 0) continue;
+        const uint64_t* src = reinterpret_cast<const uint64_t*>(flat_in + static_cast<size_t>(i) * 584ULL);
+        uint8_t* dp = pool + static_cast<size_t>(s / page_size) * page_stride;
+        const int doff = s % page_size;
+        uint64_t* dpay = reinterpret_cast<uint64_t*>(dp + static_cast<size_t>(doff) * 576ULL);
+        dpay[lane] = src[lane];
+        if (lane < 8) dpay[64 + lane] = src[64 + lane];
+        else if (lane == 8) reinterpret_cast<uint64_t*>(dp + static_cast<size_t>(page_size) * 576ULL)[doff] = src[72];
+    }
+}
+
+__global__ void __launch_bounds__(256) gather_idxk_slots_to_flat_kernel(
+    const uint8_t* __restrict__ pool, const int32_t* __restrict__ slots,
+    uint8_t* __restrict__ flat_out, int n_slots, int page_size, int page_stride) {
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int stride = gridDim.x * 4;
+    for (int i = blockIdx.x * 4 + wave; i < n_slots; i += stride) {
+        const int s = slots[i];
+        uint32_t* dst = reinterpret_cast<uint32_t*>(flat_out + static_cast<size_t>(i) * 68ULL);
+        if (s <= 0) {
+            if (lane < 17) dst[lane] = 0u;
+            continue;
+        }
+        const uint8_t* sp = pool + static_cast<size_t>(s / page_size) * page_stride;
+        const int so = s % page_size;
+        if (lane < 16) dst[lane] = reinterpret_cast<const uint32_t*>(sp + static_cast<size_t>(so) * 64ULL)[lane];
+        else if (lane == 16) dst[16] = reinterpret_cast<const uint32_t*>(sp + static_cast<size_t>(page_size) * 64ULL)[so];
+    }
+}
+
+__global__ void __launch_bounds__(256) scatter_flat_to_idxk_slots_kernel(
+    const uint8_t* __restrict__ flat_in, const int32_t* __restrict__ slots,
+    uint8_t* __restrict__ pool, int n_slots, int page_size, int page_stride) {
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int stride = gridDim.x * 4;
+    for (int i = blockIdx.x * 4 + wave; i < n_slots; i += stride) {
+        const int s = slots[i];
+        if (s <= 0) continue;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(flat_in + static_cast<size_t>(i) * 68ULL);
+        uint8_t* dp = pool + static_cast<size_t>(s / page_size) * page_stride;
+        const int doff = s % page_size;
+        if (lane < 16) reinterpret_cast<uint32_t*>(dp + static_cast<size_t>(doff) * 64ULL)[lane] = src[lane];
+        else if (lane == 16) reinterpret_cast<uint32_t*>(dp + static_cast<size_t>(page_size) * 64ULL)[doff] = src[16];
+    }
+}
 } // namespace
 
 void compact_hb_tree_kv_batch(
     const HbTreeCompactPools& pools, const int32_t* keep_row, const int32_t* keep_src_slot,
     const int32_t* keep_dst_slot, const int32_t* keep_pos, const int32_t* keep_req,
     int n_keep, int kv_page_size, int kv_page_stride, int idx_page_size, int idx_page_stride,
-    int c2_ring_size, hipStream_t stream) {
+    int c2_ring_size, hipStream_t stream,
+    const int32_t* keep_swa_src_slot, const int32_t* keep_swa_dst_slot) {
     if (n_keep <= 0) return;
     compact_hb_tree_kernel<<<dim3(51, (n_keep + 15) / 16), 256, 0, stream>>>(
-        pools, keep_row, keep_src_slot, keep_dst_slot, keep_pos, keep_req,
-        n_keep, kv_page_size, kv_page_stride, idx_page_size, idx_page_stride, c2_ring_size);
+        pools, keep_row, keep_src_slot, keep_dst_slot, keep_swa_src_slot, keep_swa_dst_slot,
+        keep_pos, keep_req, n_keep, kv_page_size, kv_page_stride, idx_page_size, idx_page_stride, c2_ring_size);
 }
 
+void copy_swa_slots_batch(
+    uint8_t* const* pools_dev, int num_pools,
+    const int32_t* src_slots, const int32_t* dst_slots, int n_slots,
+    int page_size, int page_stride, hipStream_t stream) {
+    if (num_pools <= 0 || n_slots <= 0) return;
+    copy_swa_slots_batch_kernel<<<dim3(num_pools, (n_slots + 3) / 4), 256, 0, stream>>>(
+        pools_dev, num_pools, src_slots, dst_slots, n_slots, page_size, page_stride);
+}
+
+void gather_kv_v4_slots_to_flat(
+    const uint8_t* pool, const int32_t* slots, uint8_t* flat_out, int n_slots,
+    int page_size, int page_stride, hipStream_t stream) {
+    if (n_slots <= 0) return;
+    const int wgs = ((n_slots + 3) / 4 < 64) ? ((n_slots + 3) / 4) : 64;
+    gather_kv_v4_slots_to_flat_kernel<<<wgs, 256, 0, stream>>>(
+        pool, slots, flat_out, n_slots, page_size, page_stride);
+}
+
+void scatter_flat_to_kv_v4_slots(
+    const uint8_t* flat_in, const int32_t* slots, uint8_t* pool, int n_slots,
+    int page_size, int page_stride, hipStream_t stream) {
+    if (n_slots <= 0) return;
+    const int wgs = ((n_slots + 3) / 4 < 64) ? ((n_slots + 3) / 4) : 64;
+    scatter_flat_to_kv_v4_slots_kernel<<<wgs, 256, 0, stream>>>(
+        flat_in, slots, pool, n_slots, page_size, page_stride);
+}
+
+void gather_idxk_slots_to_flat(
+    const uint8_t* pool, const int32_t* slots, uint8_t* flat_out, int n_slots,
+    int page_size, int page_stride, hipStream_t stream) {
+    if (n_slots <= 0) return;
+    const int wgs = ((n_slots + 3) / 4 < 64) ? ((n_slots + 3) / 4) : 64;
+    gather_idxk_slots_to_flat_kernel<<<wgs, 256, 0, stream>>>(
+        pool, slots, flat_out, n_slots, page_size, page_stride);
+}
+
+void scatter_flat_to_idxk_slots(
+    const uint8_t* flat_in, const int32_t* slots, uint8_t* pool, int n_slots,
+    int page_size, int page_stride, hipStream_t stream) {
+    if (n_slots <= 0) return;
+    const int wgs = ((n_slots + 3) / 4 < 64) ? ((n_slots + 3) / 4) : 64;
+    scatter_flat_to_idxk_slots_kernel<<<wgs, 256, 0, stream>>>(
+        flat_in, slots, pool, n_slots, page_size, page_stride);
+}
 }  // namespace laminar::dsv41::ops

@@ -80,6 +80,7 @@ struct ModelCacheSpec {
     bool has_sliding_window = false;
     bool has_recurrent_state = false;
     bool swa_ring_decoupled = false;   // SWA layers use fixed per-request circular ring (decoupled from kv_pool_tokens)
+    bool swa_ring_require_exact_ckpt = false; // Require exact SWA ring checkpoint on hit (no approximate -W rollback)
     int swa_ring_stride = 256;         // Slots per request in SWA circular ring (>= sliding_window + 32)
     std::vector<KVSlabGroupSpec> kv_groups;
     std::vector<StateGroupSpec> state_groups;
@@ -166,6 +167,10 @@ public:
     /// Enqueue GPU-side `hipStreamWaitEvent(compute_stream, load_events[layer_id])` — ZERO host stall!
     /// Called by `ModelPackage` right before attention on layer `layer_id`.
     virtual void wait_layer_h2d_on_compute(const LayerTransferHandle& handle, int layer_id) = 0;
+    /// Per-rank variant for parallel_ranks() loops (avoids cross-thread hipSetDevice races!).
+    virtual void wait_layer_h2d_on_rank(const LayerTransferHandle& handle, int layer_id, int rank) {
+        if (rank == 0) wait_layer_h2d_on_compute(handle, layer_id);
+    }
 
     /// Non-blocking query whether entire H2D `handle` finished (used by `loading_check()`).
     virtual bool poll_h2d_done(const LayerTransferHandle& handle) = 0;
@@ -173,6 +178,9 @@ public:
     /// Blocking host sync for full H2D `handle` (fallback when model doesn't use per-layer waits).
     virtual void sync_h2d(const LayerTransferHandle& handle) = 0;
 
+    /// Drain any in-flight D2H/H2D kernels on auxiliary transfer streams before launching
+    /// full-chip persistent cooperative kernels (which require all 304 CUs to avoid WG starvation deadlock).
+    virtual void sync_all_streams() {}
 protected:
     void* default_host_pool_ = nullptr;
     size_t default_slot_bytes_ = 0;
@@ -203,6 +211,7 @@ public:
     virtual uint64_t submit_state_h2d_async(const void* host_buf, int32_t dst_state_slot) = 0;
     virtual bool poll_state_h2d_done(uint64_t ack_id) = 0;
     virtual void sync_state_h2d(uint64_t ack_id) = 0;
+    virtual void sync_all_streams() {}
 };
 
 // ============================================================================
@@ -223,10 +232,10 @@ public:
 
     int page_size() const { return page_size_; }
     int total_slots() const { return total_slots_; }
-    int available_slots() const { return static_cast<int>(free_slots_.size()); }
+    int available_slots() const { return (total_slots_ - next_fresh_) + static_cast<int>(free_slots_.size()); }
     int used_slots() const { return total_slots_ - available_slots(); }
 
-    /// Allocate `count` page-aligned host slots (returns empty vector if insufficient).
+    /// Allocate `count` host slots (returns empty vector if insufficient).
     std::vector<int32_t> alloc(int count);
 
     /// Return host slots to the pool.
@@ -235,10 +244,10 @@ public:
 private:
     int total_slots_ = 0;
     int page_size_ = 16;
-    std::deque<int32_t> free_slots_;
-    std::unordered_set<int32_t> in_free_;
+    int next_fresh_ = 0;                 // Lazy bump cursor (O(1) startup even for 500M+ host slots!)
+    std::vector<int32_t> free_slots_;    // Recycled slots only (zero startup allocation!)
+    std::vector<uint8_t> allocated_;     // Bit-packed or lazily grown allocation tracker for freed slots
 };
-
 // ============================================================================
 // Separate Tandem State Cache Manager (Hybrid Recurrent / Linear / SWA States)
 // ============================================================================
@@ -307,6 +316,9 @@ public:
 
     /// Synchronize any pending async H2D state restore before running GPU compute.
     void wait_restore(StateMatchResult& res);
+    /// Non-blocking poll whether an async H2D state restore has completed (unpins CPU slot once ready).
+    bool poll_restore(StateMatchResult& res);
+
 
     /// Save an immutable GPU checkpoint of `request_id`'s current active state at `prefix_len`.
     /// Respects Furnace `write_policy` (selective hit_count vs immediate write_through vs write_back).
@@ -356,6 +368,7 @@ private:
     int32_t alloc_gpu_slot_locked();
     void* alloc_cpu_buf_locked();
     bool start_state_d2h_locked(GpuStateEntry& entry);
+    void proactive_backup_cold_tail_locked();
 
     int num_gpu_slots_ = 0;
     size_t state_bytes_ = 0;
@@ -526,6 +539,10 @@ public:
 
     /// Synchronize full H2D transfer (fallback for callers not using per-layer compute-stream wait).
     void wait_allocation_ready(RequestCacheAllocation& alloc);
+    /// Non-blocking poll whether both KV H2D and tandem State H2D restores have completed.
+    /// Releases completed pins immediately without stalling the scheduler thread!
+    bool poll_allocation_ready(RequestCacheAllocation& alloc);
+
 
     /// Simple backward-compatible allocation (synchronously waits if Host load-back occurred).
     std::pair<std::vector<int32_t>, int> allocate_for_request(
@@ -630,6 +647,7 @@ private:
     bool execute_node_backup_d2h(RadixNode* node, bool is_write_back);
     void writing_check_locked(bool blocking);
     void loading_check_locked(bool blocking);
+    void proactive_backup_cold_tail_locked();
 
     // Furnace-modeled L1 GPU eviction (demote to H-leaf if backed up, or write_back backup -> demote)
     int evict_device_lru(int needed);

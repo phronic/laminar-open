@@ -196,10 +196,13 @@ dsv41_aql_build_swa_idx_kernel(Dsv41GlueBuildSwaIdxArgs a) {
     const int req = a.req_slots[m];
     const int pos = a.positions[m];
     const int start = (pos - a.window_size + 1 > 0) ? (pos - a.window_size + 1) : 0;
-    const int32_t* rrow = a.req_to_token + static_cast<size_t>(req) * a.req_stride;
+    const bool use_ring = (a.swa_ring_stride > 0 && a.req_swa_ring != nullptr);
+    const int ring_base = use_ring ? (64 + a.req_swa_ring[req] * a.swa_ring_stride) : 0;
+    const int ring_mask = a.swa_ring_stride - 1;
+    const int32_t* rrow = use_ring ? nullptr : (a.req_to_token + static_cast<size_t>(req) * a.req_stride);
     for (int k = threadIdx.x; k < a.K1; k += blockDim.x) {
         const int p = start + k;
-        dst[k] = (p <= pos) ? rrow[p] : -1;
+        dst[k] = (p <= pos) ? (use_ring ? (ring_base + (p & ring_mask)) : rrow[p]) : -1;
     }
 }
 
@@ -234,14 +237,16 @@ dsv41_aql_build_draft_swa_idx_kernel(Dsv41GlueBuildDraftSwaIdxArgs a) {
     const int apos = a.anchor_pos[b];
     const int start = (apos - a.window_size + 1 > 0) ? (apos - a.window_size + 1) : 0;
     const int win_len = (apos - start + 1 > 0) ? (apos - start + 1) : 0;
-    const int32_t* rrow = a.req_to_token + static_cast<size_t>(req) * a.req_stride;
+    const bool use_ring = (a.swa_ring_stride > 0 && a.req_swa_ring != nullptr);
+    const int ring_base = use_ring ? (64 + a.req_swa_ring[req] * a.swa_ring_stride) : 0;
+    const int ring_mask = a.swa_ring_stride - 1;
+    const int32_t* rrow = use_ring ? nullptr : (a.req_to_token + static_cast<size_t>(req) * a.req_stride);
     const int32_t* drow = a.draft_slots + static_cast<size_t>(b) * a.block_size;
-    // Preserve exact DSPARK_BLOCK=5 bidirectional mask for slots 0..4; extra slots 5..7 attend to 0..m_loc!
     const int vis_blk = (a.block_size <= 5) ? a.block_size : ((m_loc < 5) ? 5 : (m_loc + 1));
     int32_t* dst = a.out_indices + static_cast<size_t>(m) * a.K1;
     for (int k = threadIdx.x; k < a.K1; k += blockDim.x) {
         if (k < win_len) {
-            dst[k] = rrow[start + k];
+            dst[k] = use_ring ? (ring_base + ((start + k) & ring_mask)) : rrow[start + k];
         } else if (k < win_len + vis_blk) {
             dst[k] = drow[k - win_len];
         } else {
@@ -310,8 +315,9 @@ dsv41_aql_greedy_verify_bridge_kernel(Dsv41GlueVerifyBridgeArgs a) {
             break;
         }
     }
+    const int32_t* swa_vloc = (a.verify_swa_loc != nullptr) ? a.verify_swa_loc : a.verify_loc;
     for (int j = 0; j < acc; ++j) {
-        a.commit_loc_out[base + j] = a.verify_loc[base + j];
+        a.commit_loc_out[base + j] = swa_vloc[base + j];
     }
     const int64_t anchor_tok = a.target_argmax[base + acc - 1];
     const int32_t anchor_pos = a.verify_pos[base] + acc - 1;
@@ -321,10 +327,11 @@ dsv41_aql_greedy_verify_bridge_kernel(Dsv41GlueVerifyBridgeArgs a) {
     a.markov_anchors_out[b] = anchor_tok;
 
     const int dbase = b * a.draft_block;
+    const int d_tmp = (a.swa_draft_tmp_base > 0) ? a.swa_draft_tmp_base : a.draft_tmp_base;
     for (int j = 0; j < a.draft_block; ++j) {
         a.draft_ids_out[dbase + j] = (j == 0) ? static_cast<int32_t>(anchor_tok) : a.noise_tok;
         a.draft_pos_out[dbase + j] = anchor_pos + 1 + j;
-        a.draft_loc_out[dbase + j] = a.draft_tmp_base + dbase + j;
+        a.draft_loc_out[dbase + j] = d_tmp + dbase + j;
     }
 
     const int stride = (a.acc_stride > 0) ? a.acc_stride : a.W;
@@ -489,6 +496,7 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
             a.verify_ids[row] = static_cast<int32_t>(a.markov_anchors[0]);
             a.verify_pos[row] = a.draft_anchor_pos[0] + 1;
             a.verify_loc[row] = -1;
+            if (a.verify_swa_loc != nullptr) a.verify_swa_loc[row] = -1;
             a.verify_req[row] = a.draft_req_slots[0];
             a.verify_c2_loc[row] = 0;
             a.tv_cand[row] = -2LL;
@@ -540,6 +548,8 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
             if (a.req_row_start_out != nullptr) a.req_row_start_out[b] = base;
             if (a.active_w_out != nullptr) a.active_w_out[b] = act_w;
         }
+        const bool use_ring = (a.swa_ring_stride > 0 && a.req_swa_ring != nullptr && a.verify_swa_loc != nullptr);
+        const int ring_mask = a.swa_ring_stride - 1;
         for (int j = sub; j < (ragged ? act_w : a.W); j += lanes) {
             const int row = base + j, dbase = b * a.draft_block;
             const int32_t rslot = a.draft_req_slots[b];
@@ -550,6 +560,9 @@ dsv41_aql_burst_step_advance_kernel(Dsv41GlueBurstAdvanceArgs a) {
                 : (ragged ? s_ext_tok[b][j - 1] : static_cast<int32_t>(a.markov_draft_out[dbase + j - 1]));
             a.verify_pos[row] = p;
             a.verify_loc[row] = sl;
+            if (use_ring) {
+                a.verify_swa_loc[row] = (p >= 0) ? (64 + a.req_swa_ring[rslot] * a.swa_ring_stride + (p & ring_mask)) : 0;
+            }
             a.verify_req[row] = rslot;
             a.verify_c2_loc[row] = (p & 1) ? sl : 0;
             a.tv_cand[row] = j + 1 < act_w
@@ -707,7 +720,10 @@ dsv41_aql_tree_build_swa_idx_kernel(Dsv41GlueTreeBuildSwaIdxArgs a) {
         return;
     }
     const int start = (pos - a.window_size + 1 > 0) ? (pos - a.window_size + 1) : 0;
-    const int32_t* rrow = a.req_to_token + static_cast<size_t>(req) * a.req_stride;
+    const bool use_ring = (a.swa_ring_stride > 0 && a.req_swa_ring != nullptr);
+    const int ring_base = use_ring ? (64 + a.req_swa_ring[req] * a.swa_ring_stride) : 0;
+    const int ring_mask = a.swa_ring_stride - 1;
+    const int32_t* rrow = use_ring ? nullptr : (a.req_to_token + static_cast<size_t>(req) * a.req_stride);
 
     __shared__ int32_t anc_slots[16];
     if (threadIdx.x == 0) {
@@ -726,7 +742,7 @@ dsv41_aql_tree_build_swa_idx_kernel(Dsv41GlueTreeBuildSwaIdxArgs a) {
         if (p > pos) {
             dst[k] = -1;
         } else if (p < root_pos) {
-            dst[k] = rrow[p];
+            dst[k] = use_ring ? (ring_base + (p & ring_mask)) : rrow[p];
         } else {
             const int d = p - root_pos;
             dst[k] = (d >= 0 && d < 16) ? anc_slots[d] : -1;
@@ -820,8 +836,10 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
     __shared__ int32_t s_path_node[16];  // winning tree node index at depth 0..acc-1
     __shared__ int32_t s_path_tok[16];   // accepted target token at depth 0..acc-1 (= target_argmax[node])
     __shared__ int32_t s_path_pos[16];   // token position of node at depth 0..acc-1
-    __shared__ int32_t s_path_src[16];   // scratch KV slot of node at depth 0..acc-1
-    __shared__ int32_t s_path_dst[16];   // canonical SWA/C1/C2 KV slot at depth 0..acc-1 (= req_to_token[p]!)
+    __shared__ int32_t s_path_src[16];     // scratch comp/idx KV slot of node at depth 0..acc-1
+    __shared__ int32_t s_path_dst[16];     // canonical C1/C2 KV slot at depth 0..acc-1 (= req_to_token[p]!)
+    __shared__ int32_t s_path_swa_src[16]; // scratch SWA KV slot of node at depth 0..acc-1
+    __shared__ int32_t s_path_swa_dst[16]; // canonical SWA ring/KV slot at depth 0..acc-1
     __shared__ int32_t s_acc;
     __shared__ int32_t s_rslot;
     __shared__ int32_t s_anchor_pos;
@@ -830,6 +848,10 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
     if (tid == 0) {
         const int32_t rslot = a.verify_req[base];
         const int32_t* rrow = a.req_to_token + static_cast<size_t>(rslot) * a.req_stride;
+        const bool use_ring = (a.swa_ring_stride > 0 && a.req_swa_ring != nullptr);
+        const int32_t ring_base = use_ring ? (64 + a.req_swa_ring[rslot] * a.swa_ring_stride) : 0;
+        const int32_t ring_mask = a.swa_ring_stride - 1;
+        const int32_t* swa_vloc = (a.verify_swa_loc != nullptr) ? a.verify_swa_loc : a.verify_loc;
         const int max_acc = (a.acc_stride > 0 && a.acc_stride <= 16) ? a.acc_stride : 6;
         int cur = 0;
         int acc = 0;
@@ -841,6 +863,8 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
             s_path_pos[acc] = p;
             s_path_src[acc] = a.verify_loc[base + cur];
             s_path_dst[acc] = rrow[p];
+            s_path_swa_src[acc] = swa_vloc[base + cur];
+            s_path_swa_dst[acc] = use_ring ? (ring_base + (p & ring_mask)) : rrow[p];
             ++acc;
             if (depth + 1 == max_acc) break;
             int next_node = -1;
@@ -864,16 +888,17 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
                 for (int row = base + act_w; row < a.B * a.W; ++row) a.commit_loc_out[row] = -1;
             }
             for (int d = 0; d < acc; ++d) {
-                a.commit_loc_out[base + s_path_node[d]] = s_path_dst[d];
+                a.commit_loc_out[base + s_path_node[d]] = s_path_swa_dst[d];
             }
             a.draft_req_slots_out[b] = rslot;
             a.draft_anchor_pos_out[b] = s_anchor_pos;
             a.markov_anchors_out[b] = s_anchor_tok;
             const int dbase = b * a.draft_block;
+            const int d_tmp = (a.swa_draft_tmp_base > 0) ? a.swa_draft_tmp_base : a.draft_tmp_base;
             for (int j = 0; j < a.draft_block; ++j) {
                 a.draft_ids_out[dbase + j] = (j == 0) ? static_cast<int32_t>(s_anchor_tok) : a.noise_tok;
                 a.draft_pos_out[dbase + j] = s_anchor_pos + 1 + j;
-                a.draft_loc_out[dbase + j] = a.draft_tmp_base + dbase + j;
+                a.draft_loc_out[dbase + j] = d_tmp + dbase + j;
             }
             if (a.burst_step_idx != nullptr) {
                 const int s = a.burst_step_idx[0];
@@ -910,7 +935,7 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
     if (bid < 40) {
         uint8_t* pool = a.swa_kv_ptrs[bid];
         for (int d = 0; d < acc; ++d) {
-            copy_kv_v4_slot_256(pool, s_path_src[d], s_path_dst[d], a.kv_page_size, a.kv_page_stride, tid);
+            copy_kv_v4_slot_256(pool, s_path_swa_src[d], s_path_swa_dst[d], a.kv_page_size, a.kv_page_stride, tid);
         }
     } else if (bid < 44) {
         const int k = bid - 40;  // 0..2 = C2, 3 = C1
@@ -952,7 +977,9 @@ dsv41_aql_tree_verify_bridge_and_compact_kernel(Dsv41GlueTreeVerifyBridgeArgs a)
 extern "C" __global__ void __launch_bounds__(256, 2)
 dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
     const int tid = threadIdx.x;
-    const int pw = (a.pool_w > 0 && a.pool_w <= 16) ? a.pool_w : a.W;
+    const bool stoch_tree = ((a.pool_w & 0x200) != 0) && (a.B == 1);
+    const int raw_pw = a.pool_w & 0xff;
+    const int pw = (raw_pw > 0 && raw_pw <= 16) ? raw_pw : a.W;
     const bool ragged = (a.req_row_start_out != nullptr && a.active_w_out != nullptr && a.B >= 2);
     const int total_rows = a.B * a.W;
     const int max_dep = (a.max_tree_acc > 6 && a.max_tree_acc <= 16) ? (a.max_tree_acc - 1) : 5;
@@ -1003,7 +1030,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
             s_tok[b][j] = (j == 0) ? static_cast<int32_t>(a.markov_anchors[b]) : (active ? t_tok[j] : 0);
             s_par[b][j] = (j == 0) ? -1 : t_par[j];
             s_dep[b][j] = (j == 0) ? 0 : (active ? t_dep[j] : 0);
-            s_prb[b][j] = (j == 0) ? 1.0f : (active ? __int_as_float(t_prb[j]) : 0.0f);
+            s_prb[b][j] = (j == 0) ? 1.0f : (active ? (stoch_tree ? 0.5f : __int_as_float(t_prb[j])) : 0.0f);
             if (active) {
                 t_sz = j + 1;
                 if (j >= 1 && t_par[j] >= 0 && t_par[j] < 16) has_child |= (uint16_t)(1u << t_par[j]);
@@ -1025,7 +1052,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
         s_psz[b] = t_sz;
         s_leaf[b][0] = (leaf0 >= 0 && leaf0_d >= 2) ? leaf0 : -1;
         s_leaf[b][1] = (leaf1 >= 0 && leaf1_d >= 3 && leaf1_p >= 0.15f) ? leaf1 : -1;
-        if (!ragged && leaf0 >= 0) {
+        if (!ragged && !stoch_tree && leaf0 >= 0) {
             for (int cur = s_par[b][leaf0]; cur > 0; cur = s_par[b][cur]) {
                 const int cd = s_dep[b][cur];
                 if (cd >= 1 && cd <= 3 && s_prb[b][cur] >= 0.25f) s_mid_node[b][cd - 1] = cur;
@@ -1036,7 +1063,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
 
     // Step 2: Parallel 256-thread hierarchical 4-gram / 3-gram / 2-gram suffix search across top-2 leaves!
     // Reuse all request lanes for each eligible leaf, including single-leaf trees.
-    if (a.ngram_ring != nullptr && a.ngram_len != nullptr && max_dep > 5) {
+    if (a.ngram_ring != nullptr && a.ngram_len != nullptr && max_dep > 5 && (!stoch_tree || s_psz[0] < pw)) {
         const int stride = scan_lanes_per_request(a.B);
         const int b = tid / stride;
         const int sub = tid & (stride - 1);
@@ -1147,7 +1174,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
     __syncthreads();
 
     // Append verified 4/3/2-gram suffix chain into candidate pool (up to 16 nodes/req, depth <= max_dep <= 15!)
-    if (tid < a.B && a.ngram_ring != nullptr && a.ngram_len != nullptr && max_dep > 5) {
+    if (tid < a.B && a.ngram_ring != nullptr && a.ngram_len != nullptr && max_dep > 5 && (!stoch_tree || s_psz[0] < pw)) {
         const int b = tid;
         const int32_t* ring = a.ngram_ring + b * DSV41_AQL_NGRAM_CAP;
         const int32_t nlen = a.ngram_len[b];
@@ -1176,7 +1203,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
             int cur_par = leaf;
             int cur_dep = s_dep[b][leaf];
             float cur_pr = s_prb[b][leaf];
-            if (!ragged && ls == 0 && can_evict) {
+            if (!ragged && !stoch_tree && ls == 0 && can_evict) {
                 // Only pop weakest tail leaves (> leaf, so NEVER ancestors of leaf!) when verified 4/3-gram beats them!
                 int max_ext = 0;
                 float sim_pr = cur_pr;
@@ -1202,6 +1229,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 s_par[b][t_sz] = cur_par;
                 s_dep[b][t_sz] = ++cur_dep;
                 s_prb[b][t_sz] = cur_pr;
+                if (stoch_tree) a.tree_out[3 * pw + t_sz] = -1;
                 cur_par = t_sz;
                 ++t_sz;
                 ++hit_pos;
@@ -1209,7 +1237,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
             }
         }
         // Depth-0 anchor 4-gram / 3-gram prompt-lookup grafting (fills free slots or replaces weak tail leaves!)
-        if (!ragged) {
+        if (!ragged && !stoch_tree) {
             int ahit = s_anc_hit[b][0];
             float adecay = 0.88f;
             float astart = 0.85f;
@@ -1395,6 +1423,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_ids[row] = tok0;
                 a.verify_pos[row] = p0;
                 a.verify_loc[row] = -1;
+                if (a.verify_swa_loc != nullptr) a.verify_swa_loc[row] = -1;
                 a.verify_req[row] = rslot0;
                 a.verify_c2_loc[row] = 0;
                 a.tree_parent_out[row] = -2;
@@ -1427,8 +1456,8 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_ids[row] = tok;
                 a.verify_pos[row] = p;
                 a.verify_loc[row] = sl;
+                if (a.verify_swa_loc != nullptr) a.verify_swa_loc[row] = a.swa_tree_tmp_base + row;
                 a.verify_req[row] = rslot;
-                a.tree_parent_out[row] = par;
                 if (a.row_base_out != nullptr) a.row_base_out[row] = base;
                 // Global parent batch row encoded in upper 8 bits for C2 (`raw_loc_i64 == 0` ragged tree mode!)
                 const int g_par = (par >= 0) ? (base + par) : -1;
@@ -1448,6 +1477,7 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
             const int32_t rslot = a.draft_req_slots[b];
             const int32_t start = a.draft_anchor_pos[b] + 1;
             const int32_t slot_base = a.tree_tmp_base + b * a.W;
+            const int32_t swa_slot_base = a.swa_tree_tmp_base + b * a.W;
             uint64_t rmask = 0ull;
             for (int j = 0; j < a.W; ++j) {
                 const int row = base + j;
@@ -1460,8 +1490,8 @@ dsv41_aql_tree_burst_advance_kernel(Dsv41GlueTreeBurstAdvanceArgs a) {
                 a.verify_ids[row] = tok;
                 a.verify_pos[row] = p;
                 a.verify_loc[row] = sl;
+                if (a.verify_swa_loc != nullptr) a.verify_swa_loc[row] = active ? (swa_slot_base + j) : -1;
                 a.verify_req[row] = rslot;
-                a.tree_parent_out[row] = par;
                 a.verify_c2_loc[row] = (active && (p & 1)) ? (((par + 1) << 24) | sl) : 0;
                 int64_t cand = active ? -1LL : -2LL;
                 if (active) {
@@ -1828,6 +1858,8 @@ extern "C" int dsv41_aql_init_tp(
         const int32_t sharded_accept_cov5 = (num_gpus == 8) ? 424 : 392;
         lk(DK_AUX_DSPARK_SHARDED_ACCEPT_F32, e_aux, "_ZN15dsv41_aux_fused39dsv41_dspark_sharded_accept_xgmi_kernelILb1EEEvNS_29DsparkShardedAcceptXgmiParamsE.kd", sharded_accept_cov5);
         lk(DK_AUX_DSPARK_SHARDED_ACCEPT_BF16,e_aux, "_ZN15dsv41_aux_fused39dsv41_dspark_sharded_accept_xgmi_kernelILb0EEEvNS_29DsparkShardedAcceptXgmiParamsE.kd", sharded_accept_cov5);
+        const int32_t tree_stoch_cov5 = (num_gpus == 8) ? 208 : 176;
+        lk(DK_AUX_TREE_STOCH_ACCEPT_XGMI,    e_aux, "_ZN15dsv41_aux_fused35dsv41_tree_stoch_accept_xgmi_kernelENS_25TreeStochAcceptXgmiParamsE.kd", tree_stoch_cov5);
 
         // 2. dsv41_compress_index.elf
         lk(DK_C1_COMPRESS_M1,        e_cmp, "_ZN20dsv41_compress_index26c1_compress_1launch_kernelILi1EEEvNS_13C1FusedParamsE.kd");
@@ -1951,16 +1983,18 @@ extern "C" int dsv41_aql_init_tp(
         lk(DK_MARKOV_TREE_K4_W8,             e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi8EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
         lk(DK_MARKOV_TREE_K4_W12,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi12EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
         lk(DK_MARKOV_TREE_K4_W16,            e_mkv, "_ZN18dsv41_markov_draft27dsv41_markov_tree_k4_kernelILi16EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K4_STOCH_W12,      e_mkv, "_ZN18dsv41_markov_draft33dsv41_markov_tree_k4_stoch_kernelILi12EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
+        lk(DK_MARKOV_TREE_K4_STOCH_W16,      e_mkv, "_ZN18dsv41_markov_draft33dsv41_markov_tree_k4_stoch_kernelILi16EEEvNS_17MarkovDraftParamsE.kd", mkv_cov5);
 
         // 8. dsv41_aql_switch.elf (GPU glue)
-        lk(DK_GLUE_BUILD_SWA_IDX,              e_glue, "dsv41_aql_build_swa_idx_kernel.kd", 56);
+        lk(DK_GLUE_BUILD_SWA_IDX,              e_glue, "dsv41_aql_build_swa_idx_kernel.kd", 72);
         lk(DK_GLUE_BUILD_COMP_IDX_SHORT,       e_glue, "dsv41_aql_build_comp_idx_short_kernel.kd", 56);
-        lk(DK_GLUE_BUILD_DSPARK_DRAFT_SWA_IDX, e_glue, "dsv41_aql_build_draft_swa_idx_kernel.kd", 64);
+        lk(DK_GLUE_BUILD_DSPARK_DRAFT_SWA_IDX, e_glue, "dsv41_aql_build_draft_swa_idx_kernel.kd", 72);
         lk(DK_GLUE_MHC_STREAM_MEAN_CAT3,       e_glue, "dsv41_aql_mhc_stream_mean_cat3_kernel.kd", 32);
         lk(DK_GLUE_GREEDY_VERIFY_BRIDGE_DIRECT,e_glue, "dsv41_aql_greedy_verify_bridge_kernel.kd");
         lk(DK_GLUE_BURST_STEP_ADVANCE,         e_glue, "dsv41_aql_burst_step_advance_kernel.kd");
         lk(DK_GLUE_COMPUTE_ENGRAM_HASHES,      e_glue, "dsv41_aql_compute_engram_hashes_kernel.kd");
-        lk(DK_GLUE_TREE_BUILD_SWA_IDX,         e_glue, "dsv41_aql_tree_build_swa_idx_kernel.kd", 88);
+        lk(DK_GLUE_TREE_BUILD_SWA_IDX,         e_glue, "dsv41_aql_tree_build_swa_idx_kernel.kd", 96);
         lk(DK_GLUE_TREE_BUILD_COMP_IDX_SHORT,  e_glue, "dsv41_aql_tree_build_comp_idx_short_kernel.kd", 88);
         lk(DK_GLUE_TREE_VERIFY_BRIDGE_AND_COMPACT, e_glue, "dsv41_aql_tree_verify_bridge_and_compact_kernel.kd");
         lk(DK_GLUE_TREE_BURST_ADVANCE,         e_glue, "dsv41_aql_tree_burst_advance_kernel.kd");

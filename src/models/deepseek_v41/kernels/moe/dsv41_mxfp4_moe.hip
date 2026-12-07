@@ -10925,35 +10925,28 @@ dsv41_tail_plus_next_front_kernel(
       }
     }
   }
-  if (do_nf && __builtin_amdgcn_readfirstlane(af.enable_stage6) == 0) {
-    if (b == 0 && threadIdx.x == 0) {
+  bar();
+  if (threadIdx.x == 0) {
+    // Shard the 608 departures across 32 cache lines. atomicInc returns each
+    // shard to zero on its last arrival, including when the specialization changes.
+    // Required even when Stage 6 is off: on TP8 NMT=1, b==0 returns from wqkv_a
+    // before WQB/KV WGs finish and BEFORE late Stage 0 WGs (b=436..579) may even
+    // have read p.ctl[0] under heavy concurrent GPU/HBM load!
+    constexpr int shards = IS_M1 ? 16 : 32;
+    static_assert(GRID_WGS % shards == 0);
+    constexpr unsigned last = GRID_WGS / shards - 1;
+    const int shard = b & (shards - 1);
+    if (atomicInc(bank + PF_OFF_GRID_EXIT + 16 * shard, last) == last &&
+        __hip_atomic_fetch_add(p.ctl + 16, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u == shards) {
       unsigned obr = (unsigned)BLD1(rsrc(bank), (uint32_t)(PF_OFF_OBANK_RDY * 4), A_SC1);
       for (int spin = 0; obr != final_epoch; spin++) {
         if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
         if (spin >= 256) __builtin_amdgcn_s_sleep(1);
         obr = (unsigned)BLD1(rsrc(bank), (uint32_t)(PF_OFF_OBANK_RDY * 4), A_SC1);
       }
+      __builtin_amdgcn_raw_buffer_store_b32(0, rsrc(p.ctl), 16 * 4, 0, A_SC1);
+      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       __builtin_amdgcn_raw_buffer_store_b32((int)(final_epoch + 1u), rsrc(p.ctl), 0, 0, A_SC1);
-    }
-  } else {
-    bar();
-    if (threadIdx.x == 0) {
-      constexpr int shards = IS_M1 ? 16 : 32;
-      static_assert(GRID_WGS % shards == 0);
-      constexpr unsigned last = GRID_WGS / shards - 1;
-      const int shard = b & (shards - 1);
-      if (atomicInc(bank + PF_OFF_GRID_EXIT + 16 * shard, last) == last &&
-          __hip_atomic_fetch_add(p.ctl + 16, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u == shards) {
-        unsigned obr = (unsigned)BLD1(rsrc(bank), (uint32_t)(PF_OFF_OBANK_RDY * 4), A_SC1);
-        for (int spin = 0; obr != final_epoch; spin++) {
-          if (spin > (1 << 22)) { moe_trip_guard(__LINE__); break; }
-          if (spin >= 256) __builtin_amdgcn_s_sleep(1);
-          obr = (unsigned)BLD1(rsrc(bank), (uint32_t)(PF_OFF_OBANK_RDY * 4), A_SC1);
-        }
-        __builtin_amdgcn_raw_buffer_store_b32(0, rsrc(p.ctl), 16 * 4, 0, A_SC1);
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-        __builtin_amdgcn_raw_buffer_store_b32((int)(final_epoch + 1u), rsrc(p.ctl), 0, 0, A_SC1);
-      }
     }
   }
 }

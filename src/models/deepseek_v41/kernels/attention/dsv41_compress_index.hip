@@ -3678,7 +3678,7 @@ __device__ __forceinline__ void rad_load_key(const P& p, RadTile& t, int k, int 
   unsigned exp = 0;
   if (slot >= 0) {
     const int off = slot & (p.idx_page_size - 1);
-    const uint8_t* page = p.index_k_cache + (slot >> (__ffs(p.idx_page_size) - 1)) * p.idx_page_stride;
+    const uint8_t* page = p.index_k_cache + static_cast<int64_t>(slot >> (__ffs(p.idx_page_size) - 1)) * p.idx_page_stride;
     pay = *reinterpret_cast<const v4i*>(page + off * 64 + b32 * 16);
     exp = page[p.idx_page_size * 64 + 4 * off + b32];
   }
